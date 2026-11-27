@@ -310,6 +310,16 @@ pub fn export_video_mp4_or_avi(
         .to_ascii_lowercase();
 
     if ext == "mp4" {
+        // 1. Native Windows Media Foundation H.264 + AAC MP4 export (ZERO FFmpeg required!)
+        #[cfg(windows)]
+        {
+            if let Ok(bytes) = super::win_mf::encode_mp4_native(path, frames, fps, audio_stereo, audio_sr) {
+                if bytes > 1024 {
+                    return Ok((path.to_path_buf(), bytes, true));
+                }
+            }
+        }
+        // 2. Optional FFmpeg fallback if installed
         if let Some(ffmpeg) = find_ffmpeg() {
             // Write temp MJPEG-AVI with audio then transcode cleanly to H.264 + AAC MP4!
             let tmp_avi = std::env::temp_dir().join("tcs_tmp_export.avi");
@@ -341,7 +351,7 @@ pub fn export_video_mp4_or_avi(
                 return Ok((path.to_path_buf(), bytes, true));
             }
         }
-        // Seamless pure-Rust fallback: save `.avi` next to requested path so user STILL gets playable video+audio!
+        // 3. Seamless pure-Rust fallback: save `.avi` next to requested path so user STILL gets playable video+audio!
         let avi_path = path.with_extension("avi");
         let bytes = export_mjpeg_avi(&avi_path, frames, fps, audio_stereo, audio_sr, 90)?;
         return Ok((avi_path, bytes, false));
@@ -415,7 +425,25 @@ pub fn import_video_file(
         }
     }
 
-    // 3. FFmpeg bridge for MP4/MOV/MKV/WebM/AVI
+    // 3. Native Windows Media Foundation Decoder — imports .mp4, .mkv, .mov, .m4v, .webm, .wmv, .avi
+    //    directly using Windows built-in codecs with ZERO external FFmpeg installation!
+    let mut mf_err: Option<String> = None;
+    #[cfg(windows)]
+    {
+        if matches!(
+            ext.as_str(),
+            "mp4" | "mkv" | "mov" | "m4v" | "webm" | "wmv" | "avi" | "asf" | "ts" | "mts"
+        ) {
+            match super::win_mf::decode_video_native(path, max_frames) {
+                Ok(res) => return Ok(res),
+                Err(e) => {
+                    mf_err = Some(e);
+                }
+            }
+        }
+    }
+
+    // 4. Optional FFmpeg bridge fallback (only if Media Foundation couldn't decode an exotic codec and FFmpeg is installed)
     if let Some(ffmpeg) = find_ffmpeg() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "tcs_vid_imp_{}",
@@ -489,8 +517,14 @@ pub fn import_video_file(
         return Ok((vec![Surface::from_rgba_vec(rgba.width(), rgba.height(), rgba.into_raw())], 30.0, None));
     }
 
+    if let Some(err) = mf_err {
+        return Err(format!(
+            "Could not decode .{ext} video natively ({err}). If this uses a rare codec, ensure the codec is supported or convert to H.264 MP4/MKV."
+        ));
+    }
+
     Err(format!(
-        "Cannot decode .{ext} video directly without FFmpeg. Install FFmpeg (`winget install Gyan.FFmpeg`) or import .avi / .gif / image / audio!"
+        "Unsupported video format .{ext}. Supported natively: .mp4, .mkv, .mov, .m4v, .webm, .wmv, .avi, .gif, images & audio!"
     ))
 }
 

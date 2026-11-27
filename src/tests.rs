@@ -1314,6 +1314,39 @@ fn test_v200_unified_3d_keyframes_video_on_cube_bezier_curves_and_unlimited_trac
     assert!(render.data.iter().skip(3).step_by(4).any(|&a| a == 255));
 }
 
+#[cfg(windows)]
+#[test]
+fn test_v210_native_windows_mf_mp4_encode_and_zero_ffmpeg_decode() {
+    use crate::video::io::{export_video_mp4_or_avi, import_video_file};
+
+    let frames = vec![
+        Surface::filled(160, 120, ColorRgba::new(220, 40, 40, 255)),
+        Surface::filled(160, 120, ColorRgba::new(40, 220, 90, 255)),
+        Surface::filled(160, 120, ColorRgba::new(40, 110, 240, 255)),
+        Surface::filled(160, 120, ColorRgba::new(240, 210, 40, 255)),
+        Surface::filled(160, 120, ColorRgba::new(30, 238, 118, 255)),
+        Surface::filled(160, 120, ColorRgba::new(200, 80, 230, 255)),
+    ];
+    let mp4_path = std::env::temp_dir().join("tcs_v210_native_mf_test.mp4");
+    let _ = std::fs::remove_file(&mp4_path);
+    let (saved_path, bytes, is_mp4) =
+        export_video_mp4_or_avi(&mp4_path, &frames, 12.0, &[], 44100).expect("native MF MP4 export");
+    assert!(is_mp4, "Windows Media Foundation must export real H.264 .mp4 natively without FFmpeg!");
+    assert!(bytes > 1000 && saved_path.exists());
+
+    let (dec_frames, dec_fps, _aud) =
+        import_video_file(&saved_path, 60).expect("native MF MP4 import without FFmpeg");
+    println!(
+        "[T-CreativeStudio Native Windows MF MP4] Encoded {} bytes -> Decoded {} frames @ {:.1}fps (ZERO FFmpeg!)",
+        bytes,
+        dec_frames.len(),
+        dec_fps
+    );
+    assert!(dec_frames.len() >= 4, "Must decode H.264 MP4 frames natively (got {})", dec_frames.len());
+    assert_eq!((dec_frames[0].width, dec_frames[0].height), (160, 120));
+    let _ = std::fs::remove_file(&saved_path);
+}
+
 #[test]
 fn test_v100_smart_paint_bucket_close_gap_and_procedural_textures() {
     use crate::effects::procedural::{generate_procedural_texture, ProceduralTexKind};

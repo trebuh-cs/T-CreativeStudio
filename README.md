@@ -18,12 +18,12 @@ Instead of 4 separate apps squashed into tabs, the top-bar triggers (**`2D` | `V
 - **Unified Layer Stack**: Combine Raster, Text, Adjustment, SVG Vector, **Live Video (`[VID]`)**, and **Live 3D Scene (`[3D]`)** layers in any order with Blend Modes, Opacity, Masks & Layer Styles!
 - **100 MB+ Alternate History Tree ("Git for Drawing")** + **SVG Logo Studio (`Y` / `F12`)** + **2D Animation Studio (`F11`)**.
 
-### 2. Unlimited-Track Video Timeline & Cubic-Bezier Keyframes (`Alt+2`)
-- **Effectively Infinite Stacked Tracks**: Add unlimited `+ Video`, `+ Text`, and `+ Audio` tracks, reorder, mute, hide, or delete tracks with magnetic snapping.
-- **Interactive Cubic-Bezier Motion Curves**: Drag Bezier handles to sculpt exact acceleration, overshoot, bounce, and smooth ease curves for clip Position, Scale, Rotation & Opacity!
-- **Drag Video onto 3D**: Drag any clip upward off the timeline directly onto a 3D object on the canvas (or in the 3D Outliner) to play live video on its faces!
-- **24 Curated Video Effects**, **12 Color Filters**, **14 In/Out Animations**, **Animated Rich Text**, **Chroma Key**, **Detach Audio**, and **Smart OS Drag-and-Drop** (`.mp4`, `.avi`, `.mov`, `.mkv`, `.webm`, `.gif`, `.wav`, `.mp3`, `.ogg`, `.flac`).
-- **Unified Export**: Renders your complete 2D + Animation + Video + 3D + Audio composite to **MJPEG-AVI + Stereo PCM**, **Animated GIF**, or **H.264 `.mp4`** (with FFmpeg).
+### 2. Master Unified Timeline (2D Frame Animation + 3D Keyframes + Unlimited Video/Audio)
+- **One Timeline for Everything**: Animate **2D frame-by-frame cels** (live GPU thumbnails, Onion Skinning, Base Plates, FPS, Loop/PingPong), **3D Objects & Camera keyframes** (`+KF`, `Spin 360°`, draggable diamonds), and **unlimited stacked Video, Text, and Audio tracks** all on ONE synchronized playhead!
+- **Native Zero-FFmpeg MP4 & MKV Import & H.264 Export**: Directly import `.mp4`, `.mkv`, `.mov`, `.m4v`, `.webm`, `.wmv`, `.avi`, and `.gif` using built-in Windows Media Foundation codecs—no manual FFmpeg install required!
+- **Interactive Cubic-Bezier Motion Curves**: Toggle the inline **Curves** drawer right in the Unified Timeline (or in the docked Inspector) to sculpt Bezier acceleration/bounce curves for ANY Video or 3D keyframe!
+- **Docked-By-Default Integrated UI (Optional Pop-Out)**: Toggling `Video` or `3D` docks their controls cleanly into the integrated side inspector (zero floating windows blocking your canvas!)—and clicking **Pop Out** (or pulling the header out) detaches them into floating windows whenever you want!
+- **Drag Video onto 3D**: Drag any video clip straight up off the timeline onto a 3D Cube on the canvas to play live video on its spinning faces!
 
 ### 3. Blender-Lite Live 3D Scene Layer (`Alt+3`)
 - **Direct On-Canvas 3D Manipulation**: RMB Orbit, Shift+RMB Pan, drag crisp **Move (`G`) / Rotate (`R`) / Scale (`S`) RGB XYZ Gizmos** directly on the live canvas, or paint directly onto 3D surfaces!

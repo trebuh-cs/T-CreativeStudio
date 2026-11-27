@@ -1,5 +1,7 @@
 pub mod io;
 pub mod render;
+#[cfg(windows)]
+pub mod win_mf;
 
 use std::sync::Arc;
 

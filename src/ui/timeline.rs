@@ -38,7 +38,7 @@ pub struct TimelineUiState {
 }
 
 impl TimelineUiState {
-    fn sync_thumbs(&mut self, ctx: &Context, doc: &Document) {
+    pub fn sync_thumbs(&mut self, ctx: &Context, doc: &Document) {
         if self.cached_doc_id == doc.id && self.cached_rev == doc.animation.revision {
             return;
         }
@@ -57,6 +57,11 @@ impl TimelineUiState {
         self.cached_rev = doc.animation.revision;
     }
 
+    pub fn get_thumb(&self, doc_id: u64, idx: usize) -> Option<&TextureHandle> {
+        self.thumb_cache.get(&(doc_id, idx))
+    }
+
+    #[allow(dead_code)]
     pub fn draw(
         &mut self,
         ctx: &Context,

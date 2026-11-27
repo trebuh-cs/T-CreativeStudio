@@ -80,13 +80,10 @@ impl Default for Studio3DUiState {
     }
 }
 
-/// Overlayable **Blender-Lite 3D Studio Inspector** (floats right alongside your live unified canvas
-/// WITHOUT hiding 2D drawing tools, Layers, or the Video Timeline!).
-/// Supports **Live Video-on-a-Cube** (drag video clip from timeline or pick from dropdown!),
-/// **Direct 3D Surface Painting**, **Move/Rotate/Scale Gizmos**, **Modifiers**, **Lights**,
-/// and **Cubic-Bezier Keyframe Animation** (zero buggy physics!).
+/// Render the **3D Studio Inspector** either **docked seamlessly inside the app UI** (default!)
+/// or as a **movable floating pop-out window** when the user explicitly pops it out!
 #[allow(clippy::too_many_arguments)]
-pub fn render_studio_3d_overlay(
+pub fn render_studio_3d_floating_window(
     ctx: &Context,
     scene: &mut Scene3D,
     state: &mut Studio3DUiState,
@@ -94,23 +91,62 @@ pub fn render_studio_3d_overlay(
     layer_list: &[(u64, String)],
     dragging_video_clip: Option<u64>,
     open_flag: &mut bool,
+    docked_flag: &mut bool,
     signals: &mut Vec<Studio3DSignal>,
 ) {
-    if !*open_flag {
+    if !*open_flag || *docked_flag {
         return;
     }
     let mut open = *open_flag;
-    let playhead = video_project.playhead_secs;
-
     let right_dock_edge = (ctx.screen_rect().max.x - 586.0).max(520.0);
-    let win_resp = Window::new("3D Studio (Live Scene Layer)")
+    let win_resp = Window::new("3D Studio (Pop-Out)")
         .id(egui::Id::new("tcs_studio3d_overlay_win"))
         .open(&mut open)
         .default_size(vec2(308.0, 490.0))
         .default_pos(egui::pos2(right_dock_edge, 102.0))
         .resizable(true)
         .show(ctx, |ui| {
-            let mut dirty = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Floating 3D Studio").strong().size(10.5).color(Color32::from_rgb(205, 130, 255)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Dock Back")
+                        .on_hover_text("Snap 3D Studio back into the integrated side panel")
+                        .clicked()
+                    {
+                        *docked_flag = true;
+                    }
+                });
+            });
+            ui.separator();
+            render_studio_3d_contents(ctx, ui, scene, state, video_project, layer_list, dragging_video_clip, signals);
+        });
+
+    if let Some(wr) = win_resp {
+        if wr.response.hovered() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Delete)) {
+            if scene.delete_selected_object() {
+                signals.push(Studio3DSignal::Toast("Deleted 3D object".into()));
+            }
+        }
+    }
+    *open_flag = open;
+}
+
+/// Core 3D Studio controls — rendered inside the **integrated right inspector dock** by default
+/// (or inside the floating pop-out window when undocked by the user).
+#[allow(clippy::too_many_arguments)]
+pub fn render_studio_3d_contents(
+    ctx: &Context,
+    ui: &mut egui::Ui,
+    scene: &mut Scene3D,
+    state: &mut Studio3DUiState,
+    video_project: &VideoProject,
+    layer_list: &[(u64, String)],
+    dragging_video_clip: Option<u64>,
+    signals: &mut Vec<Studio3DSignal>,
+) {
+    let playhead = video_project.playhead_secs;
+    let mut dirty = false;
 
             // 1. QUICK ADD + GIZMO + PAINT BAR
             ui.horizontal_wrapped(|ui| {
@@ -747,16 +783,4 @@ pub fn render_studio_3d_overlay(
             if dirty {
                 scene.revision = scene.revision.wrapping_add(1);
             }
-        });
-
-    // Del / Entf deletes selected 3D object when 3D overlay window is hovered (and not typing text)!
-    if let Some(wr) = win_resp {
-        if wr.response.hovered() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Delete)) {
-            if scene.delete_selected_object() {
-                signals.push(Studio3DSignal::Toast("Deleted 3D object".into()));
-            }
-        }
-    }
-
-    *open_flag = open;
 }

@@ -168,11 +168,18 @@ pub fn render_audio_studio_popout(
         return;
     }
     let mut open = *open_flag;
+    let max_win_w = (ctx.screen_rect().width() - 48.0).max(660.0);
+    let max_win_h = (ctx.screen_rect().height() - 80.0).max(380.0);
+    let init_w = 940.0f32.min(max_win_w);
+    let init_h = 500.0f32.min(max_win_h);
     let win_resp = egui::Window::new("Audio Studio Pop-Out (Audacity DSP + Dynamic Noise Reduction)")
-        .id(egui::Id::new("tcs_audio_popout_window"))
+        .id(egui::Id::new("tcs_audio_popout_win_v2"))
         .open(&mut open)
-        .default_size(vec2(980.0, 520.0))
-        .min_size(vec2(660.0, 360.0))
+        .default_pos(pos2(120.0, 96.0))
+        .default_size(vec2(init_w, init_h))
+        .min_size(vec2(640.0, 360.0))
+        .max_size(vec2(max_win_w, max_win_h))
+        .constrain(true)
         .resizable(true)
         .show(ctx, |ui| {
             if let Some(cid) = state.linked_timeline_clip_id {
@@ -517,25 +524,35 @@ pub fn render_audio_studio(
     ui.separator();
 
     // 3. MAIN SPLIT: Multi-Track Waveform Area (Left/Center) + DSP Rack (Right)
+    // IMPORTANT: Keep combined column width strictly <= avail.x so floating Window NEVER auto-widens!
     let avail = ui.available_size();
-    let rack_w = 305.0f32.min(avail.x * 0.36);
+    let rack_w = 296.0f32.min((avail.x * 0.35).max(220.0));
+    let left_w = (avail.x - rack_w - 28.0).max(220.0);
+    let body_h = (avail.y - 8.0).max(200.0);
 
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         // LEFT: Multi-Track Timeline & Waveform View
-        ui.vertical(|ui| {
-            ui.set_width((avail.x - rack_w - 14.0).max(260.0));
-            ui.set_min_height((avail.y - 12.0).max(200.0));
-
-            render_multitrack_timeline(ctx, ui, project, state, signals);
-        });
+        ui.allocate_ui_with_layout(
+            vec2(left_w, body_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(left_w);
+                render_multitrack_timeline(ctx, ui, project, state, signals);
+            },
+        );
 
         ui.separator();
 
         // RIGHT: Audacity-Style DSP Effects & Generator Rack
-        ui.vertical(|ui| {
-            ui.set_width(rack_w);
-            render_dsp_rack(ui, project, state, signals);
-        });
+        ui.allocate_ui_with_layout(
+            vec2(rack_w, body_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(rack_w);
+                render_dsp_rack(ui, project, state, signals);
+            },
+        );
     });
 }
 
@@ -580,8 +597,8 @@ fn render_multitrack_timeline(
 ) {
     let header_w = 152.0f32;
     let track_h = 112.0f32;
-    let total_w = ui.available_width();
-    let wave_w = (total_w - header_w - 6.0).max(160.0);
+    let total_w = (ui.available_width() - 14.0).max(200.0);
+    let wave_w = (total_w - header_w - 6.0).max(120.0);
 
     // Time Ruler
     let (ruler_rect, ruler_resp) = ui.allocate_exact_size(vec2(total_w, 22.0), Sense::click_and_drag());

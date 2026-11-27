@@ -156,6 +156,10 @@ pub struct PaintItApp {
     pub show_video_overlay: bool,
     pub show_3d_overlay: bool,
     pub show_audio_popout: bool,
+    /// By default Video & 3D controls are **docked inside the integrated app UI** — only become floating pop-outs if the user pops/pulls them out!
+    pub dock_video_inspector: bool,
+    pub dock_3d_inspector: bool,
+    pub docked_inspector_focus_3d: bool,
     pub show_command_palette: bool,
     pub command_palette_query: String,
     pub audio_project: AudioProject,
@@ -301,6 +305,9 @@ impl PaintItApp {
             show_video_overlay: false,
             show_3d_overlay: false,
             show_audio_popout: false,
+            dock_video_inspector: true,
+            dock_3d_inspector: true,
+            docked_inspector_focus_3d: true,
             show_command_palette: false,
             command_palette_query: String::new(),
             audio_project: AudioProject::new(),
@@ -2442,28 +2449,30 @@ impl PaintItApp {
         }
     }
 
-    /// Toggle CapCut-style Video Timeline & Clip Inspector overlay on top of the live canvas!
+    /// Toggle CapCut-style Video Timeline & Docked Clip Inspector on top of the live canvas!
     pub fn toggle_video_overlay(&mut self) {
         self.show_video_overlay = !self.show_video_overlay;
         if !self.show_video_overlay {
             self.video_project.playing = false;
             self.audio_engine.stop();
         } else {
+            self.docked_inspector_focus_3d = false;
             self.set_toast(
-                "Video Timeline ON — drop videos/audio or drag a video clip straight onto a 3D Cube!".into(),
+                "Video Overlay ON — drop MP4/MKV/AVI/Audio directly or drag video onto a 3D Cube!".into(),
             );
         }
         self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
     }
 
-    /// Toggle Blender-Lite 3D Studio overlay & ensure a live `LayerKind::Scene3D` layer exists in the canvas!
+    /// Toggle Blender-Lite 3D Studio docked panel & ensure a live `LayerKind::Scene3D` layer exists in the canvas!
     pub fn toggle_3d_overlay(&mut self) {
         self.show_3d_overlay = !self.show_3d_overlay;
         if self.show_3d_overlay {
             self.ensure_3d_layer_exists();
             self.sync_linked_3d_textures();
+            self.docked_inspector_focus_3d = true;
             self.set_toast(
-                "3D Scene Layer ON — RMB Orbit, drag RGB Gizmos on canvas, or drag Video onto 3D Cube!".into(),
+                "3D Scene Layer ON — RMB Orbit, drag RGB Gizmos on canvas, or animate in the Unified Timeline!".into(),
             );
         }
         self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
@@ -2687,8 +2696,8 @@ impl PaintItApp {
             .to_string();
 
         match ext.as_str() {
-            "mp4" | "avi" | "mov" | "mkv" | "webm" | "m4v" => {
-                match video_io::import_video_file(&path, 24) {
+            "mp4" | "avi" | "mov" | "mkv" | "webm" | "m4v" | "wmv" | "ts" | "mts" => {
+                match video_io::import_video_file(&path, 360) {
                     Ok((frames, fps, audio)) => {
                         let dur = (frames.len() as f64 / fps.max(1.0) as f64).max(0.5);
                         let tr = self.video_project.find_track_idx(VideoTrackKind::Video, false);
@@ -2706,12 +2715,13 @@ impl PaintItApp {
                         clip.embedded_audio = audio.map(|(s, sr)| (Arc::new(s), sr));
                         let cid = self.video_project.add_clip(clip);
                         self.show_video_overlay = true;
+                        self.docked_inspector_focus_3d = false;
                         self.attach_video_clip_as_layer(cid, name.clone());
                         self.set_toast(format!(
-                            "Dropped video '{name}' ({dur:.1}s) onto Timeline & live Canvas Layer!"
+                            "Imported '{name}' ({dur:.1}s @ {fps:.0}fps) natively onto Unified Timeline & Canvas Layer!"
                         ));
                     }
-                    Err(e) => self.set_toast(format!("Video drop failed: {e}")),
+                    Err(e) => self.set_toast(format!("Video import failed: {e}")),
                 }
             }
             "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => {
@@ -3009,25 +3019,187 @@ impl eframe::App for PaintItApp {
         // 2. SIDE PANELS (Left 2D Tool/Brush/Color Dock when `2D` is ON; Right Layers & History Dock!)
         crate::ui::panels::render_side_panels(ctx, self, &mut actions);
 
-        // 3. BOTTOM UNIFIED VIDEO + 3D KEYFRAME TIMELINE DOCK (BEFORE CentralPanel so zero overlap!)
+        // 2B. INTEGRATED DOCKED INSPECTOR PANEL FOR VIDEO & 3D (Docked inside app UI by default!
+        //     Only becomes a floating pop-out window if the user clicks "Pop Out" or drags the header out!)
         let mut video_sigs = Vec::new();
-        if self.show_video_overlay {
+        let mut s3d_sigs = Vec::new();
+        let show_docked_vid = self.show_video_overlay && self.dock_video_inspector;
+        let show_docked_3d = self.show_3d_overlay && self.dock_3d_inspector;
+        let layer_list_for_3d: Vec<(u64, String)> = if self.show_3d_overlay {
+            self.active_doc()
+                .map(|d| {
+                    d.layers
+                        .iter()
+                        .filter(|l| !l.is_scene3d())
+                        .map(|l| (l.id, l.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if show_docked_vid || show_docked_3d {
+            // Pick active docked tab cleanly
+            let showing_3d = if show_docked_3d && show_docked_vid {
+                self.docked_inspector_focus_3d
+            } else {
+                show_docked_3d
+            };
+            let dock_resp = egui::SidePanel::right("tcs_integrated_inspector_dock")
+                .resizable(true)
+                .default_width(304.0)
+                .min_width(256.0)
+                .max_width(430.0)
+                .show(ctx, |ui| {
+                    // Integrated Header Strip (with Tabs when both Video & 3D are ON, plus "Pop Out" / Drag-to-Undock!)
+                    let hdr_resp = ui
+                        .horizontal(|ui| {
+                            if show_docked_vid && show_docked_3d {
+                                if ui
+                                    .selectable_label(
+                                        !self.docked_inspector_focus_3d,
+                                        egui::RichText::new("Video Clip")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(110, 190, 255)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.docked_inspector_focus_3d = false;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.docked_inspector_focus_3d,
+                                        egui::RichText::new("3D Studio")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(205, 130, 255)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.docked_inspector_focus_3d = true;
+                                }
+                            } else if showing_3d {
+                                ui.label(
+                                    egui::RichText::new("3D Studio")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(205, 130, 255)),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Video Clip Inspector")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(110, 190, 255)),
+                                );
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button("Pop Out")
+                                    .on_hover_text("Undock this panel into a movable floating window (or drag this header bar out!)")
+                                    .clicked()
+                                {
+                                    if showing_3d {
+                                        self.dock_3d_inspector = false;
+                                    } else {
+                                        self.dock_video_inspector = false;
+                                        self.video_ui.show_inspector_window = true;
+                                    }
+                                }
+                            });
+                        })
+                        .response;
+
+                    // Allow user to literally "pull" the docked inspector out of the UI by dragging its header!
+                    let pull = ui.interact(hdr_resp.rect, ui.id().with("tcs_pull_out_hdr"), egui::Sense::drag());
+                    if pull.dragged() && pull.drag_delta().length() > 14.0 {
+                        if showing_3d {
+                            self.dock_3d_inspector = false;
+                        } else {
+                            self.dock_video_inspector = false;
+                            self.video_ui.show_inspector_window = true;
+                        }
+                    }
+
+                    ui.separator();
+
+                    if showing_3d {
+                        let dragging_vid = self.video_ui.dragging_clip_outside_to_3d;
+                        crate::ui::studio3d_ui::render_studio_3d_contents(
+                            ctx,
+                            ui,
+                            &mut self.scene_3d,
+                            &mut self.studio3d_ui,
+                            &self.video_project,
+                            &layer_list_for_3d,
+                            dragging_vid,
+                            &mut s3d_sigs,
+                        );
+                    } else {
+                        crate::ui::video_studio::render_video_clip_inspector_contents(
+                            ui,
+                            &mut self.video_project,
+                            self.show_3d_overlay,
+                            &mut self.video_ui,
+                            &mut video_sigs,
+                        );
+                    }
+                });
+
+            // Del / Entf deletes selected 3D object when docked 3D panel is hovered!
+            if showing_3d
+                && dock_resp.response.hovered()
+                && !ctx.wants_keyboard_input()
+                && ctx.input(|i| i.key_pressed(Key::Delete))
+            {
+                if self.scene_3d.delete_selected_object() {
+                    s3d_sigs.push(Studio3DSignal::Toast("Deleted 3D object".into()));
+                }
+            }
+        }
+
+        // 3. ONE MASTER UNIFIED TIMELINE DOCK (2D Frame Animation + 3D Object/Camera Keyframes + Unlimited Video/Text/Audio!)
+        let show_master_timeline =
+            self.show_video_overlay || self.show_3d_overlay || self.show_timeline_panel;
+        let mut anim_acts = Vec::new();
+        if show_master_timeline {
+            let prev_ph = self.video_project.playhead_secs;
+            let doc_opt = self.documents.get_mut(self.active_doc_idx);
             crate::ui::video_studio::render_unified_timeline_dock(
                 ctx,
+                doc_opt,
+                &mut self.timeline_ui,
                 &mut self.video_project,
                 &mut self.scene_3d,
+                self.show_timeline_panel,
+                self.show_video_overlay,
                 self.show_3d_overlay,
                 &mut self.audio_engine,
                 &mut self.video_ui,
                 &mut video_sigs,
+                &mut anim_acts,
             );
-            // Sync 2D frame animation smoothly when Video Timeline plays!
-            if self.video_project.playing {
+
+            // Sync 2D Frame Animation automatically whenever the Master Unified Timeline plays OR scrubs!
+            let ph_changed = (self.video_project.playhead_secs - prev_ph).abs() > 1e-5;
+            if self.video_project.playing || ph_changed {
                 let ph = self.video_project.playhead_secs;
                 if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
                     if doc.animation.frames.len() > 1 {
-                        let af = ((ph * doc.animation.fps.max(1.0) as f64).floor() as usize)
-                            % doc.animation.frames.len();
+                        let total = doc.animation.frames.len();
+                        let raw_idx = (ph * doc.animation.fps.max(1.0) as f64).floor() as usize;
+                        let af = match doc.animation.playback_mode {
+                            crate::engine::PlaybackMode::Loop => raw_idx % total,
+                            crate::engine::PlaybackMode::Once => raw_idx.min(total - 1),
+                            crate::engine::PlaybackMode::PingPong => {
+                                let span = (total * 2 - 2).max(1);
+                                let p = raw_idx % span;
+                                if p < total { p } else { span - p }
+                            }
+                        };
                         if af != doc.animation.current_frame {
                             doc.switch_frame(af);
                         }
@@ -3036,113 +3208,97 @@ impl eframe::App for PaintItApp {
             }
         }
 
-        // 4. OPTIONAL 2D FRAME ANIMATION TIMELINE DOCK (F11) — BEFORE CentralPanel!
-        if self.show_timeline_panel {
-            let dark = self.config.dark_mode;
-            let mut open = self.show_timeline_panel;
-            let tl_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                self.timeline_ui.draw(ctx, doc, dark, &mut open)
-            } else {
-                Vec::new()
-            };
-            self.show_timeline_panel = open;
-            for ta in tl_acts {
-                match ta {
-                    TimelineAction::SwitchFrame(idx) => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.switch_frame(idx);
-                        }
+        // Process 2D Frame Animation actions emitted from the Master Unified Timeline!
+        for ta in anim_acts {
+            match ta {
+                TimelineAction::SwitchFrame(idx) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.switch_frame(idx);
                     }
-                    TimelineAction::AddBlankFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.add_blank_frame();
-                        }
+                }
+                TimelineAction::AddBlankFrame => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.add_blank_frame();
                     }
-                    TimelineAction::AddFrameFromBase => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.add_frame_from_base();
-                        }
+                }
+                TimelineAction::AddFrameFromBase => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.add_frame_from_base();
                     }
-                    TimelineAction::AddEmptyTransparentFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.add_empty_transparent_frame();
-                        }
+                }
+                TimelineAction::AddEmptyTransparentFrame => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.add_empty_transparent_frame();
                     }
-                    TimelineAction::SetBaseFromFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.set_base_from_current_frame();
-                        }
-                        self.set_toast("Set current frame as Animation Base Image!".to_string());
+                }
+                TimelineAction::SetBaseFromFrame => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.set_base_from_current_frame();
                     }
-                    TimelineAction::SetBaseFromLayer => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.set_base_from_active_layer();
-                        }
-                        self.set_toast("Set active layer as Animation Base Image!".to_string());
+                    self.set_toast("Set current frame as Animation Base Image!".to_string());
+                }
+                TimelineAction::SetBaseFromLayer => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.set_base_from_active_layer();
                     }
-                    TimelineAction::ClearBaseImage => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.clear_base_image();
-                        }
-                        self.set_toast("Cleared Animation Base Image".to_string());
+                    self.set_toast("Set active layer as Animation Base Image!".to_string());
+                }
+                TimelineAction::ClearBaseImage => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.clear_base_image();
                     }
-                    TimelineAction::DuplicateFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.duplicate_frame();
-                        }
+                    self.set_toast("Cleared Animation Base Image".to_string());
+                }
+                TimelineAction::DuplicateFrame => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.duplicate_frame();
                     }
-                    TimelineAction::DeleteFrame(idx) => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.delete_frame(idx);
-                        }
+                }
+                TimelineAction::DeleteFrame(idx) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.delete_frame(idx);
                     }
-                    TimelineAction::MoveFrame(from, to) => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.move_frame(from, to);
-                        }
+                }
+                TimelineAction::MoveFrame(from, to) => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.move_frame(from, to);
                     }
-                    TimelineAction::ReverseFrames => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.reverse_frames();
-                        }
+                }
+                TimelineAction::ReverseFrames => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.reverse_frames();
                     }
-                    TimelineAction::TogglePlay => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.sync_active_to_frame();
-                            doc.animation.playing = !doc.animation.playing;
-                            doc.animation.accum_secs = 0.0;
-                            doc.mark_dirty_all();
-                        }
-                    }
-                    TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
-                    TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
-                    TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
-                    TimelineAction::OnionChanged => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.sync_active_to_frame();
-                            doc.mark_dirty_all();
-                        }
+                }
+                TimelineAction::TogglePlay => {
+                    self.video_project.playing = !self.video_project.playing;
+                }
+                TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
+                TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
+                TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
+                TimelineAction::OnionChanged => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.sync_active_to_frame();
+                        doc.mark_dirty_all();
                     }
                 }
             }
         }
 
-        // 5. SYNC LIVE VIDEO & 3D LAYERS (0ms cached when static!) -> UPLOAD GPU TEXTURES -> UNIFIED CANVAS!
+        // 4. SYNC LIVE VIDEO & 3D LAYERS (0ms cached when static!) -> UPLOAD GPU TEXTURES -> UNIFIED CANVAS!
         self.sync_unified_dynamic_layers();
         self.sync_gpu_textures(ctx);
         crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
 
-        // 6. FLOATING OVERLAY INSPECTORS (NEVER replace or hide the main canvas or 2D tools!)
+        // 5. OPTIONAL FLOATING WINDOWS (Only shown if explicitly popped out by user, plus Audio Pop-Out!)
         crate::ui::vector_panel::render_vector_logo_panel(ctx, self, &mut actions);
 
         // Alternate History Pop-out Version Control Graph Window!
@@ -3184,43 +3340,45 @@ impl eframe::App for PaintItApp {
             }
         }
 
-        // Video Clip & Cubic-Bezier Keyframe Inspector Floating Overlay
-        if self.show_video_overlay {
-            crate::ui::video_studio::render_video_clip_inspector_window(
+        // Video Clip Inspector Floating Pop-Out (ONLY when user clicked "Pop Out" / pulled it out!)
+        if self.show_video_overlay && !self.dock_video_inspector {
+            let mut open_v = self.video_ui.show_inspector_window;
+            crate::ui::video_studio::render_video_clip_inspector_floating_window(
                 ctx,
                 &mut self.video_project,
                 self.show_3d_overlay,
                 &mut self.video_ui,
+                &mut open_v,
+                &mut self.dock_video_inspector,
                 &mut video_sigs,
             );
+            self.video_ui.show_inspector_window = open_v;
+            if !open_v {
+                // Closing floating pop-out re-docks it cleanly so next time Video is used it's right in the UI!
+                self.dock_video_inspector = true;
+                self.video_ui.show_inspector_window = true;
+            }
         }
 
-        // Blender-Lite 3D Studio Floating Overlay (supports dropping dragged Video Clips directly onto 3D objects!)
-        let mut s3d_sigs = Vec::new();
-        if self.show_3d_overlay {
-            let layer_list: Vec<(u64, String)> = self
-                .active_doc()
-                .map(|d| {
-                    d.layers
-                        .iter()
-                        .filter(|l| !l.is_scene3d())
-                        .map(|l| (l.id, l.name.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+        // 3D Studio Floating Pop-Out (ONLY when user clicked "Pop Out" / pulled it out!)
+        if self.show_3d_overlay && !self.dock_3d_inspector {
             let dragging_vid = self.video_ui.dragging_clip_outside_to_3d;
             let mut open_3d = self.show_3d_overlay;
-            crate::ui::studio3d_ui::render_studio_3d_overlay(
+            crate::ui::studio3d_ui::render_studio_3d_floating_window(
                 ctx,
                 &mut self.scene_3d,
                 &mut self.studio3d_ui,
                 &self.video_project,
-                &layer_list,
+                &layer_list_for_3d,
                 dragging_vid,
                 &mut open_3d,
+                &mut self.dock_3d_inspector,
                 &mut s3d_sigs,
             );
             self.show_3d_overlay = open_3d;
+            if !open_3d {
+                self.dock_3d_inspector = true;
+            }
         }
 
         // Audacity-Grade Audio Studio Floating Pop-Out Window!
@@ -3452,9 +3610,9 @@ impl eframe::App for PaintItApp {
         // Optional automated screenshot capture (`--screenshot <path>`)
         if self.auto_screenshot.is_some() {
             self.frame_count += 1;
-            if self.frame_count == 5 {
+            if self.frame_count == 15 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            } else if self.frame_count < 5 {
+            } else if self.frame_count < 15 {
                 ctx.request_repaint();
             }
             let captured = ctx.input(|i| {

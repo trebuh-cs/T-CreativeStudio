@@ -4145,6 +4145,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "windows 0.58.0",
  "winresource",
 ]
 
