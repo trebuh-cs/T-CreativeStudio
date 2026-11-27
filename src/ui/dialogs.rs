@@ -1,0 +1,811 @@
+use egui::{pos2, vec2, Color32, ComboBox, Pos2, RichText, Sense, Shape, Stroke, Ui, Window};
+
+use crate::app::{AppAction, PaintItApp};
+use crate::effects::{adjustments, CurveChannel, EffectConfig};
+use crate::engine::{BlendMode, ColorRgba, FloatingOverlay, ResampleMethod, Surface};
+
+use super::{TPX_EMERALD, TPX_MINT};
+
+#[derive(Clone)]
+pub struct NewImageDialog {
+    pub width: u32,
+    pub height: u32,
+    pub bg_mode: NewBgMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NewBgMode {
+    White,
+    Transparent,
+    Black,
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone)]
+pub struct ResizeDialog {
+    pub width: u32,
+    pub height: u32,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub maintain_aspect: bool,
+    pub by_percent: bool,
+    pub percent: f32,
+    pub method: ResampleMethod,
+}
+
+#[derive(Clone)]
+pub struct CanvasSizeDialog {
+    pub width: u32,
+    pub height: u32,
+    pub anchor_x: i32, // -1, 0, 1
+    pub anchor_y: i32, // -1, 0, 1
+    pub bg_mode: NewBgMode,
+}
+
+#[derive(Clone)]
+pub struct LayerPropsDialog {
+    pub layer_index: usize,
+    pub name: String,
+    pub visible: bool,
+    pub blend_mode: BlendMode,
+    pub opacity: u8,
+    pub orig_name: String,
+    pub orig_visible: bool,
+    pub orig_blend_mode: BlendMode,
+    pub orig_opacity: u8,
+}
+
+#[derive(Clone)]
+pub struct EffectDialogState {
+    pub config: EffectConfig,
+    pub initial_config: EffectConfig,
+    pub source_surface: Surface,
+    pub target_layer_index: usize,
+    pub histogram: [f32; 256],
+    pub dirty_preview: bool,
+}
+
+#[derive(Clone)]
+pub struct JpegQualityDialog {
+    pub path: std::path::PathBuf,
+    pub quality: u8,
+}
+
+pub fn render_dialogs(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
+    render_new_image_dialog(ctx, app, actions);
+    render_resize_dialog(ctx, app);
+    render_canvas_size_dialog(ctx, app);
+    render_layer_props_dialog(ctx, app);
+    render_effect_dialog(ctx, app);
+    render_jpeg_dialog(ctx, app);
+    render_about_dialog(ctx, app);
+}
+
+fn bg_mode_color(mode: NewBgMode, primary: ColorRgba, secondary: ColorRgba) -> ColorRgba {
+    match mode {
+        NewBgMode::White => ColorRgba::WHITE,
+        NewBgMode::Transparent => ColorRgba::TRANSPARENT,
+        NewBgMode::Black => ColorRgba::BLACK,
+        NewBgMode::Primary => primary,
+        NewBgMode::Secondary => secondary,
+    }
+}
+
+fn render_new_image_dialog(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
+    let Some(mut dlg) = app.new_image_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut create = false;
+    let mut cancel = false;
+
+    Window::new("New Image — PaintIt")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(RichText::new("Quick Presets:").weak());
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, w, h) in [
+                    ("800×600", 800, 600),
+                    ("1280×720", 1280, 720),
+                    ("1920×1080", 1920, 1080),
+                    ("1024×1024", 1024, 1024),
+                    ("2560×1440", 2560, 1440),
+                ] {
+                    if ui.small_button(lbl).clicked() {
+                        dlg.width = w;
+                        dlg.height = h;
+                    }
+                }
+            });
+            ui.separator();
+            egui::Grid::new("new_img_grid").num_columns(2).show(ui, |ui| {
+                ui.label("Width (px):");
+                ui.add(egui::DragValue::new(&mut dlg.width).range(1..=16384));
+                ui.end_row();
+                ui.label("Height (px):");
+                ui.add(egui::DragValue::new(&mut dlg.height).range(1..=16384));
+                ui.end_row();
+                ui.label("Background:");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut dlg.bg_mode, NewBgMode::White, "White");
+                    ui.selectable_value(&mut dlg.bg_mode, NewBgMode::Transparent, "Transparent");
+                    ui.selectable_value(&mut dlg.bg_mode, NewBgMode::Black, "Black");
+                    ui.selectable_value(&mut dlg.bg_mode, NewBgMode::Primary, "Primary");
+                });
+                ui.end_row();
+            });
+
+            let mb = (dlg.width as f64 * dlg.height as f64 * 4.0) / (1024.0 * 1024.0);
+            ui.label(RichText::new(format!("Uncompressed layer size: {mb:.2} MB")).weak().size(11.0));
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Create").strong().color(TPX_EMERALD)).clicked() {
+                    create = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if create {
+        let bg = bg_mode_color(dlg.bg_mode, app.primary_color, app.secondary_color);
+        actions.push(AppAction::CreateNewDoc(dlg.width, dlg.height, bg));
+        app.new_image_dialog = None;
+    } else if !open || cancel {
+        app.new_image_dialog = None;
+    } else {
+        app.new_image_dialog = Some(dlg);
+    }
+}
+
+fn render_resize_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.resize_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut apply = false;
+    let mut cancel = false;
+
+    Window::new("Resize Image")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut dlg.by_percent, false, "By Absolute Size");
+                ui.selectable_value(&mut dlg.by_percent, true, "By Percentage");
+            });
+            ui.separator();
+
+            if dlg.by_percent {
+                if ui.add(egui::Slider::new(&mut dlg.percent, 5.0..=500.0).suffix("%").text("Scale")).changed() {
+                    dlg.width = ((dlg.orig_w as f32 * dlg.percent / 100.0).round() as u32).max(1);
+                    dlg.height = ((dlg.orig_h as f32 * dlg.percent / 100.0).round() as u32).max(1);
+                }
+                ui.label(RichText::new(format!("Result: {} × {} px", dlg.width, dlg.height)).weak());
+            } else {
+                ui.checkbox(&mut dlg.maintain_aspect, "Maintain aspect ratio");
+                egui::Grid::new("resize_grid").num_columns(2).show(ui, |ui| {
+                    ui.label("Width:");
+                    if ui.add(egui::DragValue::new(&mut dlg.width).range(1..=16384)).changed() && dlg.maintain_aspect {
+                        let ratio = dlg.orig_h as f64 / dlg.orig_w.max(1) as f64;
+                        dlg.height = ((dlg.width as f64 * ratio).round() as u32).max(1);
+                    }
+                    ui.end_row();
+                    ui.label("Height:");
+                    if ui.add(egui::DragValue::new(&mut dlg.height).range(1..=16384)).changed() && dlg.maintain_aspect {
+                        let ratio = dlg.orig_w as f64 / dlg.orig_h.max(1) as f64;
+                        dlg.width = ((dlg.height as f64 * ratio).round() as u32).max(1);
+                    }
+                    ui.end_row();
+                });
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("Resampling:");
+                ComboBox::from_id_salt("resize_method")
+                    .selected_text(dlg.method.name())
+                    .show_ui(ui, |ui| {
+                        for m in ResampleMethod::ALL {
+                            ui.selectable_value(&mut dlg.method, m, m.name());
+                        }
+                    });
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("OK").strong().color(TPX_EMERALD)).clicked() {
+                    apply = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if apply {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.resize_image(dlg.width, dlg.height, dlg.method);
+            doc.viewport.fit_requested = true;
+        }
+        app.resize_dialog = None;
+    } else if !open || cancel {
+        app.resize_dialog = None;
+    } else {
+        app.resize_dialog = Some(dlg);
+    }
+}
+
+fn render_canvas_size_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.canvas_size_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut apply = false;
+    let mut cancel = false;
+
+    Window::new("Canvas Size")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            egui::Grid::new("canvas_sz_grid").num_columns(2).show(ui, |ui| {
+                ui.label("New Width:");
+                ui.add(egui::DragValue::new(&mut dlg.width).range(1..=16384));
+                ui.end_row();
+                ui.label("New Height:");
+                ui.add(egui::DragValue::new(&mut dlg.height).range(1..=16384));
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.label("Anchor:");
+            egui::Grid::new("anchor_grid").spacing(vec2(3.0, 3.0)).show(ui, |ui| {
+                let labels = [
+                    ["TL", "T", "TR"],
+                    ["L", "C", "R"],
+                    ["BL", "B", "BR"],
+                ];
+                for (ry, ay) in [-1, 0, 1].into_iter().enumerate() {
+                    for (rx, ax) in [-1, 0, 1].into_iter().enumerate() {
+                        let sel = dlg.anchor_x == ax && dlg.anchor_y == ay;
+                        if ui.selectable_label(sel, labels[ry][rx]).clicked() {
+                            dlg.anchor_x = ax;
+                            dlg.anchor_y = ay;
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Fill:");
+                ui.selectable_value(&mut dlg.bg_mode, NewBgMode::Transparent, "Transparent");
+                ui.selectable_value(&mut dlg.bg_mode, NewBgMode::Secondary, "Secondary");
+                ui.selectable_value(&mut dlg.bg_mode, NewBgMode::White, "White");
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("OK").strong().color(TPX_EMERALD)).clicked() {
+                    apply = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if apply {
+        let fill = bg_mode_color(dlg.bg_mode, app.primary_color, app.secondary_color);
+        if let Some(doc) = app.active_doc_mut() {
+            doc.resize_canvas(dlg.width, dlg.height, dlg.anchor_x, dlg.anchor_y, fill);
+        }
+        app.canvas_size_dialog = None;
+    } else if !open || cancel {
+        app.canvas_size_dialog = None;
+    } else {
+        app.canvas_size_dialog = Some(dlg);
+    }
+}
+
+fn render_layer_props_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.layer_props_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut ok = false;
+    let mut cancel = false;
+    let mut changed = false;
+
+    Window::new("Layer Properties")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            egui::Grid::new("layer_props_grid").num_columns(2).show(ui, |ui| {
+                ui.label("Name:");
+                if ui.text_edit_singleline(&mut dlg.name).changed() {
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label("Visible:");
+                if ui.checkbox(&mut dlg.visible, "").changed() {
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label("Blend Mode:");
+                ComboBox::from_id_salt("layer_props_blend")
+                    .selected_text(dlg.blend_mode.name())
+                    .show_ui(ui, |ui| {
+                        for bm in BlendMode::ALL {
+                            if ui.selectable_value(&mut dlg.blend_mode, bm, bm.name()).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("Opacity:");
+                if ui.add(egui::Slider::new(&mut dlg.opacity, 0..=255)).changed() {
+                    changed = true;
+                }
+                ui.end_row();
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("OK").strong().color(TPX_EMERALD)).clicked() {
+                    ok = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if changed {
+        if let Some(doc) = app.active_doc_mut() {
+            if let Some(l) = doc.layers.get_mut(dlg.layer_index) {
+                l.name = dlg.name.clone();
+                l.visible = dlg.visible;
+                l.blend_mode = dlg.blend_mode;
+                l.opacity = dlg.opacity;
+                doc.mark_dirty_all();
+            }
+        }
+    }
+
+    if ok {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.push_history("Layer Properties");
+        }
+        app.layer_props_dialog = None;
+    } else if cancel || !open {
+        if let Some(doc) = app.active_doc_mut() {
+            if let Some(l) = doc.layers.get_mut(dlg.layer_index) {
+                l.name = dlg.orig_name;
+                l.visible = dlg.orig_visible;
+                l.blend_mode = dlg.orig_blend_mode;
+                l.opacity = dlg.orig_opacity;
+                doc.mark_dirty_all();
+            }
+        }
+        app.layer_props_dialog = None;
+    } else {
+        app.layer_props_dialog = Some(dlg);
+    }
+}
+
+fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.effect_dialog.clone() else {
+        return;
+    };
+
+    let mut open = true;
+    let mut commit = false;
+    let mut cancel = false;
+    let mut param_changed = false;
+
+    Window::new(dlg.config.name())
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(pos2(300.0, 120.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(300.0);
+            param_changed |= render_effect_controls(ui, &mut dlg.config, &dlg.histogram);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("OK").strong().color(TPX_EMERALD)).clicked() {
+                    commit = true;
+                }
+                if ui.button("Reset").clicked() {
+                    dlg.config = dlg.initial_config.clone();
+                    param_changed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if param_changed {
+        dlg.dirty_preview = true;
+    }
+
+    // Recompute live preview overlay when parameters change!
+    if dlg.dirty_preview {
+        let pri = app.primary_color;
+        let sec = app.secondary_color;
+        if let Some(doc) = app.active_doc_mut() {
+            let preview = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
+            doc.set_overlay(Some(FloatingOverlay {
+                target_layer_index: dlg.target_layer_index,
+                replace_layer: true,
+                surface: preview,
+            }));
+        }
+        dlg.dirty_preview = false;
+    }
+
+    if commit {
+        let pri = app.primary_color;
+        let sec = app.secondary_color;
+        let eff_name = dlg.config.name();
+        app.last_effect = Some(dlg.config.clone());
+        if let Some(doc) = app.active_doc_mut() {
+            let final_surf = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
+            if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
+                layer.surface = final_surf;
+                layer.mark_modified();
+            }
+            doc.set_overlay(None);
+            doc.push_history(eff_name);
+        }
+        app.effect_dialog = None;
+    } else if cancel || !open {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.set_overlay(None);
+        }
+        app.effect_dialog = None;
+    } else {
+        app.effect_dialog = Some(dlg);
+    }
+}
+
+fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32; 256]) -> bool {
+    let mut c = false;
+    match cfg {
+        EffectConfig::BrightnessContrast { brightness, contrast } => {
+            c |= ui.add(egui::Slider::new(brightness, -100.0..=100.0).text("Brightness")).changed();
+            c |= ui.add(egui::Slider::new(contrast, -100.0..=100.0).text("Contrast")).changed();
+        }
+        EffectConfig::HueSaturation { hue, saturation, lightness } => {
+            c |= ui.add(egui::Slider::new(hue, -180.0..=180.0).suffix("°").text("Hue")).changed();
+            c |= ui.add(egui::Slider::new(saturation, 0.0..=200.0).suffix("%").text("Saturation")).changed();
+            c |= ui.add(egui::Slider::new(lightness, -100.0..=100.0).text("Lightness")).changed();
+        }
+        EffectConfig::Levels { in_black, in_white, gamma, out_black, out_white } => {
+            // Render real live luminance histogram!
+            let (rect, _) = ui.allocate_exact_size(vec2(280.0, 82.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, 3.0, Color32::from_rgb(18, 21, 25));
+            for (i, &val) in histogram.iter().enumerate() {
+                let x = rect.min.x + (i as f32 / 255.0) * rect.width();
+                let h = val * (rect.height() - 4.0);
+                p.line_segment(
+                    [pos2(x, rect.max.y - 2.0), pos2(x, rect.max.y - 2.0 - h)],
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(73, 236, 193, 190)),
+                );
+            }
+            // Input black / white vertical indicators
+            let bx = rect.min.x + (*in_black as f32 / 255.0) * rect.width();
+            let wx = rect.min.x + (*in_white as f32 / 255.0) * rect.width();
+            p.line_segment([pos2(bx, rect.min.y), pos2(bx, rect.max.y)], Stroke::new(1.5, TPX_EMERALD));
+            p.line_segment([pos2(wx, rect.min.y), pos2(wx, rect.max.y)], Stroke::new(1.5, Color32::WHITE));
+            p.rect_stroke(rect, 3.0, Stroke::new(1.0, Color32::from_gray(70)), egui::StrokeKind::Inside);
+
+            ui.add_space(4.0);
+            c |= ui.add(egui::Slider::new(in_black, 0..=254).text("Input Black")).changed();
+            c |= ui.add(egui::Slider::new(in_white, 1..=255).text("Input White")).changed();
+            if *in_black >= *in_white {
+                *in_white = (*in_black + 1).min(255);
+            }
+            c |= ui.add(egui::Slider::new(gamma, 0.1..=4.0).logarithmic(true).text("Gamma")).changed();
+            c |= ui.add(egui::Slider::new(out_black, 0..=255).text("Output Black")).changed();
+            c |= ui.add(egui::Slider::new(out_white, 0..=255).text("Output White")).changed();
+        }
+        EffectConfig::Curves { points, channel } => {
+            ui.horizontal(|ui| {
+                ui.label("Channel:");
+                ComboBox::from_id_salt("curves_channel")
+                    .selected_text(channel.name())
+                    .show_ui(ui, |ui| {
+                        for ch in CurveChannel::ALL {
+                            if ui.selectable_value(channel, ch, ch.name()).changed() {
+                                c = true;
+                            }
+                        }
+                    });
+                if ui.small_button("Reset Curve").clicked() {
+                    *points = vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]];
+                    c = true;
+                }
+            });
+            ui.label(RichText::new("Drag points or click to add · Right-click point to remove").weak().size(10.5));
+
+            let (rect, resp) = ui.allocate_exact_size(vec2(260.0, 220.0), Sense::click_and_drag());
+            let p = ui.painter();
+            p.rect_filled(rect, 4.0, Color32::from_rgb(18, 21, 25));
+
+            // 4x4 grid + histogram backdrop
+            for i in 1..4 {
+                let t = i as f32 / 4.0;
+                let gx = rect.min.x + rect.width() * t;
+                let gy = rect.min.y + rect.height() * t;
+                p.line_segment([pos2(gx, rect.min.y), pos2(gx, rect.max.y)], Stroke::new(0.8, Color32::from_gray(42)));
+                p.line_segment([pos2(rect.min.x, gy), pos2(rect.max.x, gy)], Stroke::new(0.8, Color32::from_gray(42)));
+            }
+            p.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.min.y)], Stroke::new(0.8, Color32::from_gray(58)));
+
+            // Handle mouse interaction on curve graph
+            if let Some(mp) = resp.interact_pointer_pos() {
+                let nx = ((mp.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let ny = (1.0 - (mp.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                let nearest = points
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (a[0] - nx).hypot(a[1] - ny);
+                        let db = (b[0] - nx).hypot(b[1] - ny);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, pt)| (i, (pt[0] - nx).hypot(pt[1] - ny)));
+
+                if resp.secondary_clicked() {
+                    if let Some((idx, d)) = nearest {
+                        if d < 0.08 && points.len() > 2 && idx != 0 && idx != points.len() - 1 {
+                            points.remove(idx);
+                            c = true;
+                        }
+                    }
+                } else if resp.dragged() || resp.clicked() {
+                    if let Some((idx, d)) = nearest {
+                        if d < 0.09 || resp.dragged() {
+                            if idx == 0 {
+                                points[idx][1] = ny;
+                            } else if idx == points.len() - 1 {
+                                points[idx][1] = ny;
+                            } else {
+                                points[idx] = [nx.clamp(0.02, 0.98), ny];
+                            }
+                            c = true;
+                        } else if resp.clicked() && points.len() < 12 {
+                            points.push([nx, ny]);
+                            points.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+                            c = true;
+                        }
+                    }
+                }
+            }
+
+            // Draw evaluated smooth LUT curve
+            let lut = adjustments::build_curve_lut(points);
+            let curve_col = match channel {
+                CurveChannel::Rgb => TPX_EMERALD,
+                CurveChannel::Red => Color32::from_rgb(255, 85, 85),
+                CurveChannel::Green => Color32::from_rgb(80, 245, 110),
+                CurveChannel::Blue => Color32::from_rgb(90, 165, 255),
+            };
+            let curve_pts: Vec<Pos2> = (0..=255)
+                .step_by(3)
+                .map(|i| {
+                    let x = rect.min.x + (i as f32 / 255.0) * rect.width();
+                    let y = rect.max.y - (lut[i] as f32 / 255.0) * rect.height();
+                    pos2(x, y)
+                })
+                .collect();
+            p.add(Shape::line(curve_pts, Stroke::new(2.0, curve_col)));
+
+            // Control points
+            for pt in points.iter() {
+                let sp = pos2(rect.min.x + pt[0] * rect.width(), rect.max.y - pt[1] * rect.height());
+                p.circle_filled(sp, 5.0, Color32::WHITE);
+                p.circle_stroke(sp, 5.0, Stroke::new(1.5, curve_col));
+            }
+            p.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_gray(75)), egui::StrokeKind::Inside);
+        }
+        EffectConfig::Posterize { levels } => {
+            c |= ui.add(egui::Slider::new(levels, 2..=64).text("Levels")).changed();
+        }
+        EffectConfig::TemperatureTint { temperature, tint } => {
+            c |= ui.add(egui::Slider::new(temperature, -100.0..=100.0).text("Temperature")).changed();
+            c |= ui.add(egui::Slider::new(tint, -100.0..=100.0).text("Tint")).changed();
+        }
+        EffectConfig::GaussianBlur { radius } => {
+            c |= ui.add(egui::Slider::new(radius, 0.0..=80.0).text("Radius")).changed();
+        }
+        EffectConfig::BoxBlur { radius } => {
+            c |= ui.add(egui::Slider::new(radius, 1..=50).text("Radius")).changed();
+        }
+        EffectConfig::MotionBlur { angle, distance } => {
+            c |= ui.add(egui::Slider::new(angle, 0.0..=360.0).suffix("°").text("Angle")).changed();
+            c |= ui.add(egui::Slider::new(distance, 1..=80).text("Distance")).changed();
+        }
+        EffectConfig::RadialBlur { angle } => {
+            c |= ui.add(egui::Slider::new(angle, 1.0..=45.0).suffix("°").text("Angle")).changed();
+        }
+        EffectConfig::ZoomBlur { amount } => {
+            c |= ui.add(egui::Slider::new(amount, 1.0..=100.0).text("Zoom Amount")).changed();
+        }
+        EffectConfig::AddNoise { intensity, saturation, coverage, seed } => {
+            c |= ui.add(egui::Slider::new(intensity, 0.0..=100.0).text("Intensity")).changed();
+            c |= ui.add(egui::Slider::new(saturation, 0.0..=400.0).text("Color Saturation")).changed();
+            c |= ui.add(egui::Slider::new(coverage, 0.0..=100.0).suffix("%").text("Coverage")).changed();
+            if ui.button("Reseed Noise").clicked() {
+                *seed = seed.wrapping_add(137);
+                c = true;
+            }
+        }
+        EffectConfig::Median { radius, percentile } => {
+            c |= ui.add(egui::Slider::new(radius, 1..=8).text("Radius")).changed();
+            c |= ui.add(egui::Slider::new(percentile, 0.0..=100.0).suffix("%").text("Percentile")).changed();
+        }
+        EffectConfig::Sharpen { amount } => {
+            c |= ui.add(egui::Slider::new(amount, 0.0..=20.0).text("Amount")).changed();
+        }
+        EffectConfig::Glow { radius, brightness, contrast } => {
+            c |= ui.add(egui::Slider::new(radius, 1.0..=20.0).text("Radius")).changed();
+            c |= ui.add(egui::Slider::new(brightness, -100.0..=100.0).text("Brightness")).changed();
+            c |= ui.add(egui::Slider::new(contrast, -100.0..=100.0).text("Contrast")).changed();
+        }
+        EffectConfig::Vignette { radius, density } => {
+            c |= ui.add(egui::Slider::new(radius, 0.2..=1.6).text("Radius")).changed();
+            c |= ui.add(egui::Slider::new(density, 0.0..=1.0).text("Density")).changed();
+        }
+        EffectConfig::EdgeDetect { angle } | EffectConfig::Emboss { angle } => {
+            c |= ui.add(egui::Slider::new(angle, 0.0..=360.0).suffix("°").text("Angle")).changed();
+        }
+        EffectConfig::Outline { thickness, intensity } => {
+            c |= ui.add(egui::Slider::new(thickness, 1..=10).text("Thickness")).changed();
+            c |= ui.add(egui::Slider::new(intensity, 0.0..=100.0).text("Intensity")).changed();
+        }
+        EffectConfig::Pixelate { cell_size } => {
+            c |= ui.add(egui::Slider::new(cell_size, 2..=100).text("Cell Size")).changed();
+        }
+        EffectConfig::Bulge { amount } => {
+            c |= ui.add(egui::Slider::new(amount, -100.0..=100.0).text("Bulge / Pinch")).changed();
+        }
+        EffectConfig::Twist { amount, size } => {
+            c |= ui.add(egui::Slider::new(amount, -180.0..=180.0).suffix("°").text("Amount")).changed();
+            c |= ui.add(egui::Slider::new(size, 0.2..=2.0).text("Size")).changed();
+        }
+        EffectConfig::FrostedGlass { scatter, seed } => {
+            c |= ui.add(egui::Slider::new(scatter, 1..=25).text("Maximum Scatter")).changed();
+            if ui.button("Reseed").clicked() {
+                *seed = seed.wrapping_add(31);
+                c = true;
+            }
+        }
+        EffectConfig::OilPainting { brush_size, coarseness } => {
+            c |= ui.add(egui::Slider::new(brush_size, 1..=7).text("Brush Size")).changed();
+            c |= ui.add(egui::Slider::new(coarseness, 3..=64).text("Coarseness")).changed();
+        }
+        EffectConfig::PencilSketch { tip_size, range } => {
+            c |= ui.add(egui::Slider::new(tip_size, 1..=15).text("Pencil Tip Size")).changed();
+            c |= ui.add(egui::Slider::new(range, -20.0..=20.0).text("Range")).changed();
+        }
+        EffectConfig::Clouds { scale, roughness, seed } => {
+            c |= ui.add(egui::Slider::new(scale, 16.0..=400.0).text("Scale")).changed();
+            c |= ui.add(egui::Slider::new(roughness, 0.1..=0.95).text("Roughness")).changed();
+            if ui.button("Reseed Clouds").clicked() {
+                *seed = seed.wrapping_add(991);
+                c = true;
+            }
+        }
+        EffectConfig::GridLines { cell_size, line_width } => {
+            c |= ui.add(egui::Slider::new(cell_size, 4..=128).text("Cell Size")).changed();
+            c |= ui.add(egui::Slider::new(line_width, 1..=12).text("Line Width")).changed();
+        }
+    }
+    c
+}
+
+fn render_jpeg_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.jpeg_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut save = false;
+    let mut cancel = false;
+
+    Window::new("JPEG Save Configuration")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.add(egui::Slider::new(&mut dlg.quality, 10..=100).text("Quality"));
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Save").strong().color(TPX_EMERALD)).clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if save {
+        let res = app
+            .active_doc()
+            .map(|d| crate::io::save_document(d, &dlg.path, dlg.quality));
+        match res {
+            Some(Ok(())) => {
+                if let Some(doc) = app.active_doc_mut() {
+                    doc.file_path = Some(dlg.path.clone());
+                    if let Some(name) = dlg.path.file_name().and_then(|s| s.to_str()) {
+                        doc.title = name.to_string();
+                    }
+                    doc.dirty_saved = false;
+                }
+                app.config.push_recent(dlg.path);
+                app.set_toast("Saved JPEG image!".to_string());
+            }
+            Some(Err(e)) => app.set_toast(format!("Save error: {e}")),
+            None => {}
+        }
+        app.jpeg_dialog = None;
+    } else if !open || cancel {
+        app.jpeg_dialog = None;
+    } else {
+        app.jpeg_dialog = Some(dlg);
+    }
+}
+
+fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    if !app.show_about_dialog {
+        return;
+    }
+    let mut open = true;
+    Window::new("About PaintIt")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                if let Some(tex) = &app.tpx_logo_tex {
+                    ui.image((tex.id(), vec2(110.0, 110.0)));
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("PaintIt v0.1.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("Powered by TPX · Built in Rust").color(TPX_MINT));
+                ui.add_space(8.0);
+                ui.label("A super-fast native Paint.NET clone with multi-threaded");
+                ui.label("layer compositing, 19 tools, 14 blend modes, live-preview");
+                ui.label("adjustments & effects, and native .pit layered project files.");
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new("Key Shortcuts").strong());
+                ui.label("B: Brush · E: Eraser · P: Pencil · F: Bucket · G: Gradient · T: Text");
+                ui.label("S: Select Cycle · M: Move Cycle · K: Picker · L: Clone · R: Recolor · O: Shapes");
+                ui.label("X: Swap Colors · [ / ]: Brush Size · Space+Drag: Pan · Ctrl+Z/Y: Undo/Redo");
+                ui.label("F4: Layer Props · F5-F8: Panels · Ctrl+B: Fit · Ctrl+0: 100%");
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    app.show_about_dialog = false;
+                }
+            });
+        });
+    if !open {
+        app.show_about_dialog = false;
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "paintit"
+version = "0.1.0"
+edition = "2021"
+description = "PaintIt — A super-fast native Paint.NET clone powered by TPX"
+authors = ["Tristan (TPX)"]
+build = "build.rs"
+
+[[bin]]
+name = "PaintIt"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+egui = "0.31"
+image = { version = "0.25", default-features = true }
+rayon = "1.10"
+rfd = "0.15"
+arboard = "3.4"
+fontdb = "0.22"
+ab_glyph = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "1.0"
+directories = "5.0"
+log = "0.4"
+env_logger = "0.11"
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev.package."*"]
+opt-level = 2
