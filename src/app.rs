@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use egui::{ColorImage, Context, Key, TextureHandle, TextureOptions};
 
-use crate::audio::{AudioClip, AudioProject, LiveAudioEngine};
+use crate::audio::{load_audio_file, AudioClip, AudioProject, LiveAudioEngine};
 use crate::effects::{
     adjustments, bg_remove,
     procedural::{generate_procedural_texture, ProceduralTexKind},
@@ -15,7 +15,9 @@ use crate::engine::{
     TextLayerData,
 };
 use crate::io::{self, AppConfig, ExportFormat, LoadedDocument};
-use crate::studio3d::{Mesh3D, Scene3D};
+use crate::studio3d::{
+    raycast_scene, render_scene_3d, ExternalTextures3D, Mesh3D, Scene3D, TextureSource3D,
+};
 use crate::tools::{
     brushes::{self, StrokeContext},
     retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels, InteractiveCurve,
@@ -32,43 +34,11 @@ use crate::ui::history_graph::{HistoryGraphAction, HistoryGraphWindow};
 use crate::ui::studio3d_ui::{Studio3DSignal, Studio3DUiState};
 use crate::ui::timeline::{TimelineAction, TimelineUiState};
 use crate::ui::video_studio::{VideoStudioSignal, VideoStudioUiState};
-use crate::video::{VideoClip, VideoClipSource, VideoProject, VideoTrackKind};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StudioMode {
-    Studio2D,
-    Audio,
-    Video,
-    Studio3D,
-}
-
-impl StudioMode {
-    pub const ALL: [Self; 4] = [Self::Studio2D, Self::Audio, Self::Video, Self::Studio3D];
-    pub fn pill_name(self) -> &'static str {
-        match self {
-            Self::Studio2D => "2D",
-            Self::Audio => "Audio",
-            Self::Video => "Video",
-            Self::Studio3D => "3D",
-        }
-    }
-    pub fn full_name(self) -> &'static str {
-        match self {
-            Self::Studio2D => "2D Draw / Photo / SVG / Anim",
-            Self::Audio => "Audio Studio (Audacity DSP)",
-            Self::Video => "Video Editor (CapCut-Style)",
-            Self::Studio3D => "3D Studio (Blender-Lite + Physics)",
-        }
-    }
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            Self::Studio2D => "Alt+1",
-            Self::Audio => "Alt+2",
-            Self::Video => "Alt+3",
-            Self::Studio3D => "Alt+4",
-        }
-    }
-}
+use crate::video::{
+    io as video_io,
+    render::{render_single_clip_surface, sample_clip_texture_at, VideoRenderContext},
+    VideoClip, VideoClipSource, VideoProject, VideoTrackKind,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragHandle {
@@ -181,8 +151,11 @@ pub enum AppAction {
 
 pub struct PaintItApp {
     pub config: AppConfig,
-    pub studio_mode: StudioMode,
-    pub prev_studio_mode: StudioMode,
+    /// Non-destructive independent overlay toggles (combine 2D + Video + 3D + Audio simultaneously on ONE canvas!)
+    pub show_2d_workspace: bool,
+    pub show_video_overlay: bool,
+    pub show_3d_overlay: bool,
+    pub show_audio_popout: bool,
     pub show_command_palette: bool,
     pub command_palette_query: String,
     pub audio_project: AudioProject,
@@ -192,6 +165,8 @@ pub struct PaintItApp {
     pub video_ui: VideoStudioUiState,
     pub scene_3d: Scene3D,
     pub studio3d_ui: Studio3DUiState,
+    pub last_canvas_screen_rect: Option<egui::Rect>,
+    pub last_unified_sync_key: (u64, u64, u64, bool, bool),
     pub documents: Vec<Document>,
     pub active_doc_idx: usize,
     pub next_untitled_num: usize,
@@ -322,8 +297,10 @@ impl PaintItApp {
 
         let mut app = Self {
             config,
-            studio_mode: StudioMode::Studio2D,
-            prev_studio_mode: StudioMode::Studio2D,
+            show_2d_workspace: true,
+            show_video_overlay: false,
+            show_3d_overlay: false,
+            show_audio_popout: false,
             show_command_palette: false,
             command_palette_query: String::new(),
             audio_project: AudioProject::new(),
@@ -333,6 +310,8 @@ impl PaintItApp {
             video_ui: VideoStudioUiState::default(),
             scene_3d: Scene3D::new_starter(),
             studio3d_ui: Studio3DUiState::default(),
+            last_canvas_screen_rect: None,
+            last_unified_sync_key: (0, u64::MAX, 0, false, false),
             documents: Vec::new(),
             active_doc_idx: 0,
             next_untitled_num: 1,
@@ -946,28 +925,28 @@ impl PaintItApp {
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
 
-            // Global Studio Switcher (Alt+1..4) & Fuzzy Command Palette (Ctrl+K)
+            // Global Overlay Workspace Toggles (Alt+1..4) & Fuzzy Command Palette (Ctrl+K)
             if ctrl && i.key_pressed(Key::K) {
                 self.show_command_palette = !self.show_command_palette;
                 return;
             }
             if alt && !ctrl {
                 if i.key_pressed(Key::Num1) {
-                    self.studio_mode = StudioMode::Studio2D;
+                    self.toggle_2d_workspace();
                     return;
                 } else if i.key_pressed(Key::Num2) {
-                    self.studio_mode = StudioMode::Audio;
+                    self.toggle_video_overlay();
                     return;
                 } else if i.key_pressed(Key::Num3) {
-                    self.studio_mode = StudioMode::Video;
+                    self.toggle_3d_overlay();
                     return;
                 } else if i.key_pressed(Key::Num4) {
-                    self.studio_mode = StudioMode::Studio3D;
+                    self.show_audio_popout = !self.show_audio_popout;
                     return;
                 }
             }
 
-            if self.show_command_palette || self.studio_mode != StudioMode::Studio2D {
+            if self.show_command_palette {
                 return;
             }
 
@@ -1116,7 +1095,57 @@ impl PaintItApp {
             }
 
             if i.key_pressed(Key::Delete) {
-                actions.push(AppAction::EraseSelection);
+                // Universal Del / Entf key across ALL unified workspaces!
+                let is_3d_lyr = self.show_3d_overlay
+                    && self.active_doc().map(|d| d.active_layer_ref().is_scene3d()).unwrap_or(false);
+                let has_2d_sel = self.active_doc().map(|d| d.selection.is_active()).unwrap_or(false);
+                let is_vec_shape = self.active_tool == ToolId::VectorLogo
+                    && self.selected_vector_obj.is_some()
+                    && self.active_doc().map(|d| d.active_layer_ref().is_vector()).unwrap_or(false);
+
+                if is_3d_lyr {
+                    if self.scene_3d.delete_selected_object() {
+                        self.set_toast("Deleted 3D object".into());
+                    }
+                } else if is_vec_shape {
+                    if let Some(sel_idx) = self.selected_vector_obj {
+                        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                            if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                                if sel_idx < vdata.objects.len() {
+                                    vdata.objects.remove(sel_idx);
+                                    self.selected_vector_obj = vdata.objects.len().checked_sub(1);
+                                    doc.active_layer_mut().rerender_smart();
+                                    doc.mark_dirty_all();
+                                    doc.push_history("Delete Vector Shape");
+                                }
+                            }
+                        }
+                    }
+                } else if has_2d_sel {
+                    actions.push(AppAction::EraseSelection);
+                } else if self.show_video_overlay && self.video_project.selected_clip_id.is_some() {
+                    if let Some(ki) = self.video_project.selected_keyframe_idx.take() {
+                        if let Some(c) = self.video_project.selected_clip_mut() {
+                            if ki < c.keyframes.len() {
+                                c.keyframes.remove(ki);
+                                self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                            }
+                        }
+                    } else if let Some(cid) = self.video_project.selected_clip_id {
+                        if self.video_project.delete_selected_clip(false) {
+                            if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                                doc.layers.retain(|l| !matches!(l.kind, LayerKind::Video { clip_id } if clip_id == cid));
+                                if doc.layers.is_empty() {
+                                    doc.layers.push(Layer::new_filled("Background", doc.width, doc.height, ColorRgba::WHITE));
+                                }
+                                doc.active_layer = doc.active_layer.min(doc.layers.len() - 1);
+                                doc.mark_dirty_all();
+                            }
+                        }
+                    }
+                } else {
+                    actions.push(AppAction::EraseSelection);
+                }
             } else if i.key_pressed(Key::Backspace) {
                 actions.push(AppAction::FillSelection);
             } else if i.key_pressed(Key::X) {
@@ -2403,6 +2432,96 @@ impl PaintItApp {
         }
     }
 
+    /// Toggle 2D Drawing & Photo Tools overlay independently (never closes Video, 3D, or Audio!).
+    pub fn toggle_2d_workspace(&mut self) {
+        self.show_2d_workspace = !self.show_2d_workspace;
+        if self.show_2d_workspace {
+            self.set_toast("2D Drawing & Photo Tools ON".into());
+        } else {
+            self.set_toast("2D Drawing Tools hidden (Canvas & Layers stay live)".into());
+        }
+    }
+
+    /// Toggle CapCut-style Video Timeline & Clip Inspector overlay on top of the live canvas!
+    pub fn toggle_video_overlay(&mut self) {
+        self.show_video_overlay = !self.show_video_overlay;
+        if !self.show_video_overlay {
+            self.video_project.playing = false;
+            self.audio_engine.stop();
+        } else {
+            self.set_toast(
+                "Video Timeline ON — drop videos/audio or drag a video clip straight onto a 3D Cube!".into(),
+            );
+        }
+        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+    }
+
+    /// Toggle Blender-Lite 3D Studio overlay & ensure a live `LayerKind::Scene3D` layer exists in the canvas!
+    pub fn toggle_3d_overlay(&mut self) {
+        self.show_3d_overlay = !self.show_3d_overlay;
+        if self.show_3d_overlay {
+            self.ensure_3d_layer_exists();
+            self.sync_linked_3d_textures();
+            self.set_toast(
+                "3D Scene Layer ON — RMB Orbit, drag RGB Gizmos on canvas, or drag Video onto 3D Cube!".into(),
+            );
+        }
+        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+    }
+
+    /// Ensure the active 2D document has a live `LayerKind::Scene3D` layer (reorderable anywhere in the stack!).
+    pub fn ensure_3d_layer_exists(&mut self) {
+        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+            if let Some(idx) = doc.layers.iter().position(|l| l.is_scene3d()) {
+                doc.active_layer = idx;
+                return;
+            }
+            let layer = Layer::new_scene3d_layer("3D Scene", doc.width, doc.height);
+            doc.layers.push(layer);
+            doc.active_layer = doc.layers.len() - 1;
+            doc.mark_dirty_all();
+        }
+    }
+
+    /// Insert a live `LayerKind::Video` layer into the active document so video plays between or over 2D layers!
+    pub fn attach_video_clip_as_layer(&mut self, clip_id: u64, name: String) {
+        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+            if doc
+                .layers
+                .iter()
+                .any(|l| matches!(l.kind, LayerKind::Video { clip_id: cid } if cid == clip_id))
+            {
+                return;
+            }
+            let layer = Layer::new_video_layer(format!("Video: {name}"), doc.width, doc.height, clip_id);
+            let ins = (doc.active_layer + 1).min(doc.layers.len());
+            doc.layers.insert(ins, layer);
+            doc.active_layer = ins;
+            doc.mark_dirty_all();
+        }
+        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+    }
+
+    /// Remove any `LayerKind::Video` referencing a deleted clip from the active document.
+    pub fn remove_video_clip_layer(&mut self, clip_id: u64) {
+        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+            if doc.layers.len() > 1 {
+                if let Some(idx) = doc
+                    .layers
+                    .iter()
+                    .position(|l| matches!(l.kind, LayerKind::Video { clip_id: cid } if cid == clip_id))
+                {
+                    doc.layers.remove(idx);
+                    if doc.active_layer >= doc.layers.len() {
+                        doc.active_layer = doc.layers.len().saturating_sub(1);
+                    }
+                    doc.mark_dirty_all();
+                }
+            }
+        }
+        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+    }
+
     /// Pull latest edits from any 2D Document linked to a 3D Object texture!
     pub fn sync_linked_3d_textures(&mut self) -> usize {
         let mut updated = 0usize;
@@ -2412,6 +2531,7 @@ impl PaintItApp {
                     doc.update_composite();
                     obj.texture = Some(doc.composite.clone());
                     obj.material.base_color = ColorRgba::WHITE;
+                    obj.material.texture_source = crate::studio3d::TextureSource3D::StaticOrPainted;
                     updated += 1;
                 }
             }
@@ -2422,11 +2542,347 @@ impl PaintItApp {
         updated
     }
 
+    /// Synchronize all live `LayerKind::Video` and `LayerKind::Scene3D` layers in the active document
+    /// with the unified playhead (including **Live Video-on-a-3D-Cube** & **Live 2D Layer-on-3D**!).
+    /// Cached by `(video_rev, quantized_ms, scene3d_rev, show_3d, is_3d_active)` -> **0.0 ms idle overhead**!
+    pub fn sync_unified_dynamic_layers(&mut self) {
+        let Some(doc) = self.documents.get(self.active_doc_idx) else {
+            return;
+        };
+        let has_video_layers = doc.layers.iter().any(|l| l.is_video());
+        let has_3d_layers = doc.layers.iter().any(|l| l.is_scene3d());
+        if !has_video_layers && !has_3d_layers {
+            return;
+        }
+        let doc_w = doc.width;
+        let doc_h = doc.height;
+        let active_is_3d = doc.active_layer_ref().is_scene3d();
+
+        let ph = self.video_project.playhead_secs;
+        let quantized_ms = (ph * 1000.0).round() as u64;
+        let sync_key = (
+            self.video_project.revision,
+            quantized_ms,
+            self.scene_3d.revision,
+            self.show_3d_overlay,
+            active_is_3d,
+        );
+        if sync_key == self.last_unified_sync_key {
+            return;
+        }
+        self.last_unified_sync_key = sync_key;
+
+        // 1. Evaluate Cubic-Bezier 3D Object & Camera Keyframes at the unified playhead!
+        self.scene_3d.apply_timeline_time(ph);
+
+        // 2. Render each live `LayerKind::Video { clip_id }` directly into its layer surface
+        let mut rendered_video_layers: Vec<(usize, Surface)> = Vec::new();
+        {
+            let rctx = VideoRenderContext {
+                documents: &self.documents,
+                render_3d_frame: None,
+            };
+            if let Some(doc_ref) = self.documents.get(self.active_doc_idx) {
+                for (idx, layer) in doc_ref.layers.iter().enumerate() {
+                    if let LayerKind::Video { clip_id } = layer.kind {
+                        let surf = if let Some(clip) = self.video_project.clips.iter().find(|c| c.id == clip_id) {
+                            let muted = self
+                                .video_project
+                                .tracks
+                                .get(clip.track_idx)
+                                .map(|t| !t.visible)
+                                .unwrap_or(false);
+                            if muted {
+                                Surface::new(doc_w, doc_h)
+                            } else {
+                                render_single_clip_surface(clip, ph, doc_w, doc_h, &rctx)
+                            }
+                        } else {
+                            Surface::new(doc_w, doc_h)
+                        };
+                        rendered_video_layers.push((idx, surf));
+                    }
+                }
+            }
+        }
+        if let Some(doc_mut) = self.documents.get_mut(self.active_doc_idx) {
+            for (idx, surf) in rendered_video_layers {
+                if let Some(layer) = doc_mut.layers.get_mut(idx) {
+                    layer.surface = surf;
+                }
+            }
+        }
+
+        // 3. Render any live `LayerKind::Scene3D` with live Video & live 2D Layer textures!
+        if has_3d_layers {
+            let mut ext_video: HashMap<u64, Surface> = HashMap::new();
+            let mut ext_2d: HashMap<u64, Surface> = HashMap::new();
+
+            {
+                let rctx = VideoRenderContext {
+                    documents: &self.documents,
+                    render_3d_frame: None,
+                };
+                for obj in &self.scene_3d.objects {
+                    match obj.material.texture_source {
+                        TextureSource3D::LiveVideoClip(cid) => {
+                            if !ext_video.contains_key(&cid) {
+                                if let Some(clip) = self.video_project.clips.iter().find(|c| c.id == cid) {
+                                    if let Some(tex) =
+                                        sample_clip_texture_at(clip, ph, 512, 512, &rctx)
+                                    {
+                                        ext_video.insert(cid, tex);
+                                    }
+                                }
+                            }
+                        }
+                        TextureSource3D::Live2DLayer(lid) => {
+                            if !ext_2d.contains_key(&lid) {
+                                if let Some(doc_ref) = self.documents.get(self.active_doc_idx) {
+                                    if let Some(l) = doc_ref.layers.iter().find(|l| l.id == lid) {
+                                        ext_2d.insert(lid, l.surface.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let mut ext_tex = ExternalTextures3D::default();
+            ext_tex.video_frames = ext_video;
+            for (k, v) in &ext_2d {
+                ext_tex.layer_surfaces.insert(*k, v);
+            }
+
+            let show_gizmos = self.show_3d_overlay && active_is_3d;
+            let rendered_3d =
+                render_scene_3d(&self.scene_3d, doc_w, doc_h, show_gizmos, &ext_tex);
+            if let Some(doc_mut) = self.documents.get_mut(self.active_doc_idx) {
+                for layer in &mut doc_mut.layers {
+                    if layer.is_scene3d() {
+                        layer.surface = rendered_3d.clone();
+                    }
+                }
+            }
+        }
+
+        if let Some(doc_mut) = self.documents.get_mut(self.active_doc_idx) {
+            doc_mut.mark_dirty_all();
+        }
+    }
+
+    /// Smart OS Drag-and-Drop router: drops Videos, Audio, 3D `.obj`, GIFs, and Images seamlessly!
+    pub fn handle_dropped_file(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Media")
+            .to_string();
+
+        match ext.as_str() {
+            "mp4" | "avi" | "mov" | "mkv" | "webm" | "m4v" => {
+                match video_io::import_video_file(&path, 24) {
+                    Ok((frames, fps, audio)) => {
+                        let dur = (frames.len() as f64 / fps.max(1.0) as f64).max(0.5);
+                        let tr = self.video_project.find_track_idx(VideoTrackKind::Video, false);
+                        let mut clip = VideoClip::new(
+                            0,
+                            name.clone(),
+                            tr,
+                            self.video_project.playhead_secs,
+                            dur,
+                            VideoClipSource::FrameSequence {
+                                frames: Arc::new(frames),
+                                source_fps: fps,
+                            },
+                        );
+                        clip.embedded_audio = audio.map(|(s, sr)| (Arc::new(s), sr));
+                        let cid = self.video_project.add_clip(clip);
+                        self.show_video_overlay = true;
+                        self.attach_video_clip_as_layer(cid, name.clone());
+                        self.set_toast(format!(
+                            "Dropped video '{name}' ({dur:.1}s) onto Timeline & live Canvas Layer!"
+                        ));
+                    }
+                    Err(e) => self.set_toast(format!("Video drop failed: {e}")),
+                }
+            }
+            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => {
+                match load_audio_file(&path, self.audio_project.sample_rate) {
+                    Ok((samples, sr)) => {
+                        if self.show_audio_popout {
+                            self.audio_project.add_clip_to_track(
+                                self.audio_project.selected_track,
+                                name.clone(),
+                                self.audio_project.playhead_secs,
+                                samples,
+                            );
+                            self.set_toast(format!("Dropped audio '{name}' into Audio Studio Pop-Out!"));
+                        } else {
+                            let dur = (samples.len() as f64 / sr.max(1) as f64).max(0.2);
+                            let peaks = Arc::new(AudioClip::build_peaks(&samples));
+                            let tr = self.video_project.find_track_idx(VideoTrackKind::Audio, false);
+                            let clip = VideoClip::new(
+                                0,
+                                name.clone(),
+                                tr,
+                                self.video_project.playhead_secs,
+                                dur,
+                                VideoClipSource::AudioOnly {
+                                    samples: Arc::new(samples),
+                                    sample_rate: sr,
+                                    peaks,
+                                },
+                            );
+                            self.video_project.add_clip(clip);
+                            self.show_video_overlay = true;
+                            self.set_toast(format!(
+                                "Dropped audio '{name}' ({dur:.1}s) onto Video Timeline! Double-click to open Audio Studio."
+                            ));
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Audio drop failed: {e}")),
+                }
+            }
+            "obj" => match Mesh3D::import_obj(&path) {
+                Ok(mesh) => {
+                    self.show_3d_overlay = true;
+                    self.ensure_3d_layer_exists();
+                    self.scene_3d
+                        .add_custom_mesh(name.clone(), mesh, ColorRgba::from_rgb(175, 225, 200));
+                    self.set_toast(format!("Imported 3D mesh '{name}.obj' into live 3D Scene!"));
+                }
+                Err(e) => self.set_toast(format!("OBJ drop failed: {e}")),
+            },
+            "gif" if self.show_video_overlay => {
+                match video_io::import_video_file(&path, 24) {
+                    Ok((frames, fps, audio)) => {
+                        let dur = (frames.len() as f64 / fps.max(1.0) as f64).max(0.5);
+                        let tr = self.video_project.find_track_idx(VideoTrackKind::Video, false);
+                        let mut clip = VideoClip::new(
+                            0,
+                            name.clone(),
+                            tr,
+                            self.video_project.playhead_secs,
+                            dur,
+                            VideoClipSource::FrameSequence {
+                                frames: Arc::new(frames),
+                                source_fps: fps,
+                            },
+                        );
+                        clip.embedded_audio = audio.map(|(s, sr)| (Arc::new(s), sr));
+                        let cid = self.video_project.add_clip(clip);
+                        self.attach_video_clip_as_layer(cid, name.clone());
+                        self.set_toast(format!("Dropped animated GIF '{name}' onto Video Timeline & Layer!"));
+                    }
+                    Err(_) => self.open_path(path),
+                }
+            }
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" if self.show_video_overlay && !self.show_2d_workspace => {
+                if let Ok(img) = image::ImageReader::open(&path).and_then(|r| {
+                    r.decode()
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    let surf = Surface::from_rgba_image(img.to_rgba8());
+                    let tr = self.video_project.find_track_idx(VideoTrackKind::Video, false);
+                    let clip = VideoClip::new(
+                        0,
+                        name.clone(),
+                        tr,
+                        self.video_project.playhead_secs,
+                        4.0,
+                        VideoClipSource::Image(Arc::new(surf)),
+                    );
+                    let cid = self.video_project.add_clip(clip);
+                    self.attach_video_clip_as_layer(cid, name.clone());
+                    self.set_toast(format!("Dropped image '{name}' as 4s Video Overlay Layer!"));
+                } else {
+                    self.open_path(path);
+                }
+            }
+            _ => self.open_path(path),
+        }
+    }
+
+    /// Export the FULL unified creative canvas (2D Painting + 2D Animation + Video Layers + Live 3D Scene + Audio Mixdown)!
+    pub fn export_unified_video(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("T-CreativeStudio_Unified.avi")
+            .add_filter("Video AVI (Pure Rust + Audio)", &["avi"])
+            .add_filter("Video MP4 (H.264 via FFmpeg)", &["mp4"])
+            .add_filter("Animated GIF", &["gif"])
+            .save_file()
+        else {
+            return;
+        };
+        let dur = self.video_project.total_duration_secs().max(2.0);
+        let fps = self.video_project.fps.clamp(12.0, 30.0);
+        let total_frames = ((dur * fps as f64).ceil() as usize).clamp(1, 3600);
+        let saved_ph = self.video_project.playhead_secs;
+        let saved_3d_ov = self.show_3d_overlay;
+        // Hide interactive 3D gizmos during final render!
+        self.show_3d_overlay = false;
+
+        let mut frames = Vec::with_capacity(total_frames);
+        for f in 0..total_frames {
+            let t = f as f64 / fps as f64;
+            self.video_project.playhead_secs = t;
+            self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+            self.sync_unified_dynamic_layers();
+            if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                if doc.animation.frames.len() > 1 {
+                    let af = ((t * doc.animation.fps.max(1.0) as f64).floor() as usize)
+                        % doc.animation.frames.len();
+                    doc.switch_frame(af);
+                }
+                doc.update_composite();
+                frames.push(doc.composite.clone());
+            }
+        }
+
+        // Restore editor state
+        self.show_3d_overlay = saved_3d_ov;
+        self.video_project.playhead_secs = saved_ph;
+        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+        self.sync_unified_dynamic_layers();
+
+        if frames.is_empty() {
+            self.set_toast("Nothing to export!".into());
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("avi")
+            .to_ascii_lowercase();
+        let mix = self.video_project.mixdown_audio(0.0, dur, 44100);
+        let res: Result<usize, String> = match ext.as_str() {
+            "mp4" => video_io::export_video_mp4_or_avi(&path, &frames, fps, &mix, 44100)
+                .map(|(_, bytes, _)| bytes),
+            "gif" => video_io::export_video_gif(&path, &frames, fps),
+            _ => video_io::export_mjpeg_avi(&path, &frames, fps, &mix, 44100, 90),
+        };
+        match res {
+            Ok(bytes) => self.set_toast(format!(
+                "Exported Unified Video ({} frames, {:.2} MB)!",
+                frames.len(),
+                bytes as f64 / (1024.0 * 1024.0)
+            )),
+            Err(e) => self.set_toast(format!("Export failed: {e}")),
+        }
+    }
+
     /// Extrude the currently selected shape from SVG Logo Studio into a live 3D mesh!
     fn extrude_active_svg_to_3d(&mut self) -> Result<String, String> {
         let sel_idx = self.selected_vector_obj;
         let found = self.active_doc().and_then(|doc| {
-            // Look on active layer first, then any Vector layer in the document
             let mut vlayer = match &doc.active_layer_ref().kind {
                 LayerKind::Vector(v) if !v.objects.is_empty() => Some(v),
                 _ => None,
@@ -2453,6 +2909,7 @@ impl PaintItApp {
         }
         let mesh = Mesh3D::from_extruded_polygon(&poly, 0.35);
         let label = format!("3D {name}");
+        self.ensure_3d_layer_exists();
         self.scene_3d.add_custom_mesh(label.clone(), mesh, col);
         Ok(format!("Extruded '{label}' from SVG Logo Studio into 3D!"))
     }
@@ -2464,31 +2921,17 @@ impl eframe::App for PaintItApp {
         let dt = ((now - self.last_time) as f32).clamp(0.001, 0.05);
         self.last_time = now;
 
-        // Auto-sync linked 2D textures whenever entering 3D Studio, and pause audio/video cleanly on studio switch
-        if self.studio_mode != self.prev_studio_mode {
-            if self.studio_mode == StudioMode::Studio3D {
-                self.sync_linked_3d_textures();
+        // Smooth viewport zoom/pan easing & live 2D Frame Animation playback (ALWAYS active on the unified canvas!)
+        if let Some(doc) = self.active_doc_mut() {
+            if doc.viewport.step_animation(dt) {
+                ctx.request_repaint();
             }
-            if self.prev_studio_mode == StudioMode::Video && self.studio_mode != StudioMode::Video {
-                self.video_project.playing = false;
-                self.audio_engine.stop();
-            }
-            self.prev_studio_mode = self.studio_mode;
-        }
-
-        // Smooth viewport zoom/pan easing & live Animation Studio playback (ONLY when in 2D Studio!)
-        if self.studio_mode == StudioMode::Studio2D {
-            if let Some(doc) = self.active_doc_mut() {
-                if doc.viewport.step_animation(dt) {
-                    ctx.request_repaint();
-                }
-                if doc.step_animation(dt as f64) {
-                    ctx.request_repaint();
-                }
+            if doc.step_animation(dt as f64) {
+                ctx.request_repaint();
             }
         }
 
-        // Handle OS file drag-and-drop onto window
+        // Handle Smart OS file drag-and-drop onto window (Videos, Audio, 3D .obj, GIFs, Images)
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2497,22 +2940,33 @@ impl eframe::App for PaintItApp {
                 .collect()
         });
         for path in dropped {
-            self.open_path(path);
+            self.handle_dropped_file(path);
         }
 
-        // Sync window title only when changed
-        let desired_title = match self.studio_mode {
-            StudioMode::Studio2D => {
-                if let Some(doc) = self.active_doc() {
-                    let dirty = if doc.dirty_saved { "*" } else { "" };
-                    format!("{}{} — T-CreativeStudio (TPX)", doc.title, dirty)
-                } else {
-                    "T-CreativeStudio — TPX".to_string()
-                }
-            }
-            StudioMode::Audio => "Audio Studio — T-CreativeStudio (TPX)".to_string(),
-            StudioMode::Video => "Video Editor — T-CreativeStudio (TPX)".to_string(),
-            StudioMode::Studio3D => "3D Studio — T-CreativeStudio (TPX)".to_string(),
+        // Sync dynamic window title reflecting active overlays
+        let mut active_badges: Vec<&str> = Vec::new();
+        if self.show_2d_workspace {
+            active_badges.push("2D");
+        }
+        if self.show_video_overlay {
+            active_badges.push("Video");
+        }
+        if self.show_3d_overlay {
+            active_badges.push("3D");
+        }
+        if self.show_audio_popout {
+            active_badges.push("Audio");
+        }
+        let mode_str = if active_badges.is_empty() {
+            "Canvas".to_string()
+        } else {
+            active_badges.join("+")
+        };
+        let desired_title = if let Some(doc) = self.active_doc() {
+            let dirty = if doc.dirty_saved { "*" } else { "" };
+            format!("{}{} [{mode_str}] — T-CreativeStudio (TPX)", doc.title, dirty)
+        } else {
+            format!("T-CreativeStudio [{mode_str}] — TPX")
         };
         if desired_title != self.last_window_title {
             self.last_window_title = desired_title.clone();
@@ -2548,375 +3002,459 @@ impl eframe::App for PaintItApp {
 
         let mut actions = Vec::new();
         self.handle_shortcuts(ctx, &mut actions);
-        if self.studio_mode == StudioMode::Studio2D {
-            self.sync_gpu_textures(ctx);
-        }
 
+        // 1. TOP MENU + DOCUMENT TABS + OVERLAY TRIGGERS (`2D | Video | 3D | Audio`)
         crate::ui::menu_bar::render_top_bars(ctx, self, &mut actions);
 
-        match self.studio_mode {
-            StudioMode::Studio2D => {
-                crate::ui::panels::render_side_panels(ctx, self, &mut actions);
+        // 2. SIDE PANELS (Left 2D Tool/Brush/Color Dock when `2D` is ON; Right Layers & History Dock!)
+        crate::ui::panels::render_side_panels(ctx, self, &mut actions);
 
-                // Dockable bottom Animation Timeline Studio (F11)
-                if self.show_timeline_panel {
-                    let dark = self.config.dark_mode;
-                    let mut open = self.show_timeline_panel;
-                    let tl_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                        self.timeline_ui.draw(ctx, doc, dark, &mut open)
-                    } else {
-                        Vec::new()
-                    };
-                    self.show_timeline_panel = open;
-                    for ta in tl_acts {
-                        match ta {
-                            TimelineAction::SwitchFrame(idx) => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.switch_frame(idx);
-                                }
-                            }
-                            TimelineAction::AddBlankFrame => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.add_blank_frame();
-                                }
-                            }
-                            TimelineAction::AddFrameFromBase => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.add_frame_from_base();
-                                }
-                            }
-                            TimelineAction::AddEmptyTransparentFrame => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.add_empty_transparent_frame();
-                                }
-                            }
-                            TimelineAction::SetBaseFromFrame => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.set_base_from_current_frame();
-                                }
-                                self.set_toast("Set current frame as Animation Base Image!".to_string());
-                            }
-                            TimelineAction::SetBaseFromLayer => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.set_base_from_active_layer();
-                                }
-                                self.set_toast("Set active layer as Animation Base Image!".to_string());
-                            }
-                            TimelineAction::ClearBaseImage => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.clear_base_image();
-                                }
-                                self.set_toast("Cleared Animation Base Image".to_string());
-                            }
-                            TimelineAction::DuplicateFrame => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.duplicate_frame();
-                                }
-                            }
-                            TimelineAction::DeleteFrame(idx) => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.delete_frame(idx);
-                                }
-                            }
-                            TimelineAction::MoveFrame(from, to) => {
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.move_frame(from, to);
-                                }
-                            }
-                            TimelineAction::ReverseFrames => {
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.reverse_frames();
-                                }
-                            }
-                            TimelineAction::TogglePlay => {
-                                self.commit_interactive();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.sync_active_to_frame();
-                                    doc.animation.playing = !doc.animation.playing;
-                                    doc.animation.accum_secs = 0.0;
-                                    doc.mark_dirty_all();
-                                }
-                            }
-                            TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
-                            TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
-                            TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
-                            TimelineAction::OnionChanged => {
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.sync_active_to_frame();
-                                    doc.mark_dirty_all();
-                                }
-                            }
+        // 3. BOTTOM UNIFIED VIDEO + 3D KEYFRAME TIMELINE DOCK (BEFORE CentralPanel so zero overlap!)
+        let mut video_sigs = Vec::new();
+        if self.show_video_overlay {
+            crate::ui::video_studio::render_unified_timeline_dock(
+                ctx,
+                &mut self.video_project,
+                &mut self.scene_3d,
+                self.show_3d_overlay,
+                &mut self.audio_engine,
+                &mut self.video_ui,
+                &mut video_sigs,
+            );
+            // Sync 2D frame animation smoothly when Video Timeline plays!
+            if self.video_project.playing {
+                let ph = self.video_project.playhead_secs;
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    if doc.animation.frames.len() > 1 {
+                        let af = ((ph * doc.animation.fps.max(1.0) as f64).floor() as usize)
+                            % doc.animation.frames.len();
+                        if af != doc.animation.current_frame {
+                            doc.switch_frame(af);
                         }
-                    }
-                }
-
-                crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
-                crate::ui::vector_panel::render_vector_logo_panel(ctx, self, &mut actions);
-
-                // Alternate History Pop-out Version Control Graph Window!
-                if self.history_graph.open {
-                    let dark = self.config.dark_mode;
-                    let hg_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                        self.history_graph
-                            .show(ctx, doc, &mut self.config.history_settings, dark)
-                    } else {
-                        Vec::new()
-                    };
-                    for ha in hg_acts {
-                        match ha {
-                            HistoryGraphAction::JumpToNode(nid) => actions.push(AppAction::JumpHistoryNode(nid)),
-                            HistoryGraphAction::ForkBranch(name) => actions.push(AppAction::ForkHistoryBranch(name)),
-                            HistoryGraphAction::DeleteBranch(bid) => {
-                                if let Some(doc) = self.active_doc_mut() {
-                                    if doc.history.delete_branch(bid) {
-                                        self.set_toast("Deleted alternate timeline branch".to_string());
-                                    }
-                                }
-                            }
-                            HistoryGraphAction::PruneNow => {
-                                let hs = self.config.history_settings.clone();
-                                if let Some(doc) = self.active_doc_mut() {
-                                    doc.history_settings = hs.clone();
-                                    doc.history.prune_with_settings(&hs);
-                                }
-                                self.set_toast("Pruned history tree according to settings".to_string());
-                            }
-                            HistoryGraphAction::SettingsChanged => {
-                                let hs = self.config.history_settings.clone();
-                                for doc in &mut self.documents {
-                                    doc.history_settings = hs.clone();
-                                }
-                                self.config.save();
-                            }
-                        }
-                    }
-                }
-            }
-
-            StudioMode::Audio => {
-                let mut sigs = Vec::new();
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui::audio_studio::render_audio_studio(
-                        ctx,
-                        ui,
-                        &mut self.audio_project,
-                        &mut self.audio_engine,
-                        &mut self.audio_ui,
-                        &mut sigs,
-                    );
-                });
-                for sig in sigs {
-                    match sig {
-                        AudioStudioSignal::Toast(m) => self.set_toast(m),
-                        AudioStudioSignal::SendMixToVideo { name, samples, sample_rate } => {
-                            let dur = (samples.len() as f64 / sample_rate.max(1) as f64).max(0.2);
-                            let peaks = Arc::new(AudioClip::build_peaks(&samples));
-                            let tr = self.video_project.find_track_idx(VideoTrackKind::Audio, false);
-                            let clip = VideoClip::new(
-                                0,
-                                name,
-                                tr,
-                                self.video_project.playhead_secs,
-                                dur,
-                                VideoClipSource::AudioOnly {
-                                    samples: Arc::new(samples),
-                                    sample_rate,
-                                    peaks,
-                                },
-                            );
-                            self.video_project.add_clip(clip);
-                            self.studio_mode = StudioMode::Video;
-                            self.set_toast(format!("Sent Audio Mix ({dur:.1}s) onto Video Editor timeline!"));
-                        }
-                    }
-                }
-            }
-
-            StudioMode::Video => {
-                // Ensure any open 2D documents have fresh composites for Live2D / LiveAnimation clips!
-                for doc in &mut self.documents {
-                    doc.update_composite();
-                }
-                let mut sigs = Vec::new();
-                let scene_ref = &self.scene_3d;
-                let render_3d = |w: u32, h: u32, t: f64| scene_ref.render_for_video_time(w, h, t);
-                let docs_ref = &self.documents;
-                let active_idx = self.active_doc_idx;
-                crate::ui::video_studio::render_video_studio(
-                    ctx,
-                    &mut self.video_project,
-                    &mut self.audio_engine,
-                    &mut self.video_ui,
-                    docs_ref,
-                    active_idx,
-                    Some(&render_3d),
-                    &mut sigs,
-                );
-                for sig in sigs {
-                    match sig {
-                        VideoStudioSignal::Toast(m) => self.set_toast(m),
-                        VideoStudioSignal::PaintFrameIn2D(surf, title) => {
-                            let mut doc = Document::from_surface(title.clone(), surf, None);
-                            doc.history_settings = self.config.history_settings.clone();
-                            self.documents.push(doc);
-                            self.active_doc_idx = self.documents.len() - 1;
-                            self.studio_mode = StudioMode::Studio2D;
-                            self.set_toast(format!("Opened video frame '{title}' in 2D Studio for painting!"));
-                        }
-                        VideoStudioSignal::SendAudioToAudioStudio { name, samples, sample_rate } => {
-                            let ready = if sample_rate != self.audio_project.sample_rate && sample_rate > 0 {
-                                crate::audio::resample_speed(
-                                    &samples,
-                                    sample_rate as f32 / self.audio_project.sample_rate as f32,
-                                )
-                            } else {
-                                samples
-                            };
-                            self.audio_project.add_clip_to_track(
-                                self.audio_project.selected_track,
-                                name.clone(),
-                                self.audio_project.playhead_secs,
-                                ready,
-                            );
-                            self.studio_mode = StudioMode::Audio;
-                            self.set_toast(format!("Sent '{name}' to Audio Studio for Noise Reduction & DSP!"));
-                        }
-                    }
-                }
-            }
-
-            StudioMode::Studio3D => {
-                let mut sigs = Vec::new();
-                let paint_col = self.primary_color;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui::studio3d_ui::render_studio_3d(
-                        ctx,
-                        ui,
-                        &mut self.scene_3d,
-                        &mut self.studio3d_ui,
-                        paint_col,
-                        &mut sigs,
-                    );
-                });
-                for sig in sigs {
-                    match sig {
-                        Studio3DSignal::Toast(m) => self.set_toast(m),
-                        Studio3DSignal::OpenTextureIn2D { obj_id, obj_name, texture } => {
-                            let title = format!("3D Tex: {obj_name}");
-                            let mut doc = Document::from_surface(title.clone(), texture, None);
-                            doc.history_settings = self.config.history_settings.clone();
-                            let doc_id = doc.id;
-                            self.documents.push(doc);
-                            self.active_doc_idx = self.documents.len() - 1;
-                            if let Some(o) = self.scene_3d.objects.iter_mut().find(|o| o.id == obj_id) {
-                                o.linked_doc_id = Some(doc_id);
-                            }
-                            self.studio_mode = StudioMode::Studio2D;
-                            self.set_toast(format!(
-                                "Opened '{title}' in 2D Editor! Paint freely, then click 3D to auto-sync!"
-                            ));
-                        }
-                        Studio3DSignal::SyncLinkedTexturesFrom2D => {
-                            let n = self.sync_linked_3d_textures();
-                            self.set_toast(if n > 0 {
-                                format!("Synced {n} linked 2D texture(s) onto 3D scene!")
-                            } else {
-                                "No linked 2D texture tabs open yet — click 'Open Texture in 2D Editor' on a 3D object!".into()
-                            });
-                        }
-                        Studio3DSignal::Render3DTo2DLayer(surf) => {
-                            if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                                let resized = if surf.width != doc.width || surf.height != doc.height {
-                                    let mut dst = Surface::new(doc.width, doc.height);
-                                    for y in 0..doc.height {
-                                        let fy = y as f32 * (surf.height as f32 / doc.height.max(1) as f32);
-                                        for x in 0..doc.width {
-                                            let fx = x as f32 * (surf.width as f32 / doc.width.max(1) as f32);
-                                            dst.set_pixel(x, y, surf.sample_bilinear(fx, fy));
-                                        }
-                                    }
-                                    dst
-                                } else {
-                                    surf
-                                };
-                                let layer = Layer::from_surface("3D Render", resized);
-                                let ins = (doc.active_layer + 1).min(doc.layers.len());
-                                doc.layers.insert(ins, layer);
-                                doc.active_layer = ins;
-                                doc.mark_dirty_all();
-                                doc.push_history("Render 3D to Layer");
-                                self.studio_mode = StudioMode::Studio2D;
-                                self.set_toast("Stamped 3D Studio render onto a new 2D layer!".into());
-                            }
-                        }
-                        Studio3DSignal::ExtrudeActiveSvgLogo => match self.extrude_active_svg_to_3d() {
-                            Ok(m) => self.set_toast(m),
-                            Err(e) => self.set_toast(e),
-                        },
                     }
                 }
             }
         }
 
-        // Shared Dialogs, Command Palette (Ctrl+K), and Toast overlay across ALL Studios!
+        // 4. OPTIONAL 2D FRAME ANIMATION TIMELINE DOCK (F11) — BEFORE CentralPanel!
+        if self.show_timeline_panel {
+            let dark = self.config.dark_mode;
+            let mut open = self.show_timeline_panel;
+            let tl_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                self.timeline_ui.draw(ctx, doc, dark, &mut open)
+            } else {
+                Vec::new()
+            };
+            self.show_timeline_panel = open;
+            for ta in tl_acts {
+                match ta {
+                    TimelineAction::SwitchFrame(idx) => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.switch_frame(idx);
+                        }
+                    }
+                    TimelineAction::AddBlankFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.add_blank_frame();
+                        }
+                    }
+                    TimelineAction::AddFrameFromBase => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.add_frame_from_base();
+                        }
+                    }
+                    TimelineAction::AddEmptyTransparentFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.add_empty_transparent_frame();
+                        }
+                    }
+                    TimelineAction::SetBaseFromFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.set_base_from_current_frame();
+                        }
+                        self.set_toast("Set current frame as Animation Base Image!".to_string());
+                    }
+                    TimelineAction::SetBaseFromLayer => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.set_base_from_active_layer();
+                        }
+                        self.set_toast("Set active layer as Animation Base Image!".to_string());
+                    }
+                    TimelineAction::ClearBaseImage => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.clear_base_image();
+                        }
+                        self.set_toast("Cleared Animation Base Image".to_string());
+                    }
+                    TimelineAction::DuplicateFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.duplicate_frame();
+                        }
+                    }
+                    TimelineAction::DeleteFrame(idx) => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.delete_frame(idx);
+                        }
+                    }
+                    TimelineAction::MoveFrame(from, to) => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.move_frame(from, to);
+                        }
+                    }
+                    TimelineAction::ReverseFrames => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.reverse_frames();
+                        }
+                    }
+                    TimelineAction::TogglePlay => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.sync_active_to_frame();
+                            doc.animation.playing = !doc.animation.playing;
+                            doc.animation.accum_secs = 0.0;
+                            doc.mark_dirty_all();
+                        }
+                    }
+                    TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
+                    TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
+                    TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
+                    TimelineAction::OnionChanged => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.sync_active_to_frame();
+                            doc.mark_dirty_all();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. SYNC LIVE VIDEO & 3D LAYERS (0ms cached when static!) -> UPLOAD GPU TEXTURES -> UNIFIED CANVAS!
+        self.sync_unified_dynamic_layers();
+        self.sync_gpu_textures(ctx);
+        crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
+
+        // 6. FLOATING OVERLAY INSPECTORS (NEVER replace or hide the main canvas or 2D tools!)
+        crate::ui::vector_panel::render_vector_logo_panel(ctx, self, &mut actions);
+
+        // Alternate History Pop-out Version Control Graph Window!
+        if self.history_graph.open {
+            let dark = self.config.dark_mode;
+            let hg_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                self.history_graph
+                    .show(ctx, doc, &mut self.config.history_settings, dark)
+            } else {
+                Vec::new()
+            };
+            for ha in hg_acts {
+                match ha {
+                    HistoryGraphAction::JumpToNode(nid) => actions.push(AppAction::JumpHistoryNode(nid)),
+                    HistoryGraphAction::ForkBranch(name) => actions.push(AppAction::ForkHistoryBranch(name)),
+                    HistoryGraphAction::DeleteBranch(bid) => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            if doc.history.delete_branch(bid) {
+                                self.set_toast("Deleted alternate timeline branch".to_string());
+                            }
+                        }
+                    }
+                    HistoryGraphAction::PruneNow => {
+                        let hs = self.config.history_settings.clone();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.history_settings = hs.clone();
+                            doc.history.prune_with_settings(&hs);
+                        }
+                        self.set_toast("Pruned history tree according to settings".to_string());
+                    }
+                    HistoryGraphAction::SettingsChanged => {
+                        let hs = self.config.history_settings.clone();
+                        for doc in &mut self.documents {
+                            doc.history_settings = hs.clone();
+                        }
+                        self.config.save();
+                    }
+                }
+            }
+        }
+
+        // Video Clip & Cubic-Bezier Keyframe Inspector Floating Overlay
+        if self.show_video_overlay {
+            crate::ui::video_studio::render_video_clip_inspector_window(
+                ctx,
+                &mut self.video_project,
+                self.show_3d_overlay,
+                &mut self.video_ui,
+                &mut video_sigs,
+            );
+        }
+
+        // Blender-Lite 3D Studio Floating Overlay (supports dropping dragged Video Clips directly onto 3D objects!)
+        let mut s3d_sigs = Vec::new();
+        if self.show_3d_overlay {
+            let layer_list: Vec<(u64, String)> = self
+                .active_doc()
+                .map(|d| {
+                    d.layers
+                        .iter()
+                        .filter(|l| !l.is_scene3d())
+                        .map(|l| (l.id, l.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dragging_vid = self.video_ui.dragging_clip_outside_to_3d;
+            let mut open_3d = self.show_3d_overlay;
+            crate::ui::studio3d_ui::render_studio_3d_overlay(
+                ctx,
+                &mut self.scene_3d,
+                &mut self.studio3d_ui,
+                &self.video_project,
+                &layer_list,
+                dragging_vid,
+                &mut open_3d,
+                &mut s3d_sigs,
+            );
+            self.show_3d_overlay = open_3d;
+        }
+
+        // Audacity-Grade Audio Studio Floating Pop-Out Window!
+        let mut audio_sigs = Vec::new();
+        if self.show_audio_popout {
+            let mut open_audio = self.show_audio_popout;
+            crate::ui::audio_studio::render_audio_studio_popout(
+                ctx,
+                &mut open_audio,
+                &mut self.audio_project,
+                &mut self.audio_engine,
+                &mut self.audio_ui,
+                &mut audio_sigs,
+            );
+            self.show_audio_popout = open_audio;
+        }
+
+        // Handle Video Overlay Signals
+        for sig in video_sigs {
+            match sig {
+                VideoStudioSignal::Toast(m) => self.set_toast(m),
+                VideoStudioSignal::AttachClipAsLayer { clip_id, name } => {
+                    self.attach_video_clip_as_layer(clip_id, name);
+                }
+                VideoStudioSignal::RemoveClipLayer(cid) => {
+                    self.remove_video_clip_layer(cid);
+                }
+                VideoStudioSignal::OpenClipInAudioPopout {
+                    clip_id,
+                    name,
+                    samples,
+                    sample_rate,
+                } => {
+                    let ready = if sample_rate != self.audio_project.sample_rate && sample_rate > 0 {
+                        crate::audio::resample_speed(
+                            &samples,
+                            sample_rate as f32 / self.audio_project.sample_rate as f32,
+                        )
+                    } else {
+                        samples
+                    };
+                    if let Some(tr) = self.audio_project.tracks.get_mut(0) {
+                        tr.clips.clear();
+                    }
+                    self.audio_project.add_clip_to_track(0, name.clone(), 0.0, ready);
+                    self.audio_project.selected_track = 0;
+                    self.audio_project.playhead_secs = 0.0;
+                    self.audio_ui.linked_timeline_clip_id = Some(clip_id);
+                    self.show_audio_popout = true;
+                    self.set_toast(format!(
+                        "Opened '{name}' in Audio Studio Pop-Out! Apply Noise Reduction/EQ, then click 'Apply Changes Back'!"
+                    ));
+                }
+                VideoStudioSignal::BindVideoClipTo3D {
+                    clip_id,
+                    target_obj_id,
+                    drop_screen_pos,
+                } => {
+                    self.show_3d_overlay = true;
+                    self.ensure_3d_layer_exists();
+                    // Resolve target 3D object: explicit ID -> raycast under canvas cursor -> selected object -> first object
+                    let resolved_id = target_obj_id.or_else(|| {
+                        let pos = drop_screen_pos?;
+                        let rect = self.last_canvas_screen_rect?;
+                        if rect.contains(pos) {
+                            let nx = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                            let ny = ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                            let aspect = rect.width() / rect.height().max(1.0);
+                            raycast_scene(&self.scene_3d, nx, ny, aspect).map(|h| h.object_id)
+                        } else {
+                            None
+                        }
+                    });
+                    let obj_opt = if let Some(oid) = resolved_id {
+                        self.scene_3d.selected_obj_id = Some(oid);
+                        self.scene_3d.objects.iter_mut().find(|o| o.id == oid)
+                    } else {
+                        self.scene_3d.selected_object_mut()
+                    };
+                    if let Some(obj) = obj_opt {
+                        obj.material.texture_source = TextureSource3D::LiveVideoClip(clip_id);
+                        obj.material.base_color = ColorRgba::WHITE;
+                        obj.material.uv_scale = 1.0;
+                        let oname = obj.name.clone();
+                        self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                        self.set_toast(format!(
+                            "Mapped live video directly onto 3D '{oname}'! Press Play to watch it play on the 3D surface!"
+                        ));
+                    } else {
+                        self.set_toast("Add a 3D object first, then drag the video onto it!".into());
+                    }
+                }
+                VideoStudioSignal::ExportUnifiedVideo => {
+                    self.export_unified_video();
+                }
+                VideoStudioSignal::FreezeUnifiedFrameToLayer => {
+                    self.sync_unified_dynamic_layers();
+                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        doc.update_composite();
+                        let snap = doc.composite.clone();
+                        let layer = Layer::from_surface("Frozen Frame", snap);
+                        let ins = (doc.active_layer + 1).min(doc.layers.len());
+                        doc.layers.insert(ins, layer);
+                        doc.active_layer = ins;
+                        doc.mark_dirty_all();
+                        doc.push_history("Freeze Unified Frame");
+                        self.set_toast("Stamped unified 2D+Video+3D frame onto a paintable 2D layer!".into());
+                    }
+                }
+            }
+        }
+
+        // Handle 3D Overlay Signals
+        for sig in s3d_sigs {
+            match sig {
+                Studio3DSignal::Toast(m) => self.set_toast(m),
+                Studio3DSignal::OpenTextureIn2D {
+                    obj_id,
+                    obj_name,
+                    texture,
+                } => {
+                    let title = format!("3D Tex: {obj_name}");
+                    let mut doc = Document::from_surface(title.clone(), texture, None);
+                    doc.history_settings = self.config.history_settings.clone();
+                    let doc_id = doc.id;
+                    self.documents.push(doc);
+                    self.active_doc_idx = self.documents.len() - 1;
+                    if let Some(o) = self.scene_3d.objects.iter_mut().find(|o| o.id == obj_id) {
+                        o.linked_doc_id = Some(doc_id);
+                    }
+                    self.show_2d_workspace = true;
+                    self.set_toast(format!(
+                        "Opened '{title}' in a linked 2D tab! Paint freely, then click 'Sync 2D' in 3D Studio!"
+                    ));
+                }
+                Studio3DSignal::SyncLinkedTexturesFrom2D => {
+                    let n = self.sync_linked_3d_textures();
+                    self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                    self.set_toast(if n > 0 {
+                        format!("Synced {n} linked 2D texture(s) onto live 3D scene!")
+                    } else {
+                        "No linked 2D texture tabs open yet — click 'Edit Tex in 2D' on a 3D object!".into()
+                    });
+                }
+                Studio3DSignal::ExtrudeActiveSvgLogo => match self.extrude_active_svg_to_3d() {
+                    Ok(m) => {
+                        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                        self.set_toast(m);
+                    }
+                    Err(e) => self.set_toast(e),
+                },
+                Studio3DSignal::Select3DLayerInDoc => {
+                    self.ensure_3d_layer_exists();
+                    self.set_toast("Selected live 3D Scene layer — drag RGB Gizmos or RMB Orbit on canvas!".into());
+                }
+            }
+        }
+
+        // Handle Audio Studio Pop-Out Signals
+        for sig in audio_sigs {
+            match sig {
+                AudioStudioSignal::Toast(m) => self.set_toast(m),
+                AudioStudioSignal::SendMixToVideo {
+                    name,
+                    samples,
+                    sample_rate,
+                } => {
+                    let dur = (samples.len() as f64 / sample_rate.max(1) as f64).max(0.2);
+                    let peaks = Arc::new(AudioClip::build_peaks(&samples));
+                    let tr = self.video_project.find_track_idx(VideoTrackKind::Audio, false);
+                    let clip = VideoClip::new(
+                        0,
+                        name,
+                        tr,
+                        self.video_project.playhead_secs,
+                        dur,
+                        VideoClipSource::AudioOnly {
+                            samples: Arc::new(samples),
+                            sample_rate,
+                            peaks,
+                        },
+                    );
+                    self.video_project.add_clip(clip);
+                    self.show_video_overlay = true;
+                    self.set_toast(format!("Sent Audio Mix ({dur:.1}s) onto Video Timeline!"));
+                }
+                AudioStudioSignal::ApplyBackToTimelineClip {
+                    clip_id,
+                    samples,
+                    sample_rate,
+                } => {
+                    let dur = (samples.len() as f64 / sample_rate.max(1) as f64).max(0.1);
+                    let peaks = Arc::new(AudioClip::build_peaks(&samples));
+                    let s_arc = Arc::new(samples);
+                    if let Some(clip) = self.video_project.clips.iter_mut().find(|c| c.id == clip_id) {
+                        match &mut clip.source {
+                            VideoClipSource::AudioOnly {
+                                samples: dst_s,
+                                sample_rate: dst_sr,
+                                peaks: dst_p,
+                            } => {
+                                *dst_s = s_arc;
+                                *dst_sr = sample_rate;
+                                *dst_p = peaks;
+                                clip.duration_secs = dur;
+                            }
+                            _ => {
+                                clip.embedded_audio = Some((s_arc, sample_rate));
+                            }
+                        }
+                        self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                        self.set_toast("Applied cleaned Audio Studio DSP directly back onto Timeline Clip!".into());
+                    }
+                }
+            }
+        }
+
+        // Shared Dialogs & Fuzzy Command Palette (Ctrl+K)
         crate::ui::dialogs::render_dialogs(ctx, self, &mut actions);
         crate::ui::command_palette::render_command_palette(ctx, self, &mut actions);
 
-        // Render subtle animated toast in non-2D studios too
-        if self.studio_mode != StudioMode::Studio2D {
-            if let Some((msg, t0, t1)) = &self.toast {
-                if now <= *t1 {
-                    let fade = ((*t1 - now) / 0.45).clamp(0.0, 1.0) as f32;
-                    let enter = ((now - *t0) / 0.16).clamp(0.0, 1.0) as f32;
-                    let alpha = (fade * enter * 235.0) as u8;
-                    egui::Area::new(egui::Id::new("tcs_global_toast"))
-                        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -18.0))
-                        .interactable(false)
-                        .show(ctx, |ui| {
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgba_unmultiplied(16, 26, 22, alpha))
-                                .stroke(egui::Stroke::new(
-                                    1.2,
-                                    egui::Color32::from_rgba_unmultiplied(30, 238, 118, alpha),
-                                ))
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(12, 6))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(msg)
-                                            .strong()
-                                            .size(12.0)
-                                            .color(egui::Color32::from_rgba_unmultiplied(235, 255, 244, alpha)),
-                                    );
-                                });
-                        });
-                    ctx.request_repaint();
-                }
-            }
-        }
-
         if !actions.is_empty() {
             self.process_actions(ctx, actions);
-            if self.studio_mode == StudioMode::Studio2D {
-                self.sync_gpu_textures(ctx);
-            }
+            self.sync_unified_dynamic_layers();
+            self.sync_gpu_textures(ctx);
         }
 
         // Optional automated screenshot capture (`--screenshot <path>`)
         if self.auto_screenshot.is_some() {
             self.frame_count += 1;
-            if self.frame_count == 4 {
+            if self.frame_count == 5 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            } else if self.frame_count < 4 {
+            } else if self.frame_count < 5 {
                 ctx.request_repaint();
             }
             let captured = ctx.input(|i| {

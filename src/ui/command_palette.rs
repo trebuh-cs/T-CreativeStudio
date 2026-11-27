@@ -1,6 +1,6 @@
 use egui::{vec2, Color32, Context, Key, RichText, ScrollArea, Window};
 
-use crate::app::{AppAction, PaintItApp, StudioMode};
+use crate::app::{AppAction, PaintItApp};
 use crate::effects::{procedural::ProceduralTexKind, EffectConfig};
 use crate::tools::{LogoShapeKind, ToolId};
 
@@ -14,11 +14,11 @@ struct PaletteEntry {
 }
 
 const ENTRIES: &[PaletteEntry] = &[
-    // Studio Mode Switchers
-    PaletteEntry { title: "Switch to 2D Draw / Photo / SVG Studio", category: "Studio", shortcut: "Alt+1", run: |a, _| a.studio_mode = StudioMode::Studio2D },
-    PaletteEntry { title: "Switch to Audio Studio (Audacity DSP + Noise Reduction)", category: "Studio", shortcut: "Alt+2", run: |a, _| a.studio_mode = StudioMode::Audio },
-    PaletteEntry { title: "Switch to Video Editor (CapCut-Style Timeline)", category: "Studio", shortcut: "Alt+3", run: |a, _| a.studio_mode = StudioMode::Video },
-    PaletteEntry { title: "Switch to 3D Studio (Blender-Lite + Physics + 3D Paint)", category: "Studio", shortcut: "Alt+4", run: |a, _| a.studio_mode = StudioMode::Studio3D },
+    // Unified Overlay Workspace Toggles (Combine 2D + Video + 3D + Audio freely!)
+    PaletteEntry { title: "Toggle 2D Drawing / Sketching Tools Overlay", category: "Workspace", shortcut: "Alt+1", run: |a, _| a.toggle_2d_workspace() },
+    PaletteEntry { title: "Toggle Video Timeline & Clip Inspector Overlay", category: "Workspace", shortcut: "Alt+2", run: |a, _| a.toggle_video_overlay() },
+    PaletteEntry { title: "Toggle 3D Studio Scene Layer & Inspector Overlay", category: "Workspace", shortcut: "Alt+3", run: |a, _| a.toggle_3d_overlay() },
+    PaletteEntry { title: "Toggle Audio Studio Pop-Out (Audacity DSP + Noise Reduction)", category: "Workspace", shortcut: "Alt+4", run: |a, _| a.show_audio_popout = !a.show_audio_popout },
     PaletteEntry { title: "Toggle Animation Studio Timeline", category: "Studio", shortcut: "F11", run: |a, _| a.show_timeline_panel = !a.show_timeline_panel },
     PaletteEntry { title: "Toggle SVG Logo Studio Inspector", category: "Studio", shortcut: "F12", run: |a, _| a.show_vector_logo_panel = !a.show_vector_logo_panel },
     PaletteEntry { title: "Open Alternate History Timelines Graph", category: "History", shortcut: "Ctrl+H", run: |_, act| act.push(AppAction::OpenHistoryGraph) },

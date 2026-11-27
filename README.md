@@ -1,51 +1,38 @@
-# T-CreativeStudio v1.0.0 (TPX)
+# T-CreativeStudio v2.0.0 (TPX)
 
-**T-CreativeStudio** is an ultra-fast, native Rust unified creative suite for Windows combining **2D Painting & Photo Editing**, **SVG Logo Design**, **2D Frame Animation**, **Audacity-Grade Audio Editing**, **CapCut-Style Video Editing**, and **Blender-Lite 3D Modeling & Physics**—all in one lightweight executable branded with the **TPX** emerald phoenix logo.
+**T-CreativeStudio** is an ultra-fast, native Rust **Unified Single-Canvas Creative Suite** for Windows combining **2D Painting & Photo Editing**, **SVG Logo Design**, **2D Frame Animation**, **CapCut-Style Unlimited-Track Video Editing**, **Blender-Lite Keyframed 3D Modeling**, and an **Audacity-Grade Pop-Out Audio Studio**—all sharing **ONE live canvas & layer stack**!
 
-Every studio stays **100% out of your way with 0% CPU overhead** until you toggle it from the top bar (`2D` | `Audio` | `Video` | `3D` or `Alt+1..4`) or search anything via the fuzzy **Command Palette (`Ctrl+K`)**.
+Instead of 4 separate apps squashed into tabs, the top-bar triggers (**`2D` | `Video` | `3D` | `Audio`**, or `Alt+1..4`) are **independent ON/OFF overlays**:
+- Draw a 2D animation -> click **`Video`** -> drop a video right in front of or **between** your 2D layers without hiding a single 2D tool!
+- Click **`3D`** -> add a 3D Cube -> **drag a video clip from the timeline directly onto the 3D Cube** so the live video plays on the spinning 3D cube in front of your 2D animation!
+- Double-click any audio clip (or click **`Audio`**) to open the **Audacity Pop-Out Window** for Dynamic Spectral Noise Reduction & EQ, then click **Apply Changes Back to Timeline Clip**.
+- Press **`Del` / `Entf`** anywhere there's a delete action (2D selections, SVG shapes, Timeline clips/keyframes, 3D objects, Audio ranges).
 
 ---
 
-## Core Suites
+## Core Suites (All Overlayable on One Unified Canvas!)
 
-### 1. 2D Painting, Sketching & Photo Studio (`Alt+1`)
+### 1. 2D Painting, Sketching & Photo Tools (`Alt+1`)
 - **26+ Natural Brushes, Pencils, Pens & Erasers** (`F9`) with lazy-mouse stabilizer, velocity taper, Mirror/Quad/Radial Symmetry, and Custom PNG Brush Tips.
-- **Smart Paint Bucket (`F`)** with **All-Layers Reference Sampling**, **Auto-Close Gaps**, and **+Expand Fill** (zero white halo fringes).
-- **Layers, Masks, Clipping Masks, Groups, Layer Styles** (Drop Shadow, Glow, Stroke, Bevel) & **Non-Destructive Adjustment Layers**.
-- **Vector Pen (`A`), 3×3/4×4 Mesh Warp, 4-Corner Perspective, Healing Brush, Content-Aware Inpaint, Smudge, Liquify, Quick Mask (`Shift+Q`) & Seamless 3×3 Tile Mode**.
-- **14 Stylized Pro Effects** + **8 Procedural Texture Generators** (Perlin Clouds, Voronoi Crystals, Brushed Metal, Wood Grain, Paper/Canvas, Hex Grid, Starfield, Marble).
-- **100 MB+ Alternate History Tree ("Git for Drawing")**: Automatic timeline branching on undo + re-edit with content-hashed `Arc` deduplication and full multi-frame Animation sync.
+- **Smart Paint Bucket (`F`)** with **All-Layers Reference Sampling**, **Auto-Close Gaps**, and **+Expand Fill**.
+- **Unified Layer Stack**: Combine Raster, Text, Adjustment, SVG Vector, **Live Video (`[VID]`)**, and **Live 3D Scene (`[3D]`)** layers in any order with Blend Modes, Opacity, Masks & Layer Styles!
+- **100 MB+ Alternate History Tree ("Git for Drawing")** + **SVG Logo Studio (`Y` / `F12`)** + **2D Animation Studio (`F11`)**.
 
-### 2. SVG Logo Studio (`Y` / `F12`)
-- 12 parametric vector primitives (Bendable Arrow, Star, Shield, Heart, Ring, Polygons, etc.) + freeform editable nodes.
-- **Dynamic Live Overlap Booleans**: `Union`, `Subtract`, `Intersect`, and `Exclude (XOR)` update interactively as you drag shapes.
-- **Spline Spine Bending**: Bend any shape along a multi-point spline with live add/remove points and **Bend Sharpness (`0–100%`)**.
-- **True `.svg` Vector Export** + **1-Click Extrude to 3D Studio**!
+### 2. Unlimited-Track Video Timeline & Cubic-Bezier Keyframes (`Alt+2`)
+- **Effectively Infinite Stacked Tracks**: Add unlimited `+ Video`, `+ Text`, and `+ Audio` tracks, reorder, mute, hide, or delete tracks with magnetic snapping.
+- **Interactive Cubic-Bezier Motion Curves**: Drag Bezier handles to sculpt exact acceleration, overshoot, bounce, and smooth ease curves for clip Position, Scale, Rotation & Opacity!
+- **Drag Video onto 3D**: Drag any clip upward off the timeline directly onto a 3D object on the canvas (or in the 3D Outliner) to play live video on its faces!
+- **24 Curated Video Effects**, **12 Color Filters**, **14 In/Out Animations**, **Animated Rich Text**, **Chroma Key**, **Detach Audio**, and **Smart OS Drag-and-Drop** (`.mp4`, `.avi`, `.mov`, `.mkv`, `.webm`, `.gif`, `.wav`, `.mp3`, `.ogg`, `.flac`).
+- **Unified Export**: Renders your complete 2D + Animation + Video + 3D + Audio composite to **MJPEG-AVI + Stereo PCM**, **Animated GIF**, or **H.264 `.mp4`** (with FFmpeg).
 
-### 3. 2D Animation Studio (`F11`)
-- Multi-layer frame timeline with **Fixed Onion Skinning** (`On Top` + smart `Skip BG`), **Base Image Plates** (`+ Base`, `+ Blank`, `Dup`), Animated GIF, Game Sprite Sheet, PNG Sequence & Timelapse GIF export.
+### 3. Blender-Lite Live 3D Scene Layer (`Alt+3`)
+- **Direct On-Canvas 3D Manipulation**: RMB Orbit, Shift+RMB Pan, drag crisp **Move (`G`) / Rotate (`R`) / Scale (`S`) RGB XYZ Gizmos** directly on the live canvas, or paint directly onto 3D surfaces!
+- **Smooth Keyframe Animation & Cubic-Bezier Curves**: Keyframe 3D Object Position/Rotation/Scale and Camera Orbit (`Spin 360°`, `Float Bob`, custom Bezier curves) synced to the unified timeline!
+- **High-Quality Bilinear Texture Engine**: Map **Live Video Clips**, **Live 2D Canvas Layers**, procedural textures, or linked 2D texture tabs onto high-segment 3D primitives, SVG-extruded logos, or imported `.obj` meshes!
+- **Non-Destructive Modifiers** (Subdivide, Bevel, Mirror, Array, Twist, Bend, Taper) & **Global + Placeable Lights**.
 
-### 4. Audacity-Grade Audio Studio (`Alt+2`)
-- **Real-Time Low-Latency WASAPI Playback & Live Microphone Recording** with Stereo Peak VU Meter.
-- **Multi-Track Waveform & STFT Spectrogram Editor**: Cut, Copy, Paste, Trim, Split at Playhead, Ripple Delete, Mute/Solo/Gain/Pan, Drag clips, Undo/Redo.
-- **Audacity-Style 2-Step Dynamic Spectral Noise Reduction**: Select quiet room noise -> *Step 1: Get Noise Profile* -> *Step 2: Apply Dynamic Spectral Gating* (Reduction dB, Sensitivity, Frequency Smoothing + Temporal Attack/Release smoothing).
-- **Full DSP Rack**: Amplify, Normalize, Compressor/Limiter, Noise Gate, Auto-Duck under voice, **10-Band Graphic EQ with Presets**, High-Pass / Low-Pass / 50–60Hz Hum Notch, Fades, Studio Reverb, Echo/Delay, Change Speed / WSOLA Tempo / Pitch Shift, Reverse, Invert, and 9 Audio Generators.
-- **Formats**: Import WAV, MP3, OGG, FLAC, AAC, M4A, MP4 audio tracks; Export WAV; 1-click **Send Mix to Video Editor**.
-
-### 5. CapCut-Style Integrated Video Editor (`Alt+3`)
-- **Deep Creative Integration**: Drop in **Live 2D Canvases**, **2D Animation Studio Sequences**, **Live 3D Studio Scenes (with physics!)**, external Videos/GIFs/Images/Audio, and Animated Text Clips—or click **Paint Frame in 2D** to rotoscope/paint any video frame!
-- **Multi-Track Timeline**: Split (`B`), Edge-Trim, Drag Move, Ripple Delete, Duplicate, Freeze Frame, Reverse, Speed (`0.1×–8×`), Keyframe Animation, Clip Masks, and Green/Blue-Screen **Chroma Key**.
-- **In / Out Clip Animations** (14 presets + Easing curves) & **Animated Rich Text** (Typewriter, Pop Bounce, Slide Up, Zoom Stamp, Wave, Glitch).
-- **24 Curated Video Effects** + **12 Cinematic Color Filters** + Manual Color Grading.
-- **Separate Audio from Video (`Detach Audio`)** and send straight to Audio Studio for Noise Reduction & EQ.
-- **Export**: Pure-Rust **MJPEG-AVI + 16-bit Stereo PCM Audio** & **Animated GIF** out-of-the-box, plus automatic **H.264 + AAC `.mp4`** export/import when FFmpeg is installed.
-
-### 6. Blender-Lite Integrated 3D Studio (`Alt+4`)
-- **9 3D Primitives** + **1-Click Extrude Active SVG Logo to 3D** + **Wavefront `.obj` Import & Export**.
-- **Non-Destructive Modifiers**: Subdivision Smooth, Bevel/Chamfer, Mirror Symmetry, Array, Twist, Bend, Taper.
-- **Global Hemisphere Environment Lighting + Placeable Sun / Point / Spot Lights** + Lit/Clay/Toon-Cel/Wireframe shading + Transparent Alpha background option.
-- **Real-Time 3D Rigid-Body Physics**: Gravity, Static/Dynamic bodies, Mass, Bounciness (Restitution), Friction, Initial Velocity, Play / Pause / Step / Reset!
-- **Direct 3D Surface Painting & Live 2D Texture Editing**: Paint directly onto any 3D mesh in the viewport with your active brush color, apply procedural textures, or click **Open Texture in 2D Editor** to paint with all 26+ brushes and auto-sync back onto the 3D model!
+### 4. Audacity-Grade Audio Studio Pop-Out (`Alt+4`)
+- Floating resizable window with **WASAPI Playback & Microphone Recording**, **2-Step Dynamic Spectral Noise Reduction**, **10-Band EQ**, Compressor, Noise Gate, Auto-Duck, Reverb, Echo, WSOLA Tempo/Pitch Shift, STFT Spectrogram, and 1-click **Apply Changes Back to Timeline Clip**.
 
 ---
 

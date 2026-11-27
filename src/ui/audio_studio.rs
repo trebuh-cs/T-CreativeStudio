@@ -44,6 +44,7 @@ impl AudioEffectTab {
 pub enum AudioStudioSignal {
     Toast(String),
     SendMixToVideo { name: String, samples: Vec<(f32, f32)>, sample_rate: u32 },
+    ApplyBackToTimelineClip { clip_id: u64, samples: Vec<(f32, f32)>, sample_rate: u32 },
 }
 
 pub struct AudioStudioUiState {
@@ -89,6 +90,8 @@ pub struct AudioStudioUiState {
     pub gen_freq_end: f32,
     pub gen_amp: f32,
     pub gen_bpm: f32,
+    /// Optional linked timeline clip ID when opened from a Video Timeline audio clip!
+    pub linked_timeline_clip_id: Option<u64>,
     // Interaction state
     dragging_selection: bool,
     sel_anchor_secs: f64,
@@ -135,6 +138,7 @@ impl Default for AudioStudioUiState {
             gen_freq_end: 880.0,
             gen_amp: 0.5,
             gen_bpm: 120.0,
+            linked_timeline_clip_id: None,
             dragging_selection: false,
             sel_anchor_secs: 0.0,
             dragging_clip: None,
@@ -148,6 +152,83 @@ fn format_timecode(secs: f64) -> String {
     let mins = (s / 60.0).floor() as u32;
     let rem = s - mins as f64 * 60.0;
     format!("{mins:02}:{rem:06.3}")
+}
+
+/// Render the Audacity-grade Audio Studio as a **resizable Floating Pop-Out Window**
+/// so it never hides or replaces your main 2D/Video/3D canvas! Supports `Del` / `Entf` key!
+pub fn render_audio_studio_popout(
+    ctx: &Context,
+    open_flag: &mut bool,
+    project: &mut AudioProject,
+    engine: &mut LiveAudioEngine,
+    state: &mut AudioStudioUiState,
+    signals: &mut Vec<AudioStudioSignal>,
+) {
+    if !*open_flag {
+        return;
+    }
+    let mut open = *open_flag;
+    let win_resp = egui::Window::new("Audio Studio Pop-Out (Audacity DSP + Dynamic Noise Reduction)")
+        .id(egui::Id::new("tcs_audio_popout_window"))
+        .open(&mut open)
+        .default_size(vec2(980.0, 520.0))
+        .min_size(vec2(660.0, 360.0))
+        .resizable(true)
+        .show(ctx, |ui| {
+            if let Some(cid) = state.linked_timeline_clip_id {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Editing Timeline Audio Clip — apply Noise Reduction / EQ / DSP, then click:")
+                            .strong()
+                            .size(11.0)
+                            .color(TPX_MINT),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Apply Changes Back to Timeline Clip")
+                                    .strong()
+                                    .color(Color32::from_rgb(12, 20, 16)),
+                            )
+                            .fill(TPX_EMERALD),
+                        )
+                        .clicked()
+                    {
+                        let dur = project.total_duration_secs();
+                        if dur > 0.01 {
+                            let mix = project.mixdown(0.0, dur);
+                            signals.push(AudioStudioSignal::ApplyBackToTimelineClip {
+                                clip_id: cid,
+                                samples: mix,
+                                sample_rate: project.sample_rate,
+                            });
+                            state.linked_timeline_clip_id = None;
+                        }
+                    }
+                });
+                ui.separator();
+            }
+            render_audio_studio(ctx, ui, project, engine, state, signals);
+        });
+
+    // Del / Entf deletes selected audio range or selected audio clip cleanly!
+    if let Some(wr) = win_resp {
+        if wr.response.hovered() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+            if project.selection_secs.is_some() {
+                project.delete_selection(true);
+            } else if let Some(cid) = project.selected_clip_id.take() {
+                project.push_undo();
+                for tr in &mut project.tracks {
+                    tr.clips.retain(|c| c.id != cid);
+                }
+            }
+        }
+    }
+
+    if !open {
+        engine.stop();
+    }
+    *open_flag = open;
 }
 
 /// Render the full Audacity-grade **Audio Studio** workspace (runs with 0% CPU when closed!).

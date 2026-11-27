@@ -1665,18 +1665,18 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
                     ui.image((tex.id(), vec2(106.0, 106.0)));
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("T-CreativeStudio v1.0.0").size(22.0).strong().color(TPX_EMERALD));
-                ui.label(RichText::new("Powered by TPX · Unified Image, SVG Logo, Animation, Audio, Video & 3D Suite").color(TPX_MINT));
+                ui.label(RichText::new("T-CreativeStudio v2.0.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("Powered by TPX · Truly Unified 2D + SVG + Animation + Video + 3D + Audio Canvas").color(TPX_MINT));
                 ui.add_space(6.0);
-                ui.label("Audio Studio (Audacity-Grade Multi-Track DSP, 2-Step Dynamic Noise Reduction, 10-Band EQ, Mic Rec)");
-                ui.label("Video Editor (CapCut-Style Timeline, In/Out Anim, Keyframes, Detach Audio, Chroma Key, 2D/3D Live Links)");
-                ui.label("3D Studio (Blender-Lite Meshes, Modifiers, Lighting, Rigid-Body Physics, Direct 3D Paint & 2D Texture Sync)");
-                ui.label("2D Draw, SVG Logo Studio (Booleans & Spline Bend), Animation Studio & 100MB Alternate History");
+                ui.label("Overlayable Workspace Toggles: Combine 2D Drawing, Video Layers & Spinning 3D Objects on ONE Live Canvas!");
+                ui.label("Drag ANY Video Clip straight from the Unlimited Timeline onto a 3D Cube to play live video on its sides!");
+                ui.label("Cubic-Bezier Motion Curves for Video & 3D Keyframes · Floating Audacity Pop-Out with Dynamic Noise Reduction");
+                ui.label("26+ Brushes · SVG Logo Studio (Booleans & Spline Bend) · 100MB Alternate History · Del/Entf Everywhere");
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("Key Shortcuts").strong());
-                ui.label("Alt+1: 2D Studio · Alt+2: Audio Studio · Alt+3: Video Editor · Alt+4: 3D Studio · Ctrl+K: Command Palette");
-                ui.label("Y: SVG Logo · A: Vector Pen · B: Brush · E: Eraser · F: Smart Bucket · F11: Animation · F12: SVG");
+                ui.label("Alt+1: Toggle 2D · Alt+2: Toggle Video · Alt+3: Toggle 3D · Alt+4: Audio Pop-Out · Ctrl+K: Command Palette");
+                ui.label("3D Layer Active: G/R/S Gizmo · RMB Orbit · Del/Entf Delete · Y: SVG Logo · F: Smart Bucket · F11: Anim");
                 ui.label("F5-F9: Tools/History/Layers/Colors/Brushes · [ / ]: Size");
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {

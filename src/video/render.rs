@@ -16,8 +16,156 @@ pub struct VideoRenderContext<'a> {
     pub render_3d_frame: Option<&'a dyn Fn(u32, u32, f64) -> Surface>,
 }
 
+/// Render a single timeline clip at `time_secs` onto a transparent `(out_w x out_h)` layer surface!
+/// Used to composite `LayerKind::Video { clip_id }` LIVE directly between 2D & 3D layers on the main canvas!
+pub fn render_single_clip_surface(
+    clip: &VideoClip,
+    time_secs: f64,
+    out_w: u32,
+    out_h: u32,
+    ctx: &VideoRenderContext<'_>,
+) -> Surface {
+    let w = out_w.max(16);
+    let h = out_h.max(16);
+    let mut canvas = Surface::new(w, h);
+    if clip.is_audio_only() || time_secs < clip.start_secs || time_secs >= clip.end_secs() {
+        return canvas;
+    }
+    composite_single_clip_into(&mut canvas, clip, time_secs, w, h, ctx);
+    canvas
+}
+
+/// Sample the raw (effects + color-graded) texture frame of a video clip at `time_secs`!
+/// Feeds live playing video directly onto ANY 3D Object (`TextureSource3D::LiveVideoClip(clip_id)`)!
+pub fn sample_clip_texture_at(
+    clip: &VideoClip,
+    time_secs: f64,
+    fallback_w: u32,
+    fallback_h: u32,
+    ctx: &VideoRenderContext<'_>,
+) -> Option<Surface> {
+    if clip.is_audio_only() {
+        return None;
+    }
+    // Loop cleanly if playhead is outside clip bounds so a video mapped onto a 3D cube stays alive while scrubbing!
+    let local_t = if time_secs >= clip.start_secs && time_secs < clip.end_secs() {
+        time_secs - clip.start_secs
+    } else {
+        (time_secs.max(0.0)) % clip.duration_secs.max(0.1)
+    };
+    let mut surf = sample_clip_source(clip, local_t, fallback_w, fallback_h, ctx)?;
+    if clip.chroma_key.enabled {
+        apply_chroma_key(&mut surf, &clip.chroma_key);
+    }
+    if !clip.adjustments.is_identity() || clip.filter != VideoFilterKind::None {
+        apply_color_grade(&mut surf, &clip.adjustments, clip.filter, clip.filter_intensity);
+    }
+    if clip.effect != VideoEffectKind::None && clip.effect_intensity > 0.01 {
+        apply_video_effect(&mut surf, clip.effect, clip.effect_intensity, time_secs);
+    }
+    Some(surf)
+}
+
+fn composite_single_clip_into(
+    canvas: &mut Surface,
+    clip: &VideoClip,
+    time_secs: f64,
+    w: u32,
+    h: u32,
+    ctx: &VideoRenderContext<'_>,
+) {
+    let local_t = (time_secs - clip.start_secs).max(0.0);
+    let Some(mut src_surf) = sample_clip_source(clip, local_t, w, h, ctx) else {
+        return;
+    };
+
+    if clip.chroma_key.enabled {
+        apply_chroma_key(&mut src_surf, &clip.chroma_key);
+    }
+    if !clip.adjustments.is_identity() || clip.filter != VideoFilterKind::None {
+        apply_color_grade(&mut src_surf, &clip.adjustments, clip.filter, clip.filter_intensity);
+    }
+    if clip.effect != VideoEffectKind::None && clip.effect_intensity > 0.01 {
+        apply_video_effect(&mut src_surf, clip.effect, clip.effect_intensity, time_secs);
+    }
+
+    let (mut px, mut py, mut scale, mut rot_deg, mut opacity) = clip.eval_transform(local_t);
+    let mut wipe_clip_l = 0.0f32;
+    let mut wipe_clip_r = 1.0f32;
+    let mut extra_blur = 0.0f32;
+    let mut extra_glitch = 0.0f32;
+
+    if clip.anim_in != ClipAnimKind::None && clip.anim_in_secs > 0.01 && local_t < clip.anim_in_secs as f64 {
+        let u = clip.anim_easing.eval((local_t / clip.anim_in_secs as f64) as f32);
+        apply_clip_anim_delta(
+            clip.anim_in,
+            u,
+            true,
+            &mut px,
+            &mut py,
+            &mut scale,
+            &mut rot_deg,
+            &mut opacity,
+            &mut wipe_clip_l,
+            &mut wipe_clip_r,
+            &mut extra_blur,
+            &mut extra_glitch,
+        );
+    }
+    let rem = clip.duration_secs - local_t;
+    if clip.anim_out != ClipAnimKind::None && clip.anim_out_secs > 0.01 && rem < clip.anim_out_secs as f64 {
+        let u = clip.anim_easing.eval((rem / clip.anim_out_secs as f64) as f32);
+        apply_clip_anim_delta(
+            clip.anim_out,
+            u,
+            false,
+            &mut px,
+            &mut py,
+            &mut scale,
+            &mut rot_deg,
+            &mut opacity,
+            &mut wipe_clip_l,
+            &mut wipe_clip_r,
+            &mut extra_blur,
+            &mut extra_glitch,
+        );
+    }
+    if extra_blur > 0.25 {
+        let sel = Selection::new(src_surf.width, src_surf.height);
+        src_surf = EffectConfig::GaussianBlur {
+            radius: (extra_blur * 12.0).clamp(1.0, 18.0),
+        }
+        .apply(&src_surf, &sel, ColorRgba::WHITE, ColorRgba::BLACK);
+    }
+    if extra_glitch > 0.05 {
+        apply_video_effect(&mut src_surf, VideoEffectKind::GlitchRgb, extra_glitch, time_secs * 3.0);
+    }
+    if opacity <= 0.005 || scale <= 0.005 {
+        return;
+    }
+
+    composite_clip_onto_canvas(
+        canvas,
+        &src_surf,
+        px,
+        py,
+        scale,
+        rot_deg,
+        opacity.clamp(0.0, 1.0),
+        clip.flip_h,
+        clip.flip_v,
+        clip.blend_mode,
+        clip.mask_shape,
+        clip.mask_feather,
+        clip.mask_invert,
+        wipe_clip_l,
+        wipe_clip_r,
+    );
+}
+
 /// Render a full composited RGBA frame of `project` at `time_secs` at requested output size `(out_w, out_h)`!
 /// Uses `rayon` parallel scanlines so previewing stays super smooth even with multiple overlays, effects & animations!
+#[allow(dead_code)]
 pub fn compose_video_frame(
     project: &VideoProject,
     time_secs: f64,
@@ -29,8 +177,6 @@ pub fn compose_video_frame(
     let h = out_h.max(16);
     let mut canvas = Surface::filled(w, h, project.bg_color);
 
-    // Track ordering: index 0 = top-most (Text), higher indices = bottom-most (Main Video).
-    // Composite bottom -> top so Text sits cleanly over Overlay which sits over Main Video!
     let mut active_clips: Vec<&VideoClip> = project
         .clips
         .iter()
@@ -45,105 +191,7 @@ pub fn compose_video_frame(
     active_clips.sort_by(|a, b| b.track_idx.cmp(&a.track_idx).then(a.id.cmp(&b.id)));
 
     for clip in active_clips {
-        let local_t = (time_secs - clip.start_secs).max(0.0);
-        let Some(mut src_surf) = sample_clip_source(clip, local_t, w, h, ctx) else {
-            continue;
-        };
-
-        // 1. Chroma Key (Green / Blue Screen cutout)
-        if clip.chroma_key.enabled {
-            apply_chroma_key(&mut src_surf, &clip.chroma_key);
-        }
-
-        // 2. Manual Color Adjustments + Curated Color Filter
-        if !clip.adjustments.is_identity() || clip.filter != VideoFilterKind::None {
-            apply_color_grade(&mut src_surf, &clip.adjustments, clip.filter, clip.filter_intensity);
-        }
-
-        // 3. Curated Video Effects
-        if clip.effect != VideoEffectKind::None && clip.effect_intensity > 0.01 {
-            apply_video_effect(&mut src_surf, clip.effect, clip.effect_intensity, time_secs);
-        }
-
-        // 4. Evaluate Keyframes + In/Out Clip Animations!
-        let (mut px, mut py, mut scale, mut rot_deg, mut opacity) = clip.eval_transform(local_t);
-        let mut wipe_clip_l = 0.0f32;
-        let mut wipe_clip_r = 1.0f32;
-        let mut extra_blur = 0.0f32;
-        let mut extra_glitch = 0.0f32;
-
-        // In Animation
-        if clip.anim_in != ClipAnimKind::None && clip.anim_in_secs > 0.01 && local_t < clip.anim_in_secs as f64 {
-            let u = clip.anim_easing.eval((local_t / clip.anim_in_secs as f64) as f32);
-            apply_clip_anim_delta(
-                clip.anim_in,
-                u,
-                true,
-                &mut px,
-                &mut py,
-                &mut scale,
-                &mut rot_deg,
-                &mut opacity,
-                &mut wipe_clip_l,
-                &mut wipe_clip_r,
-                &mut extra_blur,
-                &mut extra_glitch,
-            );
-        }
-
-        // Out Animation
-        let rem = clip.duration_secs - local_t;
-        if clip.anim_out != ClipAnimKind::None && clip.anim_out_secs > 0.01 && rem < clip.anim_out_secs as f64 {
-            let u = clip.anim_easing.eval((rem / clip.anim_out_secs as f64) as f32);
-            apply_clip_anim_delta(
-                clip.anim_out,
-                u,
-                false,
-                &mut px,
-                &mut py,
-                &mut scale,
-                &mut rot_deg,
-                &mut opacity,
-                &mut wipe_clip_l,
-                &mut wipe_clip_r,
-                &mut extra_blur,
-                &mut extra_glitch,
-            );
-        }
-
-        if extra_blur > 0.25 {
-            let sel = Selection::new(src_surf.width, src_surf.height);
-            src_surf = EffectConfig::GaussianBlur {
-                radius: (extra_blur * 12.0).clamp(1.0, 18.0),
-            }
-            .apply(&src_surf, &sel, ColorRgba::WHITE, ColorRgba::BLACK);
-        }
-        if extra_glitch > 0.05 {
-            apply_video_effect(&mut src_surf, VideoEffectKind::GlitchRgb, extra_glitch, time_secs * 3.0);
-        }
-
-        if opacity <= 0.005 || scale <= 0.005 {
-            continue;
-        }
-
-        // 5. Parallel affine + mask + wipe + blend composite onto output canvas!
-        composite_clip_onto_canvas(
-            &mut canvas,
-            &src_surf,
-            px,
-            py,
-            scale,
-            rot_deg,
-            opacity.clamp(0.0, 1.0),
-            clip.flip_h,
-            clip.flip_v,
-            clip.blend_mode,
-            clip.mask_shape,
-            clip.mask_feather,
-            clip.mask_invert,
-            wipe_clip_l,
-            wipe_clip_r,
-        );
+        composite_single_clip_into(&mut canvas, clip, time_secs, w, h, ctx);
     }
 
     canvas

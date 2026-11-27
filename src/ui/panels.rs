@@ -13,7 +13,7 @@ use crate::tools::{BrushCategory, BrushPreset, ColorHarmony, ToolId};
 use super::{draw_checkerboard, icons::paint_tool_icon, TPX_EMERALD, TPX_MINT};
 
 pub fn render_side_panels(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
-    if app.show_tools_panel || app.show_colors_panel || app.show_brushes_panel {
+    if app.show_2d_workspace && (app.show_tools_panel || app.show_colors_panel || app.show_brushes_panel) {
         let left_width = if app.colors_expanded { 268.0 } else { 242.0 };
         egui::SidePanel::left("paintit_left_dock")
             .resizable(true)

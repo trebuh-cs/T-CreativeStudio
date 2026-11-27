@@ -1163,30 +1163,114 @@ fn test_v100_video_editor_timeline_in_out_anim_detach_audio_and_avi_roundtrip() 
 }
 
 #[test]
-fn test_v100_studio_3d_physics_modifiers_svg_extrude_3d_paint_and_obj_roundtrip() {
+fn test_v200_unified_3d_keyframes_video_on_cube_bezier_curves_and_unlimited_tracks() {
+    use crate::engine::keyframes::CurveEasing;
+    use crate::engine::Layer;
     use crate::studio3d::{
-        raycast_scene, render_scene_3d, step_physics, Mesh3D, Modifier3D, Primitive3D, Scene3D,
-        Vec3,
+        raycast_scene, render_scene_3d, ExternalTextures3D, Mesh3D, Modifier3D, Primitive3D,
+        Scene3D, TextureSource3D, Vec3,
     };
     use crate::tools::vector_logo::{LogoShapeKind, VectorLayerData};
+    use crate::video::{
+        render::{render_single_clip_surface, sample_clip_texture_at, VideoRenderContext},
+        ClipKeyframe, VideoClip, VideoClipSource, VideoProject, VideoTrackKind,
+    };
+    use std::sync::Arc;
 
+    // 1. Cubic-Bezier Motion Curves (smooth monotonic + overshoot BackBounce!)
+    let custom = CurveEasing::CubicBezier([0.16, 1.0, 0.3, 1.0]);
+    assert!((custom.eval(0.0) - 0.0).abs() < 1e-4);
+    assert!((custom.eval(1.0) - 1.0).abs() < 1e-4);
+    assert!(custom.eval(0.5) > 0.7, "Fast-out CubicBezier must be >0.7 at t=0.5!");
+    assert!(CurveEasing::BackBounce.eval(0.8) > 1.0, "BackBounce must overshoot past 1.0!");
+
+    // 2. Unlimited Stacked Video / Text / Audio Tracks + Track Reorder/Delete + Bezier Clip Keyframes
+    let mut vproj = VideoProject::new(1280, 720, 30.0);
+    let init_tracks = vproj.tracks.len();
+    let _extra_v = vproj.add_track(VideoTrackKind::Video, Some("Overlay Track 99".into()));
+    let _extra_t = vproj.add_track(VideoTrackKind::Text, Some("Titles 2".into()));
+    let extra_a = vproj.add_track(VideoTrackKind::Audio, Some("SFX 2".into()));
+    assert_eq!(vproj.tracks.len(), init_tracks + 3);
+    let ov_idx = vproj.tracks.iter().position(|t| t.name == "Overlay Track 99").unwrap();
+    vproj.move_track(ov_idx, 0);
+    assert_eq!(vproj.tracks[0].name, "Overlay Track 99");
+    assert!(vproj.remove_track(extra_a));
+
+    // Create a vivid 2-frame synthetic video clip and animate it with Cubic-Bezier keyframes!
+    let f0 = Surface::filled(64, 64, ColorRgba::new(255, 60, 40, 255));
+    let f1 = Surface::filled(64, 64, ColorRgba::new(30, 238, 118, 255));
+    let mut clip = VideoClip::new(
+        0,
+        "MinecraftClip",
+        0,
+        0.0,
+        4.0,
+        VideoClipSource::FrameSequence {
+            frames: Arc::new(vec![f0, f1]),
+            source_fps: 2.0,
+        },
+    );
+    clip.keyframes.push(ClipKeyframe {
+        time_secs: 0.0,
+        pos_x: -0.5,
+        pos_y: 0.0,
+        scale: 0.5,
+        rotation_deg: 0.0,
+        opacity: 1.0,
+        easing: CurveEasing::CubicBezier([0.42, 0.0, 0.58, 1.0]),
+    });
+    clip.keyframes.push(ClipKeyframe {
+        time_secs: 2.0,
+        pos_x: 0.5,
+        pos_y: 0.0,
+        scale: 1.5,
+        rotation_deg: 180.0,
+        opacity: 1.0,
+        easing: CurveEasing::Linear,
+    });
+    let (mid_x, _, mid_s, mid_r, _) = clip.eval_transform(1.0);
+    assert!(mid_x.abs() < 0.05 && (mid_s - 1.0).abs() < 0.05 && (mid_r - 90.0).abs() < 5.0);
+    let cid = vproj.add_clip(clip);
+
+    // 3. 3D Scene Keyframe Animation (360° Spin + Float Bob) + Live Video Mapped onto 3D Cube!
     let mut scene = Scene3D::new_starter();
-    let cube_id = scene.objects[1].id;
-    let start_y = scene.objects[1].position.y;
+    let cube_id = scene.objects[0].id;
+    scene.selected_obj_id = Some(cube_id);
+    assert!(scene.add_spin_360_preset(0.0, 4.0));
+    scene.apply_timeline_time(2.0);
+    assert!(
+        (scene.objects[0].rotation_deg.y - 212.0).abs() < 45.0,
+        "3D Cube must smoothly rotate via keyframes at t=2.0s (got {})!",
+        scene.objects[0].rotation_deg.y
+    );
 
-    // 1. Run Real-Time Rigid-Body Physics for 1.2s — cube & sphere MUST fall & bounce on floor without tunneling!
-    scene.snapshot_physics_initial_poses();
-    for _ in 0..72 {
-        step_physics(&mut scene, 1.0 / 60.0);
-    }
-    let settled_y = scene.objects.iter().find(|o| o.id == cube_id).unwrap().position.y;
-    assert!(settled_y < start_y - 0.5, "Dynamic cube must fall under gravity!");
-    assert!(settled_y >= 0.35, "Cube must collide with Studio Floor and NOT tunnel below y=0 (y={settled_y})!");
+    // Bind live video clip directly onto the 3D Cube!
+    scene.objects[0].material.texture_source = TextureSource3D::LiveVideoClip(cid);
+    scene.objects[0].material.base_color = ColorRgba::WHITE;
 
-    scene.reset_physics();
-    assert!((scene.objects.iter().find(|o| o.id == cube_id).unwrap().position.y - start_y).abs() < 1e-4);
+    // 4. Unified Layer Stack: 2D Base + Live `LayerKind::Video` + Live `LayerKind::Scene3D`!
+    let mut doc = Document::new_blank("Unified2D+Vid+3D", 320, 180, ColorRgba::WHITE);
+    let rctx = VideoRenderContext {
+        documents: &[],
+        render_3d_frame: None,
+    };
+    let vid_surf = render_single_clip_surface(&vproj.clips[0], 0.6, 320, 180, &rctx);
+    let mut vlayer = Layer::new_video_layer("Live Video", 320, 180, cid);
+    vlayer.surface = vid_surf;
+    doc.layers.push(vlayer);
 
-    // 2. Non-Destructive Modifiers Stack (Subdivide + Bevel + Twist + Array)
+    let live_tex = sample_clip_texture_at(&vproj.clips[0], 0.6, 128, 128, &rctx).expect("sample video frame");
+    let mut ext = ExternalTextures3D::default();
+    ext.video_frames.insert(cid, live_tex);
+    let cube_render = render_scene_3d(&scene, 320, 180, true, &ext);
+    let mut layer_3d = Layer::new_scene3d_layer("3D Cube", 320, 180);
+    layer_3d.surface = cube_render;
+    doc.layers.push(layer_3d);
+    doc.mark_dirty_all();
+    doc.update_composite();
+    assert_eq!((doc.composite.width, doc.composite.height), (320, 180));
+
+    // 5. Non-Destructive Modifiers Stack (Subdivide + Bevel + Twist + Array)
     {
         let cube = scene.objects.iter_mut().find(|o| o.id == cube_id).unwrap();
         let orig_tris = cube.cached_mesh.indices.len();
@@ -1198,35 +1282,34 @@ fn test_v100_studio_3d_physics_modifiers_svg_extrude_3d_paint_and_obj_roundtrip(
         assert!(cube.cached_mesh.indices.len() >= orig_tris * 8);
     }
 
-    // 3. SVG Logo Studio Shape -> Extruded 3D Mesh + OBJ Export/Import Roundtrip
+    // 6. SVG Logo Studio Shape -> Extruded 3D Mesh + OBJ Export/Import Roundtrip
     let mut vdata = VectorLayerData::new();
     let si = vdata.add_primitive(LogoShapeKind::Star5, [100.0, 100.0], [80.0, 80.0], ColorRgba::TPX_EMERALD, ColorRgba::BLACK);
     let poly = vdata.objects[si].eval_world_polygons().into_iter().next().unwrap_or_default();
     let star_mesh = Mesh3D::from_extruded_polygon(&poly, 0.3);
     assert!(star_mesh.indices.len() >= 20);
-    let obj_path = std::env::temp_dir().join("tcs_v100_star.obj");
+    let obj_path = std::env::temp_dir().join("tcs_v200_star.obj");
     let obj_bytes = star_mesh.export_obj(&obj_path).expect("export obj");
     assert!(obj_bytes > 500);
     let loaded_mesh = Mesh3D::import_obj(&obj_path).expect("import obj");
     assert_eq!(loaded_mesh.indices.len(), star_mesh.indices.len());
     let _ = std::fs::remove_file(&obj_path);
 
-    // 4. Direct 3D Raycast + Live 3D Surface Painting + Parallel Viewport Render Benchmark!
+    // 7. Direct 3D Raycast + Live 3D Surface Painting + High-Quality Bilinear Viewport Benchmark!
     let hit = raycast_scene(&scene, 0.5, 0.5, 16.0 / 9.0);
     if let Some(h) = hit {
         scene.objects[h.object_idx].paint_at_uv(h.uv, ColorRgba::new(255, 40, 180, 255), 24.0);
         assert!(scene.objects[h.object_idx].texture.is_some());
     } else {
-        // Directly paint cube UV as well
-        scene.objects[1].paint_at_uv([0.5, 0.5], ColorRgba::new(255, 40, 180, 255), 24.0);
-        assert!(scene.objects[1].texture.is_some());
+        scene.objects[0].paint_at_uv([0.5, 0.5], ColorRgba::new(255, 40, 180, 255), 24.0);
+        assert!(scene.objects[0].texture.is_some());
     }
 
     let _ = scene.add_primitive(Primitive3D::Torus);
     let t0 = Instant::now();
-    let render = render_scene_3d(&scene, 800, 450, true);
+    let render = render_scene_3d(&scene, 800, 450, true, &ext);
     let r_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("[T-CreativeStudio 3D Studio Render] 800x450 Lit+Textured+Grid in {:.2} ms", r_ms);
+    println!("[T-CreativeStudio v2.0 3D Bilinear+Gizmos Render] 800x450 in {:.2} ms", r_ms);
     assert_eq!((render.width, render.height), (800, 450));
     assert!(render.data.iter().skip(3).step_by(4).any(|&a| a == 255));
 }

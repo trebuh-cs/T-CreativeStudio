@@ -3,7 +3,16 @@ use rayon::prelude::*;
 use crate::engine::Surface;
 
 use super::mesh::{Mat4, Vec3};
-use super::{Camera3D, LightKind, Scene3D, ShadingMode};
+use super::{
+    Camera3D, ExternalTextures3D, GizmoMode3D, LightKind, Scene3D, ShadingMode, TextureSource3D,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoAxis {
+    X,
+    Y,
+    Z,
+}
 
 #[derive(Clone, Copy)]
 struct ScreenTri {
@@ -23,13 +32,50 @@ pub struct RayHit3D {
     pub object_id: u64,
     pub object_idx: usize,
     pub distance: f32,
-    #[allow(dead_code)]
-    pub world_pos: Vec3,
     pub uv: [f32; 2],
 }
 
+/// Test whether normalized canvas pointer `(nx, ny)` hits the X/Y/Z axis handle of the selected object's 3D gizmo!
+pub fn pick_gizmo_axis(scene: &Scene3D, nx: f32, ny: f32, aspect: f32) -> Option<GizmoAxis> {
+    let sel = scene.selected_object()?;
+    let vp = scene.camera.view_proj(aspect);
+    let p = sel.position;
+    let len = (scene.camera.distance * 0.24).clamp(0.65, 2.2);
+
+    let (ox, oy) = project_norm(vp, p)?;
+    let axes = [
+        (GizmoAxis::X, p.add(Vec3::new(len, 0.0, 0.0))),
+        (GizmoAxis::Y, p.add(Vec3::new(0.0, len, 0.0))),
+        (GizmoAxis::Z, p.add(Vec3::new(0.0, 0.0, len))),
+    ];
+
+    let mut best: Option<(GizmoAxis, f32)> = None;
+    for (axis, tip) in axes {
+        if let Some((tx, ty)) = project_norm(vp, tip) {
+            let d = point_seg_dist(nx, ny, ox, oy, tx, ty);
+            if d < 0.032 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                best = Some((axis, d));
+            }
+        }
+    }
+    best.map(|(a, _)| a)
+}
+
+fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let l2 = vx * vx + vy * vy;
+    if l2 < 1e-6 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0);
+    let cx = ax + vx * t;
+    let cy = ay + vy * t;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
 /// Cast a camera ray from normalized viewport coordinates `nx, ny in [0..1]` into the 3D scene!
-/// Powers click-to-select objects AND real-time direct 3D Surface Painting!
+/// Powers click-to-select objects, drag-video-onto-3D-object targeting, AND real-time 3D Surface Painting!
 pub fn raycast_scene(scene: &Scene3D, nx: f32, ny: f32, aspect: f32) -> Option<RayHit3D> {
     let (ray_o, ray_d) = scene.camera.screen_ray(nx, ny, aspect);
     let mut best: Option<RayHit3D> = None;
@@ -45,7 +91,6 @@ pub fn raycast_scene(scene: &Scene3D, nx: f32, ny: f32, aspect: f32) -> Option<R
             let v1 = model.transform_point(mesh.vertices[i1].pos);
             let v2 = model.transform_point(mesh.vertices[i2].pos);
 
-            // Möller–Trumbore ray-triangle intersection
             let e1 = v1.sub(v0);
             let e2 = v2.sub(v0);
             let h = ray_d.cross(e2);
@@ -70,16 +115,14 @@ pub fn raycast_scene(scene: &Scene3D, nx: f32, ny: f32, aspect: f32) -> Option<R
                 let uv0 = mesh.vertices[i0].uv;
                 let uv1 = mesh.vertices[i1].uv;
                 let uv2 = mesh.vertices[i2].uv;
-                let hit_uv = [
-                    uv0[0] * w + uv1[0] * u + uv2[0] * v,
-                    uv0[1] * w + uv1[1] * u + uv2[1] * v,
-                ];
                 best = Some(RayHit3D {
                     object_id: obj.id,
                     object_idx: obj_idx,
                     distance: t,
-                    world_pos: ray_o.add(ray_d.scale(t)),
-                    uv: hit_uv,
+                    uv: [
+                        uv0[0] * w + uv1[0] * u + uv2[0] * v,
+                        uv0[1] * w + uv1[1] * u + uv2[1] * v,
+                    ],
                 });
             }
         }
@@ -87,13 +130,17 @@ pub fn raycast_scene(scene: &Scene3D, nx: f32, ny: f32, aspect: f32) -> Option<R
     best
 }
 
-/// Blazing-fast parallel `rayon` Z-buffered 3D Software Rasterizer with Blinn-Phong PBR-lite lighting,
-/// textures, multiple lights, planar soft shadows, wireframe/clay/toon shading, and world grid!
+/// High-quality parallel `rayon` Z-buffered 3D Rasterizer (Quality > Performance!):
+/// - Smooth bilinear-filtered textures (crisp LIVE VIDEO frames & 2D drawings mapped onto 3D faces!)
+/// - Perspective-correct Blinn-Phong + Metallic/Roughness + Hemisphere Ambient + Fresnel Specular
+/// - True transparent alpha compositing so 3D scenes layer freely in front of or between 2D & Video layers!
+/// - Crisp Blender-style XYZ Move/Rotate/Scale Gizmo & subtle Grid when `show_gizmos` is enabled.
 pub fn render_scene_3d(
     scene: &Scene3D,
     width: u32,
     height: u32,
-    show_grid_and_gizmos: bool,
+    show_gizmos: bool,
+    ext_tex: &ExternalTextures3D<'_>,
 ) -> Surface {
     let w = width.max(32) as usize;
     let h = height.max(32) as usize;
@@ -103,7 +150,7 @@ pub fn render_scene_3d(
 
     let mut surf = Surface::new(width.max(32), height.max(32));
 
-    // 1. Background Sky Gradient (or Transparent for 2D/Video compositing!)
+    // 1. Optional Background Sky Gradient (skipped when `transparent_bg == true` so 2D/Video shows behind!)
     if !scene.transparent_bg {
         let top = scene.sky_top;
         let bot = scene.sky_bottom;
@@ -125,17 +172,10 @@ pub fn render_scene_3d(
     }
 
     let eye = scene.camera.eye_position();
-    let view = Mat4::look_at(eye, scene.camera.target, Vec3::UP);
-    let proj = if scene.camera.orthographic {
-        let hh = scene.camera.distance * 0.45;
-        Mat4::ortho(hh * aspect, hh, 0.05, 160.0)
-    } else {
-        Mat4::perspective(scene.camera.fov_deg, aspect, 0.08, 160.0)
-    };
-    let vp = proj.mul(view);
+    let vp = scene.camera.view_proj(aspect);
 
-    // 2. Transform & project all visible object triangles
-    let mut tris: Vec<ScreenTri> = Vec::with_capacity(2048);
+    // 2. Transform & project triangles
+    let mut tris: Vec<ScreenTri> = Vec::with_capacity(4096);
     for (obj_idx, obj) in scene.objects.iter().enumerate() {
         if !obj.visible {
             continue;
@@ -153,8 +193,6 @@ pub fn render_scene_3d(
             let c0 = mvp.project_clip(v0.pos);
             let c1 = mvp.project_clip(v1.pos);
             let c2 = mvp.project_clip(v2.pos);
-
-            // Near-plane trivial reject
             if c0[3] <= 0.08 || c1[3] <= 0.08 || c2[3] <= 0.08 {
                 continue;
             }
@@ -172,12 +210,11 @@ pub fn render_scene_3d(
             let y2 = (0.5 - c2[1] * iw2 * 0.5) * hf;
             let z2 = c2[2] * iw2;
 
-            // Backface cull unless double-sided or wireframe
             let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
             if !obj.material.double_sided && scene.shading != ShadingMode::Wireframe && area > 0.0 {
                 continue;
             }
-            if area.abs() < 0.1 {
+            if area.abs() < 0.08 {
                 continue;
             }
 
@@ -203,35 +240,27 @@ pub fn render_scene_3d(
                 uv1: v1.uv,
                 uv2: v2.uv,
                 obj_idx,
-                min_x,
-                max_x,
-                min_y,
-                max_y,
+                min_x, max_x, min_y, max_y,
             });
         }
     }
 
-    // 3. Draw World Floor Grid & XYZ Axes into background before rasterizing meshes (or with z-buffer!)
+    // 3. Optional Subtle Floor Grid (drawn only when editing 3D with gizmos visible!)
     let mut zbuf = vec![f32::INFINITY; w * h];
-    if show_grid_and_gizmos && scene.show_grid {
-        draw_world_grid(&mut surf, &mut zbuf, vp, w, h);
+    if show_gizmos && scene.show_grid {
+        draw_world_grid(&mut surf, vp, w, h);
     }
 
-    // 4. Parallel Scanline Band Rasterization via `rayon` (zero lock contention!)
+    // 4. Parallel Band Rasterization with Crisp Bilinear Texture Filtering!
     if scene.shading == ShadingMode::Wireframe {
         for tri in &tris {
             let is_sel = scene.selected_obj_id == Some(scene.objects[tri.obj_idx].id);
-            let col = if is_sel {
-                [30, 238, 118, 255]
-            } else {
-                [170, 195, 190, 255]
-            };
-            draw_line_2d(&mut surf, tri.x0, tri.y0, tri.x1, tri.y1, col);
-            draw_line_2d(&mut surf, tri.x1, tri.y1, tri.x2, tri.y2, col);
-            draw_line_2d(&mut surf, tri.x2, tri.y2, tri.x0, tri.y0, col);
+            let col = if is_sel { [30, 238, 118, 255] } else { [175, 200, 195, 220] };
+            draw_line_2d(&mut surf, tri.x0, tri.y0, tri.x1, tri.y1, col, 1);
+            draw_line_2d(&mut surf, tri.x1, tri.y1, tri.x2, tri.y2, col, 1);
+            draw_line_2d(&mut surf, tri.x2, tri.y2, tri.x0, tri.y0, col, 1);
         }
     } else {
-        // Horizontal band parallelization (16 rows per tile!)
         let band_h = 16usize;
         let num_bands = (h + band_h - 1) / band_h;
         let data_ptr = surf.data.as_mut_ptr() as usize;
@@ -240,12 +269,8 @@ pub fn render_scene_3d(
         (0..num_bands).into_par_iter().for_each(|bi| {
             let y_start = (bi * band_h) as i32;
             let y_end = ((bi + 1) * band_h).min(h) as i32 - 1;
-            let rgba_slice = unsafe {
-                std::slice::from_raw_parts_mut(data_ptr as *mut u8, w * h * 4)
-            };
-            let z_slice = unsafe {
-                std::slice::from_raw_parts_mut(z_ptr as *mut f32, w * h)
-            };
+            let rgba_slice = unsafe { std::slice::from_raw_parts_mut(data_ptr as *mut u8, w * h * 4) };
+            let z_slice = unsafe { std::slice::from_raw_parts_mut(z_ptr as *mut f32, w * h) };
 
             for tri in &tris {
                 if tri.max_y < y_start || tri.min_y > y_end {
@@ -259,6 +284,15 @@ pub fn render_scene_3d(
                 let mat = &obj.material;
                 let is_sel = scene.selected_obj_id == Some(obj.id);
 
+                // Resolve active texture source (Live Video Clip -> Live 2D Layer -> Static/Painted -> Solid!)
+                let active_tex: Option<&Surface> = match mat.texture_source {
+                    TextureSource3D::LiveVideoClip(cid) => ext_tex.video_frames.get(&cid),
+                    TextureSource3D::Live2DLayer(lid) => ext_tex.layer_surfaces.get(&lid).copied(),
+                    TextureSource3D::StaticOrPainted => obj.texture.as_ref(),
+                    TextureSource3D::SolidColor => None,
+                };
+                let is_live_video = matches!(mat.texture_source, TextureSource3D::LiveVideoClip(_));
+
                 for y in ty0..=ty1 {
                     let py = y as f32 + 0.5;
                     let row_off = y as usize * w;
@@ -271,7 +305,6 @@ pub fn render_scene_3d(
                             continue;
                         }
 
-                        // Perspective-correct interpolation
                         let w_interp = b0 * tri.inv_w0 + b1 * tri.inv_w1 + b2 * tri.inv_w2;
                         let z = b0 * tri.z0 + b1 * tri.z1 + b2 * tri.z2;
                         let p_idx = row_off + x as usize;
@@ -300,38 +333,50 @@ pub fn render_scene_3d(
                             n = n.scale(-1.0);
                         }
 
-                        // Sample Albedo (Texture or Solid Base Color)
-                        let (mut ar, mut ag, mut ab) = if scene.shading == ShadingMode::SolidClay {
-                            (0.76f32, 0.78f32, 0.80f32)
-                        } else if let Some(tex) = &obj.texture {
+                        // High-quality Bilinear Texture Sampling!
+                        let (ar, ag, ab, tex_alpha) = if scene.shading == ShadingMode::SolidClay {
+                            (0.76f32, 0.78f32, 0.80f32, 1.0f32)
+                        } else if let Some(tex) = active_tex {
                             let u = ((tri.uv0[0] * pw0 + tri.uv1[0] * pw1 + tri.uv2[0] * pw2) * mat.uv_scale).rem_euclid(1.0);
                             let v = ((tri.uv0[1] * pw0 + tri.uv1[1] * pw1 + tri.uv2[1] * pw2) * mat.uv_scale).rem_euclid(1.0);
-                            let tx = ((u * tex.width as f32) as u32).min(tex.width.saturating_sub(1));
-                            let ty = ((v * tex.height as f32) as u32).min(tex.height.saturating_sub(1));
-                            let tp = tex.get_pixel(tx, ty);
-                            (
-                                (tp[0] as f32 / 255.0) * (mat.base_color.r as f32 / 255.0),
-                                (tp[1] as f32 / 255.0) * (mat.base_color.g as f32 / 255.0),
-                                (tp[2] as f32 / 255.0) * (mat.base_color.b as f32 / 255.0),
-                            )
+                            let tp = tex.sample_bilinear(
+                                u * (tex.width.saturating_sub(1)) as f32,
+                                v * (tex.height.saturating_sub(1)) as f32,
+                            );
+                            // Live videos keep vibrant true colors without tint darkening!
+                            if is_live_video {
+                                (tp[0] as f32 / 255.0, tp[1] as f32 / 255.0, tp[2] as f32 / 255.0, tp[3] as f32 / 255.0)
+                            } else {
+                                (
+                                    (tp[0] as f32 / 255.0) * (mat.base_color.r as f32 / 255.0),
+                                    (tp[1] as f32 / 255.0) * (mat.base_color.g as f32 / 255.0),
+                                    (tp[2] as f32 / 255.0) * (mat.base_color.b as f32 / 255.0),
+                                    tp[3] as f32 / 255.0,
+                                )
+                            }
                         } else {
                             (
                                 mat.base_color.r as f32 / 255.0,
                                 mat.base_color.g as f32 / 255.0,
                                 mat.base_color.b as f32 / 255.0,
+                                1.0,
                             )
                         };
 
-                        // Hemisphere Global Ambient Lighting
+                        if tex_alpha < 0.04 {
+                            continue;
+                        }
+
+                        // Hemisphere Ambient + Slight self-lit boost for Video screens so video stays vivid!
                         let hemi = (n.y * 0.5 + 0.5).clamp(0.0, 1.0);
-                        let amb_i = scene.ambient_intensity;
+                        let amb_i = if is_live_video { scene.ambient_intensity.max(0.62) } else { scene.ambient_intensity };
                         let mut cr = ar * amb_i * (scene.ambient_ground.r as f32 * (1.0 - hemi) + scene.ambient_sky.r as f32 * hemi) / 255.0;
                         let mut cg = ag * amb_i * (scene.ambient_ground.g as f32 * (1.0 - hemi) + scene.ambient_sky.g as f32 * hemi) / 255.0;
                         let mut cb = ab * amb_i * (scene.ambient_ground.b as f32 * (1.0 - hemi) + scene.ambient_sky.b as f32 * hemi) / 255.0;
 
-                        // Scene Lights (Directional / Point / Spot)
-                        let shininess = 2.0 + (1.0 - mat.roughness.clamp(0.05, 1.0)).powi(2) * 96.0;
-                        let spec_strength = 0.18 + mat.metallic * 0.72;
+                        let shininess = 2.0 + (1.0 - mat.roughness.clamp(0.04, 1.0)).powi(2) * 110.0;
+                        let fresnel = (1.0 - n.dot(view_dir).clamp(0.0, 1.0)).powi(4);
+                        let spec_strength = (0.16 + mat.metallic * 0.72 + fresnel * 0.22).min(1.0);
 
                         for light in &scene.lights {
                             if !light.enabled {
@@ -342,8 +387,7 @@ pub fn render_scene_3d(
                                 LightKind::Point => {
                                     let d = light.position.sub(wpos);
                                     let dist = d.len().max(0.05);
-                                    let att = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
-                                    (d.scale(1.0 / dist), att)
+                                    (d.scale(1.0 / dist), 1.0 / (1.0 + 0.08 * dist + 0.025 * dist * dist))
                                 }
                                 LightKind::Spot => {
                                     let d = light.position.sub(wpos);
@@ -351,14 +395,13 @@ pub fn render_scene_3d(
                                     let l = d.scale(1.0 / dist);
                                     let spot_cos = l.scale(-1.0).dot(light.direction.normalized());
                                     let cone = ((spot_cos - 0.72) / 0.22).clamp(0.0, 1.0);
-                                    let att = cone / (1.0 + 0.08 * dist + 0.025 * dist * dist);
-                                    (l, att)
+                                    (l, cone / (1.0 + 0.07 * dist + 0.02 * dist * dist))
                                 }
                             };
 
                             let mut ndl = n.dot(ldir).max(0.0);
                             if scene.shading == ShadingMode::ToonCel {
-                                ndl = if ndl > 0.65 { 1.0 } else if ndl > 0.22 { 0.55 } else { 0.12 };
+                                ndl = if ndl > 0.65 { 1.0 } else if ndl > 0.22 { 0.55 } else { 0.14 };
                             }
                             let hvec = ldir.add(view_dir).normalized();
                             let spec = if ndl > 0.0 {
@@ -371,48 +414,48 @@ pub fn render_scene_3d(
                             let lg = light.color.g as f32 / 255.0;
                             let lb = light.color.b as f32 / 255.0;
 
-                            cr += (ar * ndl * (1.0 - mat.metallic * 0.5) + spec * (1.0 - mat.metallic + ar * mat.metallic)) * lr * li;
-                            cg += (ag * ndl * (1.0 - mat.metallic * 0.5) + spec * (1.0 - mat.metallic + ag * mat.metallic)) * lg * li;
-                            cb += (ab * ndl * (1.0 - mat.metallic * 0.5) + spec * (1.0 - mat.metallic + ab * mat.metallic)) * lb * li;
+                            cr += (ar * ndl * (1.0 - mat.metallic * 0.45) + spec * (1.0 - mat.metallic + ar * mat.metallic)) * lr * li;
+                            cg += (ag * ndl * (1.0 - mat.metallic * 0.45) + spec * (1.0 - mat.metallic + ag * mat.metallic)) * lg * li;
+                            cb += (ab * ndl * (1.0 - mat.metallic * 0.45) + spec * (1.0 - mat.metallic + ab * mat.metallic)) * lb * li;
                         }
 
-                        // Self-emission glow
                         if mat.emission > 0.005 {
                             cr += ar * mat.emission;
                             cg += ag * mat.emission;
                             cb += ab * mat.emission;
                         }
 
-                        // Subtle emerald Fresnel rim outline on selected object (only in viewport mode)
-                        if show_grid_and_gizmos && is_sel {
+                        if show_gizmos && is_sel {
                             let rim = (1.0 - n.dot(view_dir).abs()).powi(3);
-                            if rim > 0.35 {
+                            if rim > 0.42 {
                                 cr = cr * 0.65 + 0.12 * rim;
                                 cg = cg * 0.65 + 0.94 * rim;
                                 cb = cb * 0.65 + 0.48 * rim;
                             }
                         }
 
-                        // Soft Reinhard tone-mapping
-                        let _ = (&mut ar, &mut ag, &mut ab);
-                        let tr = (cr / (1.0 + cr * 0.25)).clamp(0.0, 1.0);
-                        let tg = (cg / (1.0 + cg * 0.25)).clamp(0.0, 1.0);
-                        let tb = (cb / (1.0 + cb * 0.25)).clamp(0.0, 1.0);
+                        // Film-like soft shoulder tone-mapping
+                        let tr = (cr / (1.0 + cr * 0.20)).clamp(0.0, 1.0);
+                        let tg = (cg / (1.0 + cg * 0.20)).clamp(0.0, 1.0);
+                        let tb = (cb / (1.0 + cb * 0.20)).clamp(0.0, 1.0);
 
                         z_slice[p_idx] = z;
                         let out_off = p_idx * 4;
-                        let op = mat.opacity.clamp(0.0, 1.0);
+                        let op = (mat.opacity * tex_alpha).clamp(0.0, 1.0);
                         if op >= 0.99 {
                             rgba_slice[out_off] = (tr * 255.0) as u8;
                             rgba_slice[out_off + 1] = (tg * 255.0) as u8;
                             rgba_slice[out_off + 2] = (tb * 255.0) as u8;
                             rgba_slice[out_off + 3] = 255;
                         } else {
-                            let inv = 1.0 - op;
-                            rgba_slice[out_off] = (tr * 255.0 * op + rgba_slice[out_off] as f32 * inv) as u8;
-                            rgba_slice[out_off + 1] = (tg * 255.0 * op + rgba_slice[out_off + 1] as f32 * inv) as u8;
-                            rgba_slice[out_off + 2] = (tb * 255.0 * op + rgba_slice[out_off + 2] as f32 * inv) as u8;
-                            rgba_slice[out_off + 3] = 255;
+                            let dst_a = rgba_slice[out_off + 3] as f32 / 255.0;
+                            let out_a = op + dst_a * (1.0 - op);
+                            if out_a > 1e-4 {
+                                rgba_slice[out_off] = (((tr * 255.0 * op) + (rgba_slice[out_off] as f32 * dst_a * (1.0 - op))) / out_a) as u8;
+                                rgba_slice[out_off + 1] = (((tg * 255.0 * op) + (rgba_slice[out_off + 1] as f32 * dst_a * (1.0 - op))) / out_a) as u8;
+                                rgba_slice[out_off + 2] = (((tb * 255.0 * op) + (rgba_slice[out_off + 2] as f32 * dst_a * (1.0 - op))) / out_a) as u8;
+                                rgba_slice[out_off + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+                            }
                         }
                     }
                 }
@@ -420,8 +463,8 @@ pub fn render_scene_3d(
         });
     }
 
-    // 5. Light Gizmos & Selected Object XYZ Axis Gizmo
-    if show_grid_and_gizmos {
+    // 5. Crisp Blender-Style Transform Gizmo & Light Icons (drawn ONLY when `show_gizmos` is true!)
+    if show_gizmos {
         for light in &scene.lights {
             if !light.enabled || light.kind == LightKind::Directional {
                 continue;
@@ -432,17 +475,22 @@ pub fn render_scene_3d(
         }
         if let Some(sel) = scene.selected_object() {
             let p = sel.position;
-            let len = 1.1;
+            let len = (scene.camera.distance * 0.24).clamp(0.65, 2.2);
             if let Some((ox, oy)) = project_point(vp, p, wf, hf) {
-                if let Some((xx, xy)) = project_point(vp, p.add(Vec3::new(len, 0.0, 0.0)), wf, hf) {
-                    draw_line_2d(&mut surf, ox, oy, xx, xy, [245, 75, 85, 255]);
-                }
-                if let Some((yx, yy)) = project_point(vp, p.add(Vec3::new(0.0, len, 0.0)), wf, hf) {
-                    draw_line_2d(&mut surf, ox, oy, yx, yy, [40, 238, 120, 255]);
-                }
-                if let Some((zx, zy)) = project_point(vp, p.add(Vec3::new(0.0, 0.0, len)), wf, hf) {
-                    draw_line_2d(&mut surf, ox, oy, zx, zy, [80, 165, 255, 255]);
-                }
+                let draw_axis = |surf: &mut Surface, dir: Vec3, col: [u8; 4]| {
+                    if let Some((tx, ty)) = project_point(vp, p.add(dir.scale(len)), wf, hf) {
+                        draw_line_2d(surf, ox, oy, tx, ty, col, 2);
+                        match scene.gizmo_mode {
+                            GizmoMode3D::Move => draw_circle_2d(surf, tx, ty, 5.5, col),
+                            GizmoMode3D::Rotate => draw_ring_2d(surf, tx, ty, 7.0, col),
+                            GizmoMode3D::Scale => draw_box_2d(surf, tx, ty, 5, col),
+                        }
+                    }
+                };
+                draw_axis(&mut surf, Vec3::new(1.0, 0.0, 0.0), [245, 72, 82, 255]);
+                draw_axis(&mut surf, Vec3::new(0.0, 1.0, 0.0), [36, 238, 118, 255]);
+                draw_axis(&mut surf, Vec3::new(0.0, 0.0, 1.0), [78, 165, 255, 255]);
+                draw_circle_2d(&mut surf, ox, oy, 4.0, [255, 255, 255, 255]);
             }
         }
     }
@@ -450,39 +498,44 @@ pub fn render_scene_3d(
     surf
 }
 
-fn project_point(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
+fn project_norm(vp: Mat4, p: Vec3) -> Option<(f32, f32)> {
     let c = vp.project_clip(p);
     if c[3] <= 0.05 {
         return None;
     }
     let iw = 1.0 / c[3];
-    Some(((c[0] * iw * 0.5 + 0.5) * w, (0.5 - c[1] * iw * 0.5) * h))
+    Some((c[0] * iw * 0.5 + 0.5, 0.5 - c[1] * iw * 0.5))
 }
 
-fn draw_world_grid(surf: &mut Surface, _zbuf: &mut [f32], vp: Mat4, w: usize, h: usize) {
+fn project_point(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
+    let (nx, ny) = project_norm(vp, p)?;
+    Some((nx * w, ny * h))
+}
+
+fn draw_world_grid(surf: &mut Surface, vp: Mat4, w: usize, h: usize) {
     let wf = w as f32;
     let hf = h as f32;
-    let grid_col = [55, 68, 66, 255];
-    for i in -8..=8 {
+    let grid_col = [85, 102, 98, 120];
+    for i in -6..=6 {
         let f = i as f32;
         if let (Some((x0, y0)), Some((x1, y1))) = (
-            project_point(vp, Vec3::new(f, 0.0, -8.0), wf, hf),
-            project_point(vp, Vec3::new(f, 0.0, 8.0), wf, hf),
+            project_point(vp, Vec3::new(f, -0.5, -6.0), wf, hf),
+            project_point(vp, Vec3::new(f, -0.5, 6.0), wf, hf),
         ) {
-            let col = if i == 0 { [75, 145, 240, 255] } else { grid_col };
-            draw_line_2d(surf, x0, y0, x1, y1, col);
+            let col = if i == 0 { [75, 145, 240, 175] } else { grid_col };
+            draw_line_2d(surf, x0, y0, x1, y1, col, 1);
         }
         if let (Some((x0, y0)), Some((x1, y1))) = (
-            project_point(vp, Vec3::new(-8.0, 0.0, f), wf, hf),
-            project_point(vp, Vec3::new(8.0, 0.0, f), wf, hf),
+            project_point(vp, Vec3::new(-6.0, -0.5, f), wf, hf),
+            project_point(vp, Vec3::new(6.0, -0.5, f), wf, hf),
         ) {
-            let col = if i == 0 { [230, 80, 90, 255] } else { grid_col };
-            draw_line_2d(surf, x0, y0, x1, y1, col);
+            let col = if i == 0 { [230, 80, 90, 175] } else { grid_col };
+            draw_line_2d(surf, x0, y0, x1, y1, col, 1);
         }
     }
 }
 
-fn draw_line_2d(surf: &mut Surface, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 4]) {
+fn draw_line_2d(surf: &mut Surface, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 4], thick: i32) {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let steps = dx.abs().max(dy.abs()).min(2400.0) as i32;
@@ -495,11 +548,22 @@ fn draw_line_2d(surf: &mut Surface, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8
     let mut y = y0;
     let w = surf.width as i32;
     let h = surf.height as i32;
+    let r = (thick - 1).max(0);
     for _ in 0..=steps {
         let xi = x as i32;
         let yi = y as i32;
-        if xi >= 0 && yi >= 0 && xi < w && yi < h {
-            surf.set_pixel(xi as u32, yi as u32, col);
+        for oy in -r..=r {
+            for ox in -r..=r {
+                let px = xi + ox;
+                let py = yi + oy;
+                if px >= 0 && py >= 0 && px < w && py < h {
+                    if col[3] == 255 {
+                        surf.set_pixel(px as u32, py as u32, col);
+                    } else {
+                        surf.blend_pixel(px as u32, py as u32, col);
+                    }
+                }
+            }
         }
         x += sx;
         y += sy;
@@ -523,6 +587,38 @@ fn draw_circle_2d(surf: &mut Surface, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
     }
 }
 
+fn draw_ring_2d(surf: &mut Surface, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+    let ri = (r + 1.0).ceil() as i32;
+    let w = surf.width as i32;
+    let h = surf.height as i32;
+    for dy in -ri..=ri {
+        for dx in -ri..=ri {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            if (d - r).abs() <= 1.6 {
+                let x = cx as i32 + dx;
+                let y = cy as i32 + dy;
+                if x >= 0 && y >= 0 && x < w && y < h {
+                    surf.set_pixel(x as u32, y as u32, col);
+                }
+            }
+        }
+    }
+}
+
+fn draw_box_2d(surf: &mut Surface, cx: f32, cy: f32, half: i32, col: [u8; 4]) {
+    let w = surf.width as i32;
+    let h = surf.height as i32;
+    for dy in -half..=half {
+        for dx in -half..=half {
+            let x = cx as i32 + dx;
+            let y = cy as i32 + dy;
+            if x >= 0 && y >= 0 && x < w && y < h {
+                surf.set_pixel(x as u32, y as u32, col);
+            }
+        }
+    }
+}
+
 impl Camera3D {
     pub fn eye_position(&self) -> Vec3 {
         let cy = self.yaw_deg.to_radians().cos();
@@ -534,6 +630,18 @@ impl Camera3D {
             self.target.y + self.distance * sp,
             self.target.z + self.distance * cp * cy,
         )
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let eye = self.eye_position();
+        let view = Mat4::look_at(eye, self.target, Vec3::UP);
+        let proj = if self.orthographic {
+            let hh = self.distance * 0.45;
+            Mat4::ortho(hh * aspect, hh, 0.05, 160.0)
+        } else {
+            Mat4::perspective(self.fov_deg, aspect, 0.08, 160.0)
+        };
+        proj.mul(view)
     }
 
     pub fn screen_ray(&self, nx: f32, ny: f32, aspect: f32) -> (Vec3, Vec3) {

@@ -1,14 +1,14 @@
 pub mod mesh;
-pub mod physics;
 pub mod renderer;
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{ColorRgba, Surface};
+use crate::engine::{keyframes::CurveEasing, ColorRgba, Surface};
 
 pub use mesh::{Mesh3D, Modifier3D, Primitive3D, Vec3};
-pub use physics::step_physics;
-pub use renderer::{raycast_scene, render_scene_3d};
+pub use renderer::{pick_gizmo_axis, raycast_scene, render_scene_3d, GizmoAxis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShadingMode {
@@ -35,6 +35,24 @@ impl ShadingMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoMode3D {
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl GizmoMode3D {
+    pub const ALL: [Self; 3] = [Self::Move, Self::Rotate, Self::Scale];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Move => "Move (G)",
+            Self::Rotate => "Rotate (R)",
+            Self::Scale => "Scale (S)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightKind {
     Directional,
@@ -43,8 +61,6 @@ pub enum LightKind {
 }
 
 impl LightKind {
-    #[allow(dead_code)]
-    pub const ALL: [Self; 3] = [Self::Directional, Self::Point, Self::Spot];
     pub fn name(self) -> &'static str {
         match self {
             Self::Directional => "Sun (Directional)",
@@ -66,75 +82,19 @@ pub struct Light3D {
     pub intensity: f32,
 }
 
+/// Where a 3D Object gets its live surface texture!
+/// Supports static files, direct 3D painting, LIVE 2D layers, AND LIVE VIDEO CLIPS dragged straight from the timeline!
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PhysicsBodyMode {
-    Off,
-    Static,
-    Dynamic,
+pub enum TextureSource3D {
+    SolidColor,
+    StaticOrPainted,
+    LiveVideoClip(u64),
+    Live2DLayer(u64),
 }
 
-impl PhysicsBodyMode {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Static, Self::Dynamic];
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Static => "Static (Floor/Wall)",
-            Self::Dynamic => "Dynamic (Falls & Collides)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PhysicsCollider {
-    Box,
-    Sphere,
-    GroundPlane,
-}
-
-impl PhysicsCollider {
-    pub const ALL: [Self; 3] = [Self::Box, Self::Sphere, Self::GroundPlane];
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Box => "Box",
-            Self::Sphere => "Sphere",
-            Self::GroundPlane => "Ground Plane",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PhysicsProps {
-    pub mode: PhysicsBodyMode,
-    pub collider: PhysicsCollider,
-    pub mass: f32,
-    pub restitution: f32,
-    pub friction: f32,
-    pub linear_damping: f32,
-    pub angular_damping: f32,
-    pub velocity: Vec3,
-    pub angular_vel: Vec3,
-    /// Saved initial pose so Reset Simulation restores cleanly!
-    pub initial_pos: Vec3,
-    pub initial_rot: Vec3,
-    pub initial_vel: Vec3,
-}
-
-impl Default for PhysicsProps {
+impl Default for TextureSource3D {
     fn default() -> Self {
-        Self {
-            mode: PhysicsBodyMode::Dynamic,
-            collider: PhysicsCollider::Box,
-            mass: 1.0,
-            restitution: 0.45,
-            friction: 0.55,
-            linear_damping: 0.08,
-            angular_damping: 0.25,
-            velocity: Vec3::ZERO,
-            angular_vel: Vec3::ZERO,
-            initial_pos: Vec3::ZERO,
-            initial_rot: Vec3::ZERO,
-            initial_vel: Vec3::ZERO,
-        }
+        Self::SolidColor
     }
 }
 
@@ -147,6 +107,7 @@ pub struct Material3D {
     pub opacity: f32,
     pub uv_scale: f32,
     pub double_sided: bool,
+    pub texture_source: TextureSource3D,
 }
 
 impl Default for Material3D {
@@ -154,13 +115,36 @@ impl Default for Material3D {
         Self {
             base_color: ColorRgba::WHITE,
             metallic: 0.15,
-            roughness: 0.35,
+            roughness: 0.30,
             emission: 0.0,
             opacity: 1.0,
             uv_scale: 1.0,
             double_sided: false,
+            texture_source: TextureSource3D::SolidColor,
         }
     }
+}
+
+/// Keyframe animating a 3D Object's Position, Rotation, and Scale with custom Cubic-Bezier easing!
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Keyframe3D {
+    pub time_secs: f64,
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+    pub scale: Vec3,
+    /// Easing curve used from THIS keyframe to the NEXT keyframe!
+    pub easing: CurveEasing,
+}
+
+/// Keyframe animating the 3D Scene Camera smoothly across the Master Timeline!
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CameraKeyframe3D {
+    pub time_secs: f64,
+    pub target: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub distance: f32,
+    pub easing: CurveEasing,
 }
 
 #[derive(Clone)]
@@ -175,36 +159,17 @@ pub struct Object3D {
     pub modifiers: Vec<Modifier3D>,
     pub cached_mesh: Mesh3D,
     pub material: Material3D,
-    /// Optional 2D RGBA Texture — can be loaded from disk, painted directly in 3D, OR opened live in our 2D Editor!
+    /// Static/painted RGBA texture buffer (also used when `texture_source == StaticOrPainted`).
     pub texture: Option<Surface>,
-    /// Live link back to a 2D Document ID when user clicked "Open Texture in 2D Editor"!
+    /// Live link back to a 2D Document ID when opened via "Open Texture in 2D Editor".
     pub linked_doc_id: Option<u64>,
-    pub physics: PhysicsProps,
+    /// Sorted timeline keyframes animating Position, Rotation & Scale!
+    pub keyframes: Vec<Keyframe3D>,
 }
 
 impl Object3D {
     pub fn from_primitive(id: u64, kind: Primitive3D, pos: Vec3) -> Self {
         let base_mesh = Mesh3D::primitive(kind);
-        let collider = match kind {
-            Primitive3D::Sphere | Primitive3D::Icosphere => PhysicsCollider::Sphere,
-            Primitive3D::Plane => PhysicsCollider::GroundPlane,
-            _ => PhysicsCollider::Box,
-        };
-        let mode = if kind == Primitive3D::Plane {
-            PhysicsBodyMode::Static
-        } else {
-            PhysicsBodyMode::Dynamic
-        };
-        let mut phys = PhysicsProps {
-            mode,
-            collider,
-            initial_pos: pos,
-            ..Default::default()
-        };
-        if kind == Primitive3D::Plane {
-            phys.restitution = 0.5;
-            phys.friction = 0.6;
-        }
         Self {
             id,
             name: format!("{} #{id}", kind.name()),
@@ -218,7 +183,7 @@ impl Object3D {
             material: Material3D::default(),
             texture: None,
             linked_doc_id: None,
-            physics: phys,
+            keyframes: Vec::new(),
         }
     }
 
@@ -226,13 +191,68 @@ impl Object3D {
         self.cached_mesh = self.base_mesh.apply_modifiers(&self.modifiers);
     }
 
-    /// Ensure this object has a paintable 512x512 RGBA texture (filled with its base color if empty).
+    pub fn add_or_update_keyframe(&mut self, time_secs: f64, easing: CurveEasing) {
+        let t = time_secs.max(0.0);
+        let kf = Keyframe3D {
+            time_secs: t,
+            position: self.position,
+            rotation_deg: self.rotation_deg,
+            scale: self.scale,
+            easing,
+        };
+        if let Some(ex) = self.keyframes.iter_mut().find(|k| (k.time_secs - t).abs() < 0.04) {
+            *ex = kf;
+        } else {
+            self.keyframes.push(kf);
+            self.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_keyframe_near(&mut self, time_secs: f64) -> bool {
+        if let Some(pos) = self.keyframes.iter().position(|k| (k.time_secs - time_secs).abs() < 0.08) {
+            self.keyframes.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluate animated `(position, rotation_deg, scale)` at `time_secs` using per-keyframe `CurveEasing`!
+    pub fn eval_transform_at(&self, time_secs: f64) -> (Vec3, Vec3, Vec3) {
+        if self.keyframes.is_empty() {
+            return (self.position, self.rotation_deg, self.scale);
+        }
+        if self.keyframes.len() == 1 || time_secs <= self.keyframes[0].time_secs {
+            let k = &self.keyframes[0];
+            return (k.position, k.rotation_deg, k.scale);
+        }
+        let last = self.keyframes.last().unwrap();
+        if time_secs >= last.time_secs {
+            return (last.position, last.rotation_deg, last.scale);
+        }
+        for w in self.keyframes.windows(2) {
+            if time_secs >= w[0].time_secs && time_secs <= w[1].time_secs {
+                let span = (w[1].time_secs - w[0].time_secs).max(1e-6);
+                let u = w[0].easing.eval(((time_secs - w[0].time_secs) / span) as f32);
+                return (
+                    w[0].position.lerp(w[1].position, u),
+                    w[0].rotation_deg.lerp(w[1].rotation_deg, u),
+                    w[0].scale.lerp(w[1].scale, u),
+                );
+            }
+        }
+        (self.position, self.rotation_deg, self.scale)
+    }
+
+    /// Ensure this object has a paintable 512x512 RGBA texture.
     pub fn ensure_paint_texture(&mut self) -> &mut Surface {
         if self.texture.is_none() {
             let fill = self.material.base_color;
             self.texture = Some(Surface::filled(512, 512, fill));
             self.material.base_color = ColorRgba::WHITE;
         }
+        self.material.texture_source = TextureSource3D::StaticOrPainted;
         self.texture.as_mut().unwrap()
     }
 
@@ -282,44 +302,115 @@ pub struct Camera3D {
     pub distance: f32,
     pub fov_deg: f32,
     pub orthographic: bool,
+    pub keyframes: Vec<CameraKeyframe3D>,
 }
 
 impl Default for Camera3D {
     fn default() -> Self {
         Self {
-            target: Vec3::new(0.0, 0.8, 0.0),
-            yaw_deg: 35.0,
-            pitch_deg: 24.0,
-            distance: 6.5,
+            target: Vec3::new(0.0, 0.3, 0.0),
+            yaw_deg: 32.0,
+            pitch_deg: 20.0,
+            distance: 4.8,
             fov_deg: 46.0,
             orthographic: false,
+            keyframes: Vec::new(),
         }
     }
 }
 
-/// Complete Blender-lite 3D Studio Scene with Physics, Lights, Materials & 2D Texture Sync!
+impl Camera3D {
+    pub fn add_or_update_keyframe(&mut self, time_secs: f64, easing: CurveEasing) {
+        let t = time_secs.max(0.0);
+        let kf = CameraKeyframe3D {
+            time_secs: t,
+            target: self.target,
+            yaw_deg: self.yaw_deg,
+            pitch_deg: self.pitch_deg,
+            distance: self.distance,
+            easing,
+        };
+        if let Some(ex) = self.keyframes.iter_mut().find(|k| (k.time_secs - t).abs() < 0.04) {
+            *ex = kf;
+        } else {
+            self.keyframes.push(kf);
+            self.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+    }
+
+    pub fn eval_at(&self, time_secs: f64) -> Self {
+        if self.keyframes.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        if self.keyframes.len() == 1 || time_secs <= self.keyframes[0].time_secs {
+            let k = &self.keyframes[0];
+            out.target = k.target;
+            out.yaw_deg = k.yaw_deg;
+            out.pitch_deg = k.pitch_deg;
+            out.distance = k.distance;
+            return out;
+        }
+        let last = self.keyframes.last().unwrap();
+        if time_secs >= last.time_secs {
+            out.target = last.target;
+            out.yaw_deg = last.yaw_deg;
+            out.pitch_deg = last.pitch_deg;
+            out.distance = last.distance;
+            return out;
+        }
+        for w in self.keyframes.windows(2) {
+            if time_secs >= w[0].time_secs && time_secs <= w[1].time_secs {
+                let span = (w[1].time_secs - w[0].time_secs).max(1e-6);
+                let u = w[0].easing.eval(((time_secs - w[0].time_secs) / span) as f32);
+                out.target = w[0].target.lerp(w[1].target, u);
+                out.yaw_deg = w[0].yaw_deg + (w[1].yaw_deg - w[0].yaw_deg) * u;
+                out.pitch_deg = w[0].pitch_deg + (w[1].pitch_deg - w[0].pitch_deg) * u;
+                out.distance = w[0].distance + (w[1].distance - w[0].distance) * u;
+                return out;
+            }
+        }
+        out
+    }
+}
+
+/// External live texture lookup table passed into the 3D renderer so live Video clips
+/// and live 2D layers map directly onto 3D faces at full quality!
+pub struct ExternalTextures3D<'a> {
+    pub video_frames: HashMap<u64, Surface>,
+    pub layer_surfaces: HashMap<u64, &'a Surface>,
+}
+
+impl<'a> Default for ExternalTextures3D<'a> {
+    fn default() -> Self {
+        Self {
+            video_frames: HashMap::new(),
+            layer_surfaces: HashMap::new(),
+        }
+    }
+}
+
+/// Complete Unified Blender-Lite 3D Scene (renders transparently right inside the 2D Layer Stack!).
+#[allow(dead_code)]
 pub struct Scene3D {
     pub objects: Vec<Object3D>,
     pub lights: Vec<Light3D>,
     pub camera: Camera3D,
     pub shading: ShadingMode,
+    pub gizmo_mode: GizmoMode3D,
     pub show_grid: bool,
+    /// True by default so the 3D scene composites cleanly IN FRONT OF or BETWEEN 2D & Video layers!
     pub transparent_bg: bool,
     pub sky_top: ColorRgba,
     pub sky_bottom: ColorRgba,
     pub ambient_sky: ColorRgba,
     pub ambient_ground: ColorRgba,
     pub ambient_intensity: f32,
-    pub gravity: Vec3,
-    pub physics_running: bool,
-    pub sim_time: f64,
+    pub ground_shadow: bool,
     pub selected_obj_id: Option<u64>,
     pub paint_3d_mode: bool,
     pub paint_3d_radius: f32,
-    #[allow(dead_code)]
-    pub edit_mode: bool,
-    #[allow(dead_code)]
-    pub selected_vertex_idx: Option<usize>,
+    pub default_easing: CurveEasing,
     pub next_id: u64,
     pub revision: u64,
 }
@@ -330,72 +421,57 @@ impl Default for Scene3D {
     }
 }
 
+#[allow(dead_code)]
 impl Scene3D {
     pub fn new_starter() -> Self {
-        // Starter Scene: Dark matte floor + TPX Emerald Cube + Mint Metallic Sphere ready to drop with Physics!
-        let mut floor = Object3D::from_primitive(1, Primitive3D::Plane, Vec3::ZERO);
-        floor.name = "Studio Floor".into();
-        floor.scale = Vec3::new(6.0, 1.0, 6.0);
-        floor.material.base_color = ColorRgba::new(34, 40, 44, 255);
-        floor.material.roughness = 0.75;
-        floor.material.double_sided = true;
-
-        let mut cube = Object3D::from_primitive(2, Primitive3D::Cube, Vec3::new(-0.9, 1.8, 0.0));
-        cube.name = "TPX Emerald Cube".into();
-        cube.rotation_deg = Vec3::new(18.0, 28.0, 12.0);
-        cube.physics.initial_rot = cube.rotation_deg;
+        // Sleek floating TPX Emerald Cube centered cleanly (transparent BG so it composites over 2D & Video!)
+        let mut cube = Object3D::from_primitive(1, Primitive3D::Cube, Vec3::new(0.0, 0.3, 0.0));
+        cube.name = "TPX Cube".into();
+        cube.rotation_deg = Vec3::new(16.0, 32.0, 0.0);
+        cube.scale = Vec3::new(1.35, 1.35, 1.35);
         cube.material.base_color = ColorRgba::TPX_EMERALD;
-        cube.material.metallic = 0.25;
-        cube.material.roughness = 0.28;
-
-        let mut sphere = Object3D::from_primitive(3, Primitive3D::Sphere, Vec3::new(1.1, 2.7, 0.2));
-        sphere.name = "Bouncy Mint Sphere".into();
-        sphere.physics.restitution = 0.78;
-        sphere.material.base_color = ColorRgba::TPX_MINT;
-        sphere.material.metallic = 0.55;
-        sphere.material.roughness = 0.18;
+        cube.material.metallic = 0.22;
+        cube.material.roughness = 0.26;
 
         let sun = Light3D {
             id: 10,
-            name: "Key Sun Light".into(),
+            name: "Key Studio Sun".into(),
             kind: LightKind::Directional,
             enabled: true,
             position: Vec3::new(4.0, 6.0, 4.0),
-            direction: Vec3::new(-0.6, -1.0, -0.5).normalized(),
-            color: ColorRgba::new(255, 248, 236, 255),
-            intensity: 1.15,
+            direction: Vec3::new(-0.55, -0.85, -0.65).normalized(),
+            color: ColorRgba::new(255, 250, 242, 255),
+            intensity: 1.25,
         };
         let rim_bulb = Light3D {
             id: 11,
-            name: "Emerald Rim Point".into(),
+            name: "Mint Rim Light".into(),
             kind: LightKind::Point,
             enabled: true,
-            position: Vec3::new(-3.2, 2.4, -2.2),
+            position: Vec3::new(-3.0, 2.2, -2.0),
             direction: Vec3::new(0.0, -1.0, 0.0),
             color: ColorRgba::new(73, 236, 193, 255),
-            intensity: 1.4,
+            intensity: 1.35,
         };
 
         Self {
-            objects: vec![floor, cube, sphere],
+            objects: vec![cube],
             lights: vec![sun, rim_bulb],
             camera: Camera3D::default(),
             shading: ShadingMode::LitTextured,
+            gizmo_mode: GizmoMode3D::Move,
             show_grid: true,
-            transparent_bg: false,
+            transparent_bg: true,
             sky_top: ColorRgba::new(16, 24, 30, 255),
             sky_bottom: ColorRgba::new(8, 10, 14, 255),
-            ambient_sky: ColorRgba::new(175, 210, 225, 255),
-            ambient_ground: ColorRgba::new(38, 44, 48, 255),
-            ambient_intensity: 0.34,
-            gravity: Vec3::new(0.0, -9.81, 0.0),
-            physics_running: false,
-            sim_time: 0.0,
-            selected_obj_id: Some(2),
+            ambient_sky: ColorRgba::new(190, 220, 235, 255),
+            ambient_ground: ColorRgba::new(50, 58, 64, 255),
+            ambient_intensity: 0.40,
+            ground_shadow: false,
+            selected_obj_id: Some(1),
             paint_3d_mode: false,
             paint_3d_radius: 18.0,
-            edit_mode: false,
-            selected_vertex_idx: None,
+            default_easing: CurveEasing::EaseInOut,
             next_id: 20,
             revision: 1,
         }
@@ -404,11 +480,13 @@ impl Scene3D {
     pub fn add_primitive(&mut self, kind: Primitive3D) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let y = if kind == Primitive3D::Plane { 0.0 } else { 2.2 };
-        let mut obj = Object3D::from_primitive(id, kind, Vec3::new(0.0, y, 0.0));
+        let offset_x = ((self.objects.len() % 4) as f32 - 1.0) * 0.65;
+        let y = if kind == Primitive3D::Plane { -0.5 } else { 0.35 };
+        let mut obj = Object3D::from_primitive(id, kind, Vec3::new(offset_x, y, 0.0));
         if kind == Primitive3D::Plane {
-            obj.scale = Vec3::new(5.0, 1.0, 5.0);
+            obj.scale = Vec3::new(4.0, 1.0, 4.0);
             obj.material.double_sided = true;
+            obj.material.base_color = ColorRgba::new(42, 48, 52, 255);
         }
         self.objects.push(obj);
         self.selected_obj_id = Some(id);
@@ -419,8 +497,7 @@ impl Scene3D {
     pub fn add_custom_mesh(&mut self, name: impl Into<String>, mesh: Mesh3D, color: ColorRgba) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let pos = Vec3::new(0.0, 1.4, 0.0);
-        let mut obj = Object3D::from_primitive(id, Primitive3D::Cube, pos);
+        let mut obj = Object3D::from_primitive(id, Primitive3D::Cube, Vec3::new(0.0, 0.35, 0.0));
         obj.name = name.into();
         obj.base_mesh = mesh.clone();
         obj.cached_mesh = mesh;
@@ -431,6 +508,21 @@ impl Scene3D {
         id
     }
 
+    pub fn delete_selected_object(&mut self) -> bool {
+        let Some(id) = self.selected_obj_id else {
+            return false;
+        };
+        let before = self.objects.len();
+        self.objects.retain(|o| o.id != id);
+        if self.objects.len() != before {
+            self.selected_obj_id = self.objects.last().map(|o| o.id);
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn add_light(&mut self, kind: LightKind) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -439,7 +531,7 @@ impl Scene3D {
             name: format!("{} #{id}", kind.name()),
             kind,
             enabled: true,
-            position: Vec3::new(2.0, 3.5, 2.0),
+            position: Vec3::new(2.0, 3.0, 2.5),
             direction: Vec3::new(-0.5, -1.0, -0.5).normalized(),
             color: ColorRgba::WHITE,
             intensity: 1.3,
@@ -458,58 +550,67 @@ impl Scene3D {
         self.objects.iter_mut().find(|o| o.id == id)
     }
 
-    pub fn snapshot_physics_initial_poses(&mut self) {
-        for o in &mut self.objects {
-            o.physics.initial_pos = o.position;
-            o.physics.initial_rot = o.rotation_deg;
-            o.physics.velocity = o.physics.initial_vel;
-            o.physics.angular_vel = Vec3::ZERO;
+    /// Synchronize every keyframed 3D object & camera to `time_secs` smoothly!
+    pub fn apply_timeline_time(&mut self, time_secs: f64) {
+        let mut changed = false;
+        for obj in &mut self.objects {
+            if !obj.keyframes.is_empty() {
+                let (p, r, s) = obj.eval_transform_at(time_secs);
+                obj.position = p;
+                obj.rotation_deg = r;
+                obj.scale = s;
+                changed = true;
+            }
+        }
+        if !self.camera.keyframes.is_empty() {
+            let eval_cam = self.camera.eval_at(time_secs);
+            self.camera.target = eval_cam.target;
+            self.camera.yaw_deg = eval_cam.yaw_deg;
+            self.camera.pitch_deg = eval_cam.pitch_deg;
+            self.camera.distance = eval_cam.distance;
+            changed = true;
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    pub fn reset_physics(&mut self) {
-        self.physics_running = false;
-        self.sim_time = 0.0;
-        for o in &mut self.objects {
-            o.position = o.physics.initial_pos;
-            o.rotation_deg = o.physics.initial_rot;
-            o.physics.velocity = o.physics.initial_vel;
-            o.physics.angular_vel = Vec3::ZERO;
-        }
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    /// Render a deterministic frame at timeline time `t` (for Live 3D Clips inside the Video Editor!).
-    pub fn render_for_video_time(&self, width: u32, height: u32, t_secs: f64) -> Surface {
-        let mut clone_scene = Scene3D {
-            objects: self.objects.clone(),
-            lights: self.lights.clone(),
-            camera: self.camera.clone(),
-            shading: self.shading,
-            show_grid: false,
-            transparent_bg: self.transparent_bg,
-            sky_top: self.sky_top,
-            sky_bottom: self.sky_bottom,
-            ambient_sky: self.ambient_sky,
-            ambient_ground: self.ambient_ground,
-            ambient_intensity: self.ambient_intensity,
-            gravity: self.gravity,
-            physics_running: false,
-            sim_time: 0.0,
-            selected_obj_id: None,
-            paint_3d_mode: false,
-            paint_3d_radius: self.paint_3d_radius,
-            edit_mode: false,
-            selected_vertex_idx: None,
-            next_id: self.next_id,
-            revision: self.revision,
+    /// Quick 1-click preset: add smooth 360° spin keyframes to the selected 3D object!
+    pub fn add_spin_360_preset(&mut self, start_t: f64, dur_secs: f64) -> bool {
+        let easing = self.default_easing;
+        let Some(obj) = self.selected_object_mut() else {
+            return false;
         };
-        // Reset to initial poses and advance physics cleanly to `t_secs`!
-        clone_scene.reset_physics();
-        let steps = (t_secs.clamp(0.0, 20.0) * 30.0).round() as usize;
-        for _ in 0..steps {
-            step_physics(&mut clone_scene, 1.0 / 30.0);
-        }
-        render_scene_3d(&clone_scene, width, height, false)
+        obj.add_or_update_keyframe(start_t, easing);
+        let orig_rot = obj.rotation_deg;
+        obj.rotation_deg.y += 360.0;
+        obj.add_or_update_keyframe(start_t + dur_secs.max(0.5), easing);
+        obj.rotation_deg = orig_rot;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Quick 1-click preset: add smooth floating bob + tilt keyframes to the selected 3D object!
+    pub fn add_float_bob_preset(&mut self, start_t: f64, dur_secs: f64) -> bool {
+        let Some(obj) = self.selected_object_mut() else {
+            return false;
+        };
+        let p0 = obj.position;
+        let r0 = obj.rotation_deg;
+        obj.add_or_update_keyframe(start_t, CurveEasing::EaseInOut);
+        obj.position.y = p0.y + 0.55;
+        obj.rotation_deg.y = r0.y + 45.0;
+        obj.add_or_update_keyframe(start_t + dur_secs * 0.5, CurveEasing::EaseInOut);
+        obj.position = p0;
+        obj.rotation_deg = r0;
+        obj.add_or_update_keyframe(start_t + dur_secs, CurveEasing::EaseInOut);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn has_any_live_video_textures(&self) -> bool {
+        self.objects
+            .iter()
+            .any(|o| o.visible && matches!(o.material.texture_source, TextureSource3D::LiveVideoClip(_)))
     }
 }

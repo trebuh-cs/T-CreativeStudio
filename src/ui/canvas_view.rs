@@ -205,6 +205,7 @@ fn render_viewport(
     if app.config.show_pixel_grid && zoom >= 4.0 {
         draw_pixel_grid(&painter, view_rect, canvas_rect, doc_w, doc_h, zoom);
     }
+    app.last_canvas_screen_rect = Some(canvas_rect);
 
     // Symmetry Axis Overlay when Symmetry mode is active on Paintbrush/Eraser!
     if matches!(app.active_tool, ToolId::Paintbrush | ToolId::Eraser)
@@ -677,6 +678,134 @@ fn handle_tool_input(
     let primary_released = ctx.input(|i| i.pointer.primary_released());
     let secondary_released = ctx.input(|i| i.pointer.secondary_released());
     let pointer = ctx.input(|i| i.pointer.interact_pos());
+
+    // LIVE DIRECT 3D INTERACTION ON THE UNIFIED CANVAS when a `LayerKind::Scene3D` layer is active!
+    // Allows Orbit (RMB), Pan (Shift+RMB), Click-Select 3D Objects, Move/Rotate/Scale RGB Gizmos,
+    // and Direct 3D Surface Painting right on top of your 2D / Video layers!
+    let is_3d_layer_active = app.show_3d_overlay
+        && app
+            .active_doc()
+            .map(|d| d.active_layer_ref().is_scene3d())
+            .unwrap_or(false);
+    if is_3d_layer_active {
+        let (doc_w, doc_h) = app
+            .active_doc()
+            .map(|d| (d.width as f32, d.height as f32))
+            .unwrap_or((1280.0, 720.0));
+        let aspect = doc_w / doc_h.max(1.0);
+
+        // Blender-style G/R/S gizmo hotkeys + Del/Entf to delete selected 3D object!
+        if !ctx.wants_keyboard_input() {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::G) {
+                    app.scene_3d.gizmo_mode = crate::studio3d::GizmoMode3D::Move;
+                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                } else if i.key_pressed(egui::Key::R) {
+                    app.scene_3d.gizmo_mode = crate::studio3d::GizmoMode3D::Rotate;
+                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                } else if i.key_pressed(egui::Key::S) && !ctrl {
+                    app.scene_3d.gizmo_mode = crate::studio3d::GizmoMode3D::Scale;
+                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                }
+            });
+        }
+
+        if primary_pressed {
+            if let Some(p) = pointer {
+                let c = s2c(p);
+                let nx = (c[0] / doc_w).clamp(0.0, 1.0);
+                let ny = (c[1] / doc_h).clamp(0.0, 1.0);
+                if app.scene_3d.paint_3d_mode {
+                    if let Some(hit) = crate::studio3d::raycast_scene(&app.scene_3d, nx, ny, aspect) {
+                        app.scene_3d.selected_obj_id = Some(hit.object_id);
+                        let radius = app.tool_settings.brush_width.clamp(4.0, 64.0);
+                        app.scene_3d.objects[hit.object_idx].paint_at_uv(hit.uv, app.primary_color, radius);
+                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    }
+                } else if let Some(axis) = crate::studio3d::pick_gizmo_axis(&app.scene_3d, nx, ny, aspect) {
+                    app.studio3d_ui.active_gizmo_axis = Some(axis);
+                } else if let Some(hit) = crate::studio3d::raycast_scene(&app.scene_3d, nx, ny, aspect) {
+                    app.scene_3d.selected_obj_id = Some(hit.object_id);
+                    app.studio3d_ui.active_gizmo_axis = None;
+                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                }
+            }
+        } else if resp.dragged() {
+            let delta = resp.drag_delta();
+            if secondary_down {
+                if shift {
+                    let yaw = app.scene_3d.camera.yaw_deg.to_radians();
+                    let right = crate::studio3d::Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                    let sp = app.scene_3d.camera.distance * 0.0022;
+                    app.scene_3d.camera.target = app
+                        .scene_3d
+                        .camera
+                        .target
+                        .sub(right.scale(delta.x * sp))
+                        .add(crate::studio3d::Vec3::new(0.0, delta.y * sp, 0.0));
+                } else {
+                    app.scene_3d.camera.yaw_deg -= delta.x * 0.45;
+                    app.scene_3d.camera.pitch_deg =
+                        (app.scene_3d.camera.pitch_deg + delta.y * 0.45).clamp(-84.0, 84.0);
+                }
+                app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+            } else if primary_down {
+                if app.scene_3d.paint_3d_mode {
+                    if let Some(p) = pointer {
+                        let c = s2c(p);
+                        let nx = (c[0] / doc_w).clamp(0.0, 1.0);
+                        let ny = (c[1] / doc_h).clamp(0.0, 1.0);
+                        if let Some(hit) = crate::studio3d::raycast_scene(&app.scene_3d, nx, ny, aspect) {
+                            let radius = app.tool_settings.brush_width.clamp(4.0, 64.0);
+                            app.scene_3d.objects[hit.object_idx].paint_at_uv(hit.uv, app.primary_color, radius);
+                            app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                        }
+                    }
+                } else if let Some(axis) = app.studio3d_ui.active_gizmo_axis {
+                    let gmode = app.scene_3d.gizmo_mode;
+                    let mag = (delta.x - delta.y) * 0.012;
+                    if let Some(obj) = app.scene_3d.selected_object_mut() {
+                        match gmode {
+                            crate::studio3d::GizmoMode3D::Move => match axis {
+                                crate::studio3d::GizmoAxis::X => obj.position.x += delta.x * 0.012,
+                                crate::studio3d::GizmoAxis::Y => obj.position.y -= delta.y * 0.012,
+                                crate::studio3d::GizmoAxis::Z => obj.position.z += mag,
+                            },
+                            crate::studio3d::GizmoMode3D::Rotate => match axis {
+                                crate::studio3d::GizmoAxis::X => obj.rotation_deg.x += delta.y * 0.8,
+                                crate::studio3d::GizmoAxis::Y => obj.rotation_deg.y += delta.x * 0.8,
+                                crate::studio3d::GizmoAxis::Z => obj.rotation_deg.z += (delta.x - delta.y) * 0.6,
+                            },
+                            crate::studio3d::GizmoMode3D::Scale => {
+                                let ds = (delta.x - delta.y) * 0.008;
+                                match axis {
+                                    crate::studio3d::GizmoAxis::X => obj.scale.x = (obj.scale.x + ds).clamp(0.05, 25.0),
+                                    crate::studio3d::GizmoAxis::Y => obj.scale.y = (obj.scale.y + ds).clamp(0.05, 25.0),
+                                    crate::studio3d::GizmoAxis::Z => obj.scale.z = (obj.scale.z + ds).clamp(0.05, 25.0),
+                                }
+                            }
+                        }
+                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    }
+                } else {
+                    // Free camera-plane drag of selected 3D object
+                    let yaw = app.scene_3d.camera.yaw_deg.to_radians();
+                    let right = crate::studio3d::Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                    let sp = app.scene_3d.camera.distance * 0.0022;
+                    if let Some(obj) = app.scene_3d.selected_object_mut() {
+                        obj.position = obj
+                            .position
+                            .add(right.scale(delta.x * sp))
+                            .add(crate::studio3d::Vec3::new(0.0, -delta.y * sp, 0.0));
+                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    }
+                }
+            }
+        } else if primary_released {
+            app.studio3d_ui.active_gizmo_axis = None;
+        }
+        return;
+    }
 
     match app.active_tool {
         ToolId::Pan => {

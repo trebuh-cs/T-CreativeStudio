@@ -1,8 +1,8 @@
 [package]
 name = "t-creative-studio"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
-description = "T-CreativeStudio — Super-fast unified Image, Sketch, SVG Logo, 2D Animation, Audio, Video & 3D Studio powered by TPX"
+description = "T-CreativeStudio — Truly Unified Native 2D, SVG Logo, Animation, Video, 3D & Audio Creative Suite (TPX)"
 authors = ["Tristan (TPX)"]
 build = "build.rs"
 

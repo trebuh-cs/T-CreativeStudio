@@ -1,6 +1,7 @@
 pub mod audio_studio;
 pub mod canvas_view;
 pub mod command_palette;
+pub mod curve_editor;
 pub mod dialogs;
 pub mod history_graph;
 pub mod icons;

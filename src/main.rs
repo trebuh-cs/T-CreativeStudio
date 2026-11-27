@@ -19,7 +19,7 @@ fn main() -> eframe::Result<()> {
 
     let mut startup_files: Vec<PathBuf> = Vec::new();
     let mut auto_screenshot: Option<PathBuf> = None;
-    let mut initial_studio = app::StudioMode::Studio2D;
+    let mut startup_overlays: Vec<String> = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -28,12 +28,7 @@ fn main() -> eframe::Result<()> {
             }
         } else if arg == "--studio" {
             if let Some(s) = args.next() {
-                match s.to_string_lossy().to_ascii_lowercase().as_str() {
-                    "audio" => initial_studio = app::StudioMode::Audio,
-                    "video" => initial_studio = app::StudioMode::Video,
-                    "3d" => initial_studio = app::StudioMode::Studio3D,
-                    _ => initial_studio = app::StudioMode::Studio2D,
-                }
+                startup_overlays.push(s.to_string_lossy().to_ascii_lowercase());
             }
         } else {
             let p = PathBuf::from(arg);
@@ -70,8 +65,18 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = app::PaintItApp::new(cc, startup_files, auto_screenshot);
-            app.studio_mode = initial_studio;
-            app.prev_studio_mode = initial_studio;
+            for ov in startup_overlays {
+                match ov.as_str() {
+                    "video" => app.toggle_video_overlay(),
+                    "3d" => app.toggle_3d_overlay(),
+                    "audio" => app.show_audio_popout = true,
+                    "all" => {
+                        app.toggle_video_overlay();
+                        app.toggle_3d_overlay();
+                    }
+                    _ => {}
+                }
+            }
             Ok(Box::new(app))
         }),
     )

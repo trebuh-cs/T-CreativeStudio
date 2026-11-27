@@ -49,6 +49,10 @@ pub enum LayerKind {
     Shape(ShapeLayerData),
     /// Live SVG Vector Logo Layer with dynamic Boolean interactions & Spline-Bendable deformable shapes!
     Vector(crate::tools::VectorLayerData),
+    /// Live Video / Kinetic Text Clip Layer (composited directly between 2D & 3D layers in the unified canvas!)
+    Video { clip_id: u64 },
+    /// Live Transparent 3D Scene Layer (spinning 3D cubes & video-mapped meshes right in the layer stack!)
+    Scene3D,
     /// Feature #6: Non-Destructive Adjustment Layer continuously re-grading layers below!
     Adjustment(crate::effects::EffectConfig),
     Group {
@@ -162,8 +166,28 @@ impl Layer {
         l
     }
 
+    pub fn new_video_layer(name: impl Into<String>, width: u32, height: u32, clip_id: u64) -> Self {
+        let mut l = Self::new(name, width, height);
+        l.kind = LayerKind::Video { clip_id };
+        l
+    }
+
+    pub fn new_scene3d_layer(name: impl Into<String>, width: u32, height: u32) -> Self {
+        let mut l = Self::new(name, width, height);
+        l.kind = LayerKind::Scene3D;
+        l
+    }
+
     pub fn is_group(&self) -> bool {
         matches!(self.kind, LayerKind::Group { .. })
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.kind, LayerKind::Video { .. })
+    }
+
+    pub fn is_scene3d(&self) -> bool {
+        matches!(self.kind, LayerKind::Scene3D)
     }
 
     pub fn is_adjustment(&self) -> bool {
@@ -190,6 +214,8 @@ impl Layer {
             LayerKind::Text(_) => "T",
             LayerKind::Shape(_) => "S",
             LayerKind::Vector(_) => "SVG",
+            LayerKind::Video { .. } => "VID",
+            LayerKind::Scene3D => "3D",
             LayerKind::Adjustment(_) => "ADJ",
             LayerKind::Group { .. } => "GRP",
         }

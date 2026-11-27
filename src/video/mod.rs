@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{BlendMode, ColorRgba, Surface};
+use crate::engine::{keyframes::CurveEasing, BlendMode, ColorRgba, Surface};
 
 /// Easing curves for CapCut-style In/Out animations and keyframe interpolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +380,9 @@ pub struct ClipKeyframe {
     pub scale: f32,      // 1.0 = fit
     pub rotation_deg: f32,
     pub opacity: f32,    // 0.0 .. 1.0
+    /// Per-segment Cubic-Bezier / preset easing curve from THIS keyframe to the NEXT!
+    #[serde(default)]
+    pub easing: CurveEasing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,6 +443,7 @@ impl Default for VideoTextData {
 
 /// Source media held by a timeline clip (Arc-shared so splits/duplicates cost ZERO extra RAM!).
 #[derive(Clone)]
+#[allow(dead_code)]
 pub enum VideoClipSource {
     /// Still image (imported PNG/JPG/WebP/SVG, or snapshot from 2D Canvas).
     Image(Arc<Surface>),
@@ -600,7 +604,7 @@ impl VideoClip {
         for w in self.keyframes.windows(2) {
             if local_t >= w[0].time_secs && local_t <= w[1].time_secs {
                 let span = (w[1].time_secs - w[0].time_secs).max(1e-6);
-                let u = self.anim_easing.eval(((local_t - w[0].time_secs) / span) as f32);
+                let u = w[0].easing.eval(((local_t - w[0].time_secs) / span) as f32);
                 let lerp = |a: f32, b: f32| a + (b - a) * u;
                 return (
                     lerp(w[0].pos_x, w[1].pos_x),
@@ -614,7 +618,12 @@ impl VideoClip {
         (self.pos_x, self.pos_y, self.scale, self.rotation_deg, self.opacity)
     }
 
+    #[allow(dead_code)]
     pub fn add_or_update_keyframe(&mut self, local_t: f64) {
+        self.add_or_update_keyframe_with_easing(local_t, CurveEasing::EaseInOut);
+    }
+
+    pub fn add_or_update_keyframe_with_easing(&mut self, local_t: f64, easing: CurveEasing) {
         let t = local_t.clamp(0.0, self.duration_secs);
         let kf = ClipKeyframe {
             time_secs: t,
@@ -623,12 +632,22 @@ impl VideoClip {
             scale: self.scale,
             rotation_deg: self.rotation_deg,
             opacity: self.opacity,
+            easing,
         };
         if let Some(existing) = self.keyframes.iter_mut().find(|k| (k.time_secs - t).abs() < 0.04) {
             *existing = kf;
         } else {
             self.keyframes.push(kf);
             self.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+    }
+
+    pub fn remove_keyframe_near(&mut self, local_t: f64) -> bool {
+        if let Some(pos) = self.keyframes.iter().position(|k| (k.time_secs - local_t).abs() < 0.08) {
+            self.keyframes.remove(pos);
+            true
+        } else {
+            false
         }
     }
 }
@@ -653,6 +672,7 @@ pub struct VideoTrack {
 }
 
 /// Complete CapCut-3.x-Style Integrated Non-Linear Video Project!
+#[allow(dead_code)]
 pub struct VideoProject {
     pub width: u32,
     pub height: u32,
@@ -661,8 +681,10 @@ pub struct VideoProject {
     pub tracks: Vec<VideoTrack>,
     pub clips: Vec<VideoClip>,
     pub selected_clip_id: Option<u64>,
+    pub selected_keyframe_idx: Option<usize>,
     pub playhead_secs: f64,
     pub playing: bool,
+    pub snap_enabled: bool,
     pub zoom_px_per_sec: f32,
     pub scroll_secs: f64,
     pub next_id: u64,
@@ -677,6 +699,7 @@ impl Default for VideoProject {
     }
 }
 
+#[allow(dead_code)]
 impl VideoProject {
     pub fn new(width: u32, height: u32, fps: f32) -> Self {
         Self {
@@ -685,16 +708,17 @@ impl VideoProject {
             fps,
             bg_color: ColorRgba::new(10, 12, 16, 255),
             tracks: vec![
-                VideoTrack { id: 1, name: "Text / Titles".into(), kind: VideoTrackKind::Text, visible: true, muted: false, locked: false },
-                VideoTrack { id: 2, name: "Overlay (PiP / 2D / 3D)".into(), kind: VideoTrackKind::Video, visible: true, muted: false, locked: false },
-                VideoTrack { id: 3, name: "Main Video".into(), kind: VideoTrackKind::Video, visible: true, muted: false, locked: false },
-                VideoTrack { id: 4, name: "Audio 1 (Voice / SFX)".into(), kind: VideoTrackKind::Audio, visible: true, muted: false, locked: false },
-                VideoTrack { id: 5, name: "Audio 2 (Music)".into(), kind: VideoTrackKind::Audio, visible: true, muted: false, locked: false },
+                VideoTrack { id: 1, name: "Text 1".into(), kind: VideoTrackKind::Text, visible: true, muted: false, locked: false },
+                VideoTrack { id: 2, name: "Video 2 (Overlay)".into(), kind: VideoTrackKind::Video, visible: true, muted: false, locked: false },
+                VideoTrack { id: 3, name: "Video 1 (Main)".into(), kind: VideoTrackKind::Video, visible: true, muted: false, locked: false },
+                VideoTrack { id: 4, name: "Audio 1".into(), kind: VideoTrackKind::Audio, visible: true, muted: false, locked: false },
             ],
             clips: Vec::new(),
             selected_clip_id: None,
+            selected_keyframe_idx: None,
             playhead_secs: 0.0,
             playing: false,
+            snap_enabled: true,
             zoom_px_per_sec: 85.0,
             scroll_secs: 0.0,
             next_id: 10,
@@ -702,6 +726,108 @@ impl VideoProject {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    /// Add an effectively unlimited number of stacked Video, Text, or Audio timeline tracks!
+    pub fn add_track(&mut self, kind: VideoTrackKind, name: Option<String>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let same_count = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
+        let label = name.unwrap_or_else(|| match kind {
+            VideoTrackKind::Video => format!("Video {same_count}"),
+            VideoTrackKind::Text => format!("Text {same_count}"),
+            VideoTrackKind::Audio => format!("Audio {same_count}"),
+        });
+        let track = VideoTrack {
+            id,
+            name: label,
+            kind,
+            visible: true,
+            muted: false,
+            locked: false,
+        };
+        // Insert Text/Video tracks near the top (above Audio tracks), Audio tracks at the bottom!
+        let insert_idx = match kind {
+            VideoTrackKind::Audio => self.tracks.len(),
+            VideoTrackKind::Text => 0,
+            VideoTrackKind::Video => self
+                .tracks
+                .iter()
+                .position(|t| t.kind == VideoTrackKind::Video)
+                .unwrap_or_else(|| {
+                    self.tracks
+                        .iter()
+                        .position(|t| t.kind == VideoTrackKind::Audio)
+                        .unwrap_or(self.tracks.len())
+                }),
+        };
+        for c in &mut self.clips {
+            if c.track_idx >= insert_idx {
+                c.track_idx += 1;
+            }
+        }
+        self.tracks.insert(insert_idx, track);
+        self.revision = self.revision.wrapping_add(1);
+        insert_idx
+    }
+
+    pub fn remove_track(&mut self, idx: usize) -> bool {
+        if self.tracks.len() <= 1 || idx >= self.tracks.len() {
+            return false;
+        }
+        self.push_undo();
+        self.clips.retain(|c| c.track_idx != idx);
+        for c in &mut self.clips {
+            if c.track_idx > idx {
+                c.track_idx -= 1;
+            }
+        }
+        self.tracks.remove(idx);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn move_track(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.tracks.len() || to >= self.tracks.len() {
+            return;
+        }
+        self.tracks.swap(from, to);
+        for c in &mut self.clips {
+            if c.track_idx == from {
+                c.track_idx = to;
+            } else if c.track_idx == to {
+                c.track_idx = from;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Magnetic snapping helper: snaps `candidate_secs` to playhead or nearby clip start/end edges!
+    pub fn snap_time(&self, candidate_secs: f64, ignore_clip_id: u64) -> f64 {
+        if !self.snap_enabled {
+            return candidate_secs.max(0.0);
+        }
+        let tol = (10.0 / self.zoom_px_per_sec.max(20.0)) as f64;
+        let mut best = candidate_secs.max(0.0);
+        let mut best_dist = tol;
+
+        let check = |target: f64, best: &mut f64, best_dist: &mut f64| {
+            let d = (candidate_secs - target).abs();
+            if d < *best_dist {
+                *best_dist = d;
+                *best = target;
+            }
+        };
+        check(0.0, &mut best, &mut best_dist);
+        check(self.playhead_secs, &mut best, &mut best_dist);
+        for c in &self.clips {
+            if c.id == ignore_clip_id {
+                continue;
+            }
+            check(c.start_secs, &mut best, &mut best_dist);
+            check(c.end_secs(), &mut best, &mut best_dist);
+        }
+        best.max(0.0)
     }
 
     pub fn push_undo(&mut self) {

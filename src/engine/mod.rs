@@ -4,6 +4,7 @@ pub mod color;
 pub mod compositor;
 pub mod document;
 pub mod history;
+pub mod keyframes;
 pub mod layer;
 pub mod selection;
 pub mod styles;

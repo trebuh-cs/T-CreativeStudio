@@ -281,13 +281,13 @@ impl Mesh3D {
     pub fn primitive(kind: Primitive3D) -> Self {
         match kind {
             Primitive3D::Cube => Self::make_cube(),
-            Primitive3D::Sphere => Self::make_uv_sphere(20, 14),
-            Primitive3D::Cylinder => Self::make_cylinder(20),
-            Primitive3D::Cone => Self::make_cone(20),
-            Primitive3D::Torus => Self::make_torus(22, 12, 0.65, 0.26),
+            Primitive3D::Sphere => Self::make_uv_sphere(32, 22),
+            Primitive3D::Cylinder => Self::make_cylinder(32),
+            Primitive3D::Cone => Self::make_cone(32),
+            Primitive3D::Torus => Self::make_torus(32, 18, 0.65, 0.26),
             Primitive3D::Plane => Self::make_plane(2.0),
             Primitive3D::Pyramid => Self::make_pyramid(),
-            Primitive3D::Capsule => Self::make_capsule(18, 8),
+            Primitive3D::Capsule => Self::make_capsule(28, 12),
             Primitive3D::Icosphere => Self::make_icosphere(),
         }
     }
