@@ -1,8 +1,8 @@
 [package]
 name = "t-creative-studio"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2021"
-description = "T-CreativeStudio — A super-fast native Painting, SVG Logo & Animation Studio powered by TPX"
+description = "T-CreativeStudio — Super-fast unified Image, Sketch, SVG Logo, 2D Animation, Audio, Video & 3D Studio powered by TPX"
 authors = ["Tristan (TPX)"]
 build = "build.rs"
 
@@ -27,6 +27,10 @@ log = "0.4"
 env_logger = "0.11"
 psd = "0.3"
 resvg = "0.44"
+rustfft = "6.2"
+hound = "3.5"
+cpal = "0.15"
+symphonia = { version = "0.5", features = ["mp3", "ogg", "vorbis", "flac", "wav", "aac", "isomp4", "pcm"] }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

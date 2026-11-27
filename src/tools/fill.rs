@@ -99,6 +99,7 @@ pub fn compute_flood_mask(
 }
 
 /// Paint Bucket fill operation on `surface` honoring `selection`.
+#[allow(dead_code)]
 pub fn paint_bucket_fill(
     surface: &mut Surface,
     selection: &Selection,
@@ -145,6 +146,156 @@ pub fn paint_bucket_fill(
         )
     } else {
         IntRect::default()
+    }
+}
+
+/// Smart Paint Bucket fill (Clip Studio / Procreate style):
+/// Samples from `sample_surface` (e.g. composite / reference line-art layer) while filling `target_surface`,
+/// with optional `close_gap_px` (stops leaks through tiny line gaps!) and `expand_px` (kills white AA halos!).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_bucket_fill_smart(
+    target_surface: &mut Surface,
+    sample_surface: &Surface,
+    selection: &Selection,
+    seed_x: u32,
+    seed_y: u32,
+    fill_color: ColorRgba,
+    tolerance: f32,
+    mode: FloodMode,
+    alpha_blending: bool,
+    close_gap_px: u32,
+    expand_px: u32,
+) -> IntRect {
+    let w = sample_surface.width as usize;
+    let h = sample_surface.height as usize;
+    if seed_x >= sample_surface.width || seed_y >= sample_surface.height {
+        return IntRect::default();
+    }
+
+    let mut mask = if close_gap_px > 0 && mode == FloodMode::Contiguous {
+        // Mark all non-matching barrier pixels, dilate barriers by `close_gap_px` to seal tiny line openings,
+        // flood the sealed interior, then expand back by `close_gap_px` so edges kiss the real ink lines!
+        let seed_px = sample_surface.get_pixel(seed_x, seed_y);
+        let mut barrier = vec![0u8; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if ColorRgba::paintnet_distance(sample_surface.get_pixel(x as u32, y as u32), seed_px) > tolerance {
+                    barrier[row + x] = 255;
+                }
+            }
+        }
+        let r = close_gap_px.min(6) as i32;
+        let mut dilated = barrier.clone();
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                if barrier[y as usize * w + x as usize] != 0 {
+                    for dy in -r..=r {
+                        let ny = y + dy;
+                        if ny < 0 || ny >= h as i32 { continue; }
+                        let nrow = ny as usize * w;
+                        for dx in -r..=r {
+                            let nx = x + dx;
+                            if nx >= 0 && nx < w as i32 && dx * dx + dy * dy <= r * r {
+                                dilated[nrow + nx as usize] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Flood non-barrier region starting from seed (clear seed pixel itself if dilated covered it)
+        let mut flooded = vec![0u8; w * h];
+        if dilated[seed_y as usize * w + seed_x as usize] == 0 {
+            let mut stack = vec![(seed_x as usize, seed_y as usize)];
+            while let Some((sx, sy)) = stack.pop() {
+                let idx = sy * w + sx;
+                if flooded[idx] != 0 || dilated[idx] != 0 { continue; }
+                if !selection.contains(sx as u32, sy as u32) { continue; }
+                flooded[idx] = 255;
+                if sx > 0 { stack.push((sx - 1, sy)); }
+                if sx + 1 < w { stack.push((sx + 1, sy)); }
+                if sy > 0 { stack.push((sx, sy - 1)); }
+                if sy + 1 < h { stack.push((sx, sy + 1)); }
+            }
+            // Recover boundary band inside real non-barrier pixels
+            dilate_mask(&mut flooded, w, h, close_gap_px.min(6));
+            for i in 0..flooded.len() {
+                if barrier[i] != 0 {
+                    flooded[i] = 0;
+                }
+            }
+            flooded
+        } else {
+            compute_flood_mask(sample_surface, seed_x, seed_y, tolerance, mode, Some(selection))
+        }
+    } else {
+        compute_flood_mask(sample_surface, seed_x, seed_y, tolerance, mode, Some(selection))
+    };
+
+    if expand_px > 0 {
+        dilate_mask(&mut mask, w, h, expand_px.min(4));
+    }
+
+    let px = fill_color.to_array();
+    let mut min_x = target_surface.width;
+    let mut min_y = target_surface.height;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut changed = false;
+
+    for y in 0..target_surface.height {
+        let row = y as usize * w;
+        for x in 0..target_surface.width {
+            if mask[row + x as usize] > 0 && selection.contains(x, y) {
+                changed = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                if alpha_blending {
+                    target_surface.blend_pixel(x, y, px);
+                } else {
+                    target_surface.set_pixel(x, y, px);
+                }
+            }
+        }
+    }
+
+    if changed {
+        IntRect::new(
+            min_x as i32,
+            min_y as i32,
+            (max_x - min_x + 1) as i32,
+            (max_y - min_y + 1) as i32,
+        )
+    } else {
+        IntRect::default()
+    }
+}
+
+fn dilate_mask(mask: &mut [u8], w: usize, h: usize, radius: u32) {
+    let r = radius as i32;
+    if r <= 0 {
+        return;
+    }
+    let src = mask.to_vec();
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            if src[y as usize * w + x as usize] != 0 {
+                for dy in -r..=r {
+                    let ny = y + dy;
+                    if ny < 0 || ny >= h as i32 { continue; }
+                    let nrow = ny as usize * w;
+                    for dx in -r..=r {
+                        let nx = x + dx;
+                        if nx >= 0 && nx < w as i32 && dx * dx + dy * dy <= r * r {
+                            mask[nrow + nx as usize] = 255;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

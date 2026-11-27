@@ -980,3 +980,296 @@ fn test_v040_svg_logo_creator_booleans_spline_bend_and_svg_roundtrip() {
     }
     let _ = std::fs::remove_file(&svg_path);
 }
+
+#[test]
+fn test_v100_audio_studio_noise_reduction_dsp_and_wav_roundtrip() {
+    use crate::audio::{
+        compute_spectrogram_rgba, export_wav_file, generate_audio, load_audio_file, AudioEffect,
+        AudioGeneratorKind, AudioProject, EqPreset, FadeCurve,
+    };
+
+    let mut proj = AudioProject::new();
+    let sr = proj.sample_rate;
+
+    // Build 1.5s clip: first 0.5s pure white noise hiss, next 1.0s clean 440Hz tone + same hiss!
+    let mut noise = generate_audio(AudioGeneratorKind::WhiteNoise, sr, 1.5, 440.0, 880.0, 0.12, 120.0);
+    let tone = generate_audio(AudioGeneratorKind::Sine, sr, 1.0, 440.0, 440.0, 0.55, 120.0);
+    let tone_start = (0.5 * sr as f32) as usize;
+    for (i, &(l, r)) in tone.iter().enumerate() {
+        if tone_start + i < noise.len() {
+            noise[tone_start + i].0 = (noise[tone_start + i].0 + l).clamp(-1.0, 1.0);
+            noise[tone_start + i].1 = (noise[tone_start + i].1 + r).clamp(-1.0, 1.0);
+        }
+    }
+
+    let rms = |slice: &[(f32, f32)]| -> f32 {
+        let sum: f64 = slice.iter().map(|&(l, r)| (l * l + r * r) as f64 * 0.5).sum();
+        (sum / slice.len().max(1) as f64).sqrt() as f32
+    };
+    let noise_rms_before = rms(&noise[2048..tone_start - 2048]);
+    let tone_rms_before = rms(&noise[tone_start + 4096..noise.len() - 4096]);
+
+    proj.add_clip_to_track(0, "Voice+Hiss", 0.0, noise);
+
+    // Step 1: Select noisy intro (0.05s..0.45s) & Capture Audacity-style Noise Profile!
+    proj.selection_secs = Some((0.05, 0.45));
+    proj.capture_noise_profile_from_selection().expect("capture noise profile");
+    assert!(proj.noise_profile.is_some());
+
+    // Step 2: Clear selection & apply Dynamic Spectral Noise Reduction across full clip!
+    proj.selection_secs = None;
+    let t0 = Instant::now();
+    proj.apply_effect(&AudioEffect::NoiseReduction {
+        reduction_db: 24.0,
+        sensitivity: 6.0,
+        freq_smoothing: 3,
+    })
+    .expect("apply noise reduction");
+    let nr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[T-CreativeStudio Audio NR] 1.5s stereo STFT Noise Reduction in {:.2} ms", nr_ms);
+
+    let cleaned = &proj.tracks[0].clips[0].samples;
+    let noise_rms_after = rms(&cleaned[2048..tone_start - 2048]);
+    let tone_rms_after = rms(&cleaned[tone_start + 4096..cleaned.len() - 4096]);
+    assert!(
+        noise_rms_after < noise_rms_before * 0.45,
+        "Noise floor must drop dramatically! before={noise_rms_before:.4} after={noise_rms_after:.4}"
+    );
+    assert!(
+        tone_rms_after > tone_rms_before * 0.55,
+        "Target tone must stay strong & intelligible! before={tone_rms_before:.4} after={tone_rms_after:.4}"
+    );
+
+    // Test full Audacity DSP rack + edit ops (EQ, Compressor, Reverb, Echo, Pitch/Tempo, Split, Undo)
+    proj.apply_effect(&AudioEffect::GraphicEq { bands_db: EqPreset::VoiceClarity.bands() }).unwrap();
+    proj.apply_effect(&AudioEffect::Compressor { threshold_db: -18.0, ratio: 4.0, attack_ms: 8.0, release_ms: 100.0, makeup_db: 2.0 }).unwrap();
+    proj.apply_effect(&AudioEffect::Reverb { room_size: 0.5, damping: 0.4, wet: 0.25 }).unwrap();
+    proj.apply_effect(&AudioEffect::Echo { delay_ms: 120.0, feedback: 0.3, wet: 0.2 }).unwrap();
+    proj.apply_effect(&AudioEffect::FadeIn { curve: FadeCurve::SCurve }).unwrap();
+    proj.apply_effect(&AudioEffect::ChangeTempo { factor: 1.25 }).unwrap();
+    proj.playhead_secs = 0.4;
+    assert!(proj.split_at_playhead());
+    assert_eq!(proj.tracks[0].clips.len(), 2);
+    assert!(proj.undo());
+    assert_eq!(proj.tracks[0].clips.len(), 1);
+
+    // Spectrogram + WAV Export & Symphonia/Hound Re-Import Roundtrip
+    let mix = proj.mixdown(0.0, proj.total_duration_secs());
+    let spec = compute_spectrogram_rgba(&mix, 128, 64);
+    assert_eq!(spec.len(), 128 * 64 * 4);
+
+    let wav_path = std::env::temp_dir().join("tcs_v100_audio_test.wav");
+    let bytes = export_wav_file(&wav_path, &mix, sr, false).expect("export wav");
+    assert!(bytes > 1000);
+    let (loaded, lsr) = load_audio_file(&wav_path, sr).expect("reload wav");
+    assert_eq!(lsr, sr);
+    assert_eq!(loaded.len(), mix.len());
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn test_v100_video_editor_timeline_in_out_anim_detach_audio_and_avi_roundtrip() {
+    use std::sync::Arc;
+    use crate::audio::{generate_audio, AudioGeneratorKind};
+    use crate::video::{
+        io::{export_mjpeg_avi, import_video_file},
+        render::{compose_video_frame, VideoRenderContext},
+        ClipAnimKind, ClipMaskShape, EasingKind, TextAnimKind, VideoClip, VideoClipSource,
+        VideoEffectKind, VideoFilterKind, VideoProject, VideoTextData, VideoTrackKind,
+    };
+
+    let mut doc = Document::new_blank("Live2D", 320, 180, ColorRgba::TPX_EMERALD);
+    doc.update_composite();
+    let docs = vec![doc];
+
+    let mut vproj = VideoProject::new(320, 180, 15.0);
+    let main_tr = vproj.find_track_idx(VideoTrackKind::Video, true);
+    let txt_tr = vproj.find_track_idx(VideoTrackKind::Text, false);
+
+    // 1. Live 2D Document clip with embedded audio, In/Out animations, Color Filter & Effect
+    let mut main_clip = VideoClip::new(
+        0,
+        "Live 2D Canvas",
+        main_tr,
+        0.0,
+        2.0,
+        VideoClipSource::LiveDocument { doc_id: docs[0].id },
+    );
+    let audio_samps = Arc::new(generate_audio(AudioGeneratorKind::Sine, 44100, 2.0, 520.0, 520.0, 0.4, 120.0));
+    main_clip.embedded_audio = Some((audio_samps, 44100));
+    main_clip.anim_in = ClipAnimKind::SlideLeft;
+    main_clip.anim_in_secs = 0.5;
+    main_clip.anim_out = ClipAnimKind::Fade;
+    main_clip.anim_out_secs = 0.5;
+    main_clip.anim_easing = EasingKind::EaseOutCubic;
+    main_clip.filter = VideoFilterKind::TealOrange;
+    main_clip.effect = VideoEffectKind::Vignette;
+    main_clip.mask_shape = ClipMaskShape::Circle;
+    let main_id = vproj.add_clip(main_clip);
+
+    // 2. Animated Text clip
+    let mut txt_clip = VideoClip::new(
+        0,
+        "Hero Title",
+        txt_tr,
+        0.2,
+        1.5,
+        VideoClipSource::Text(VideoTextData {
+            text: "TPX STUDIO".into(),
+            anim_in: TextAnimKind::PopBounce,
+            ..Default::default()
+        }),
+    );
+    txt_clip.add_or_update_keyframe(0.0);
+    txt_clip.pos_y = -0.15;
+    txt_clip.add_or_update_keyframe(1.0);
+    vproj.add_clip(txt_clip);
+
+    // Detach Audio from Video onto Audio Track!
+    vproj.selected_clip_id = Some(main_id);
+    let detached_id = vproj.detach_audio_from_selected().expect("detach audio");
+    assert!(vproj.clips.iter().any(|c| c.id == detached_id && c.is_audio_only()));
+
+    // Split clip at playhead
+    vproj.selected_clip_id = Some(main_id);
+    vproj.playhead_secs = 1.0;
+    assert!(vproj.split_at_playhead());
+
+    // Render 8 frames + benchmark 1280x720 single frame render!
+    let rctx = VideoRenderContext {
+        documents: &docs,
+        render_3d_frame: None,
+    };
+    let mut frames = Vec::new();
+    for i in 0..8 {
+        frames.push(compose_video_frame(&vproj, i as f64 / 15.0, 320, 180, &rctx));
+    }
+    let t0 = Instant::now();
+    let hd_frame = compose_video_frame(&vproj, 0.8, 1280, 720, &rctx);
+    let hd_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[T-CreativeStudio Video 720p Composite] Filter+FX+Mask+Text in {:.2} ms", hd_ms);
+    assert_eq!((hd_frame.width, hd_frame.height), (1280, 720));
+
+    // Export pure-Rust MJPEG-AVI with interleaved 16-bit Stereo PCM audio & re-import roundtrip!
+    let mix = vproj.mixdown_audio(0.0, 8.0 / 15.0, 44100);
+    let avi_path = std::env::temp_dir().join("tcs_v100_video_test.avi");
+    let avi_bytes = export_mjpeg_avi(&avi_path, &frames, 15.0, &mix, 44100, 88).expect("export avi");
+    assert!(avi_bytes > 4000);
+    let (re_frames, re_fps, re_audio) = import_video_file(&avi_path, 30).expect("import avi");
+    assert_eq!(re_frames.len(), 8);
+    assert!((re_fps - 15.0).abs() < 1.0);
+    assert!(re_audio.is_some() && !re_audio.unwrap().0.is_empty());
+    let _ = std::fs::remove_file(&avi_path);
+}
+
+#[test]
+fn test_v100_studio_3d_physics_modifiers_svg_extrude_3d_paint_and_obj_roundtrip() {
+    use crate::studio3d::{
+        raycast_scene, render_scene_3d, step_physics, Mesh3D, Modifier3D, Primitive3D, Scene3D,
+        Vec3,
+    };
+    use crate::tools::vector_logo::{LogoShapeKind, VectorLayerData};
+
+    let mut scene = Scene3D::new_starter();
+    let cube_id = scene.objects[1].id;
+    let start_y = scene.objects[1].position.y;
+
+    // 1. Run Real-Time Rigid-Body Physics for 1.2s — cube & sphere MUST fall & bounce on floor without tunneling!
+    scene.snapshot_physics_initial_poses();
+    for _ in 0..72 {
+        step_physics(&mut scene, 1.0 / 60.0);
+    }
+    let settled_y = scene.objects.iter().find(|o| o.id == cube_id).unwrap().position.y;
+    assert!(settled_y < start_y - 0.5, "Dynamic cube must fall under gravity!");
+    assert!(settled_y >= 0.35, "Cube must collide with Studio Floor and NOT tunnel below y=0 (y={settled_y})!");
+
+    scene.reset_physics();
+    assert!((scene.objects.iter().find(|o| o.id == cube_id).unwrap().position.y - start_y).abs() < 1e-4);
+
+    // 2. Non-Destructive Modifiers Stack (Subdivide + Bevel + Twist + Array)
+    {
+        let cube = scene.objects.iter_mut().find(|o| o.id == cube_id).unwrap();
+        let orig_tris = cube.cached_mesh.indices.len();
+        cube.modifiers.push(Modifier3D::Subdivide { levels: 1 });
+        cube.modifiers.push(Modifier3D::Bevel { amount: 0.15 });
+        cube.modifiers.push(Modifier3D::Twist { angle_deg: 35.0 });
+        cube.modifiers.push(Modifier3D::Array { count: 2, offset: Vec3::new(1.5, 0.0, 0.0), rot_y_deg: 15.0 });
+        cube.rebuild_mesh();
+        assert!(cube.cached_mesh.indices.len() >= orig_tris * 8);
+    }
+
+    // 3. SVG Logo Studio Shape -> Extruded 3D Mesh + OBJ Export/Import Roundtrip
+    let mut vdata = VectorLayerData::new();
+    let si = vdata.add_primitive(LogoShapeKind::Star5, [100.0, 100.0], [80.0, 80.0], ColorRgba::TPX_EMERALD, ColorRgba::BLACK);
+    let poly = vdata.objects[si].eval_world_polygons().into_iter().next().unwrap_or_default();
+    let star_mesh = Mesh3D::from_extruded_polygon(&poly, 0.3);
+    assert!(star_mesh.indices.len() >= 20);
+    let obj_path = std::env::temp_dir().join("tcs_v100_star.obj");
+    let obj_bytes = star_mesh.export_obj(&obj_path).expect("export obj");
+    assert!(obj_bytes > 500);
+    let loaded_mesh = Mesh3D::import_obj(&obj_path).expect("import obj");
+    assert_eq!(loaded_mesh.indices.len(), star_mesh.indices.len());
+    let _ = std::fs::remove_file(&obj_path);
+
+    // 4. Direct 3D Raycast + Live 3D Surface Painting + Parallel Viewport Render Benchmark!
+    let hit = raycast_scene(&scene, 0.5, 0.5, 16.0 / 9.0);
+    if let Some(h) = hit {
+        scene.objects[h.object_idx].paint_at_uv(h.uv, ColorRgba::new(255, 40, 180, 255), 24.0);
+        assert!(scene.objects[h.object_idx].texture.is_some());
+    } else {
+        // Directly paint cube UV as well
+        scene.objects[1].paint_at_uv([0.5, 0.5], ColorRgba::new(255, 40, 180, 255), 24.0);
+        assert!(scene.objects[1].texture.is_some());
+    }
+
+    let _ = scene.add_primitive(Primitive3D::Torus);
+    let t0 = Instant::now();
+    let render = render_scene_3d(&scene, 800, 450, true);
+    let r_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[T-CreativeStudio 3D Studio Render] 800x450 Lit+Textured+Grid in {:.2} ms", r_ms);
+    assert_eq!((render.width, render.height), (800, 450));
+    assert!(render.data.iter().skip(3).step_by(4).any(|&a| a == 255));
+}
+
+#[test]
+fn test_v100_smart_paint_bucket_close_gap_and_procedural_textures() {
+    use crate::effects::procedural::{generate_procedural_texture, ProceduralTexKind};
+    use crate::tools::fill::paint_bucket_fill_smart;
+
+    // Draw a 40x40 black outline box inside a 64x64 white canvas with a deliberate 3px gap on top!
+    let mut line_art = Surface::filled(64, 64, ColorRgba::WHITE);
+    for i in 12..=52u32 {
+        if !(30..=32).contains(&i) {
+            line_art.set_pixel(i, 12, [0, 0, 0, 255]); // 3px gap at x=30..32
+        }
+        line_art.set_pixel(i, 52, [0, 0, 0, 255]);
+        line_art.set_pixel(12, i, [0, 0, 0, 255]);
+        line_art.set_pixel(52, i, [0, 0, 0, 255]);
+    }
+    let mut color_layer = Surface::new(64, 64);
+    let sel = Selection::new(64, 64);
+
+    // Fill inside box (32, 32) sampling line_art with CloseGap=3px + Expand=1px!
+    paint_bucket_fill_smart(
+        &mut color_layer,
+        &line_art,
+        &sel,
+        32,
+        32,
+        ColorRgba::TPX_EMERALD,
+        15.0,
+        FloodMode::Contiguous,
+        false,
+        3,
+        1,
+    );
+    assert_eq!(color_layer.get_pixel(32, 32), ColorRgba::TPX_EMERALD.to_array(), "Interior must fill!");
+    assert_eq!(color_layer.get_pixel(2, 2)[3], 0, "Auto-Close Gaps MUST prevent leaking outside box!");
+
+    // Verify all 8 Procedural Texture generators run cleanly
+    for kind in ProceduralTexKind::ALL {
+        let tex = generate_procedural_texture(kind, 64, 64, 6.0, 42, ColorRgba::BLACK, ColorRgba::TPX_EMERALD);
+        assert_eq!((tex.width, tex.height), (64, 64));
+        assert!(tex.data.iter().skip(3).step_by(4).all(|&a| a == 255));
+    }
+}

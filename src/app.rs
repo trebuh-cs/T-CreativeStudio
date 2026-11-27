@@ -1,27 +1,74 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::{ColorImage, Context, Key, TextureHandle, TextureOptions};
 
-use crate::effects::{adjustments, bg_remove, EffectConfig};
+use crate::audio::{AudioClip, AudioProject, LiveAudioEngine};
+use crate::effects::{
+    adjustments, bg_remove,
+    procedural::{generate_procedural_texture, ProceduralTexKind},
+    EffectConfig,
+};
 use crate::engine::{
     AlignKind, ColorRgba, Document, GuideAxis, IntRect, Layer, LayerKind, ShapeLayerData, Surface,
     TextLayerData,
 };
 use crate::io::{self, AppConfig, ExportFormat, LoadedDocument};
+use crate::studio3d::{Mesh3D, Scene3D};
 use crate::tools::{
     brushes::{self, StrokeContext},
     retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels, InteractiveCurve,
     InteractiveGradient, InteractiveShape, InteractiveText, LogoShapeKind, MeshWarp,
     PerspectiveTransform, ToolId, ToolSettings, VectorLayerData, VectorPath,
 };
+use crate::ui::audio_studio::{AudioStudioSignal, AudioStudioUiState};
 use crate::ui::dialogs::{
     CanvasSizeDialog, ColorRangeDialog, EffectDialogState, ExportDialog, JpegQualityDialog,
     LayerPropsDialog, LayerStylesDialog, NewBgMode, NewImageDialog, RefineSelectionDialog,
     ResizeDialog, SpriteSheetDialog, TimelapseDialog,
 };
 use crate::ui::history_graph::{HistoryGraphAction, HistoryGraphWindow};
+use crate::ui::studio3d_ui::{Studio3DSignal, Studio3DUiState};
 use crate::ui::timeline::{TimelineAction, TimelineUiState};
+use crate::ui::video_studio::{VideoStudioSignal, VideoStudioUiState};
+use crate::video::{VideoClip, VideoClipSource, VideoProject, VideoTrackKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioMode {
+    Studio2D,
+    Audio,
+    Video,
+    Studio3D,
+}
+
+impl StudioMode {
+    pub const ALL: [Self; 4] = [Self::Studio2D, Self::Audio, Self::Video, Self::Studio3D];
+    pub fn pill_name(self) -> &'static str {
+        match self {
+            Self::Studio2D => "2D",
+            Self::Audio => "Audio",
+            Self::Video => "Video",
+            Self::Studio3D => "3D",
+        }
+    }
+    pub fn full_name(self) -> &'static str {
+        match self {
+            Self::Studio2D => "2D Draw / Photo / SVG / Anim",
+            Self::Audio => "Audio Studio (Audacity DSP)",
+            Self::Video => "Video Editor (CapCut-Style)",
+            Self::Studio3D => "3D Studio (Blender-Lite + Physics)",
+        }
+    }
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Studio2D => "Alt+1",
+            Self::Audio => "Alt+2",
+            Self::Video => "Alt+3",
+            Self::Studio3D => "Alt+4",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragHandle {
@@ -110,6 +157,7 @@ pub enum AppAction {
     VectorPenToSelection,
     AddVectorLogoShape(LogoShapeKind),
     ExportSvgVector,
+    GenerateProceduralLayer(ProceduralTexKind),
     ExtractImagePalette,
     LoadReferenceImage,
     OpenTimelapseDialog,
@@ -133,6 +181,17 @@ pub enum AppAction {
 
 pub struct PaintItApp {
     pub config: AppConfig,
+    pub studio_mode: StudioMode,
+    pub prev_studio_mode: StudioMode,
+    pub show_command_palette: bool,
+    pub command_palette_query: String,
+    pub audio_project: AudioProject,
+    pub audio_engine: LiveAudioEngine,
+    pub audio_ui: AudioStudioUiState,
+    pub video_project: VideoProject,
+    pub video_ui: VideoStudioUiState,
+    pub scene_3d: Scene3D,
+    pub studio3d_ui: Studio3DUiState,
     pub documents: Vec<Document>,
     pub active_doc_idx: usize,
     pub next_untitled_num: usize,
@@ -263,6 +322,17 @@ impl PaintItApp {
 
         let mut app = Self {
             config,
+            studio_mode: StudioMode::Studio2D,
+            prev_studio_mode: StudioMode::Studio2D,
+            show_command_palette: false,
+            command_palette_query: String::new(),
+            audio_project: AudioProject::new(),
+            audio_engine: LiveAudioEngine::new(),
+            audio_ui: AudioStudioUiState::default(),
+            video_project: VideoProject::default(),
+            video_ui: VideoStudioUiState::default(),
+            scene_3d: Scene3D::new_starter(),
+            studio3d_ui: Studio3DUiState::default(),
             documents: Vec::new(),
             active_doc_idx: 0,
             next_untitled_num: 1,
@@ -875,6 +945,31 @@ impl PaintItApp {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
+
+            // Global Studio Switcher (Alt+1..4) & Fuzzy Command Palette (Ctrl+K)
+            if ctrl && i.key_pressed(Key::K) {
+                self.show_command_palette = !self.show_command_palette;
+                return;
+            }
+            if alt && !ctrl {
+                if i.key_pressed(Key::Num1) {
+                    self.studio_mode = StudioMode::Studio2D;
+                    return;
+                } else if i.key_pressed(Key::Num2) {
+                    self.studio_mode = StudioMode::Audio;
+                    return;
+                } else if i.key_pressed(Key::Num3) {
+                    self.studio_mode = StudioMode::Video;
+                    return;
+                } else if i.key_pressed(Key::Num4) {
+                    self.studio_mode = StudioMode::Studio3D;
+                    return;
+                }
+            }
+
+            if self.show_command_palette || self.studio_mode != StudioMode::Studio2D {
+                return;
+            }
 
             if self.has_active_interactive() {
                 if i.key_pressed(Key::Enter) && !shift {
@@ -1987,6 +2082,23 @@ impl PaintItApp {
                         self.set_toast(m);
                     }
                 }
+                AppAction::GenerateProceduralLayer(kind) => {
+                    self.commit_interactive();
+                    let pri = self.primary_color;
+                    let sec = self.secondary_color;
+                    let c_a = if pri == sec { ColorRgba::new(14, 22, 26, 255) } else { pri };
+                    let c_b = if pri == sec { ColorRgba::TPX_EMERALD } else { sec };
+                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        let surf = generate_procedural_texture(kind, doc.width, doc.height, 8.0, 42, c_a, c_b);
+                        let layer = Layer::from_surface(kind.name(), surf);
+                        let ins = (doc.active_layer + 1).min(doc.layers.len());
+                        doc.layers.insert(ins, layer);
+                        doc.active_layer = ins;
+                        doc.mark_dirty_all();
+                        doc.push_history(format!("Procedural: {}", kind.name()));
+                        self.set_toast(format!("Generated {} layer!", kind.name()));
+                    }
+                }
                 AppAction::ExtractImagePalette => {
                     if let Some(doc) = self.active_doc() {
                         let extracted = adjustments::extract_dominant_palette(&doc.composite, 12);
@@ -2290,6 +2402,60 @@ impl PaintItApp {
             None => {}
         }
     }
+
+    /// Pull latest edits from any 2D Document linked to a 3D Object texture!
+    pub fn sync_linked_3d_textures(&mut self) -> usize {
+        let mut updated = 0usize;
+        for obj in &mut self.scene_3d.objects {
+            if let Some(doc_id) = obj.linked_doc_id {
+                if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                    doc.update_composite();
+                    obj.texture = Some(doc.composite.clone());
+                    obj.material.base_color = ColorRgba::WHITE;
+                    updated += 1;
+                }
+            }
+        }
+        if updated > 0 {
+            self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+        }
+        updated
+    }
+
+    /// Extrude the currently selected shape from SVG Logo Studio into a live 3D mesh!
+    fn extrude_active_svg_to_3d(&mut self) -> Result<String, String> {
+        let sel_idx = self.selected_vector_obj;
+        let found = self.active_doc().and_then(|doc| {
+            // Look on active layer first, then any Vector layer in the document
+            let mut vlayer = match &doc.active_layer_ref().kind {
+                LayerKind::Vector(v) if !v.objects.is_empty() => Some(v),
+                _ => None,
+            };
+            if vlayer.is_none() {
+                vlayer = doc.layers.iter().rev().find_map(|l| match &l.kind {
+                    LayerKind::Vector(v) if !v.objects.is_empty() => Some(v),
+                    _ => None,
+                });
+            }
+            let vd = vlayer?;
+            let obj = sel_idx
+                .and_then(|i| vd.objects.get(i))
+                .or_else(|| vd.objects.last())?;
+            let poly = obj.eval_world_polygons().into_iter().next().unwrap_or_default();
+            Some((obj.name.clone(), poly, obj.fill_color))
+        });
+
+        let Some((name, poly, col)) = found else {
+            return Err("Create a shape in 2D SVG Logo Studio (tool Y / F12) first to extrude it into 3D!".into());
+        };
+        if poly.len() < 3 {
+            return Err("SVG shape polygon had fewer than 3 points.".into());
+        }
+        let mesh = Mesh3D::from_extruded_polygon(&poly, 0.35);
+        let label = format!("3D {name}");
+        self.scene_3d.add_custom_mesh(label.clone(), mesh, col);
+        Ok(format!("Extruded '{label}' from SVG Logo Studio into 3D!"))
+    }
 }
 
 impl eframe::App for PaintItApp {
@@ -2298,13 +2464,27 @@ impl eframe::App for PaintItApp {
         let dt = ((now - self.last_time) as f32).clamp(0.001, 0.05);
         self.last_time = now;
 
-        // Smooth viewport zoom/pan easing & live Animation Studio playback!
-        if let Some(doc) = self.active_doc_mut() {
-            if doc.viewport.step_animation(dt) {
-                ctx.request_repaint();
+        // Auto-sync linked 2D textures whenever entering 3D Studio, and pause audio/video cleanly on studio switch
+        if self.studio_mode != self.prev_studio_mode {
+            if self.studio_mode == StudioMode::Studio3D {
+                self.sync_linked_3d_textures();
             }
-            if doc.step_animation(dt as f64) {
-                ctx.request_repaint();
+            if self.prev_studio_mode == StudioMode::Video && self.studio_mode != StudioMode::Video {
+                self.video_project.playing = false;
+                self.audio_engine.stop();
+            }
+            self.prev_studio_mode = self.studio_mode;
+        }
+
+        // Smooth viewport zoom/pan easing & live Animation Studio playback (ONLY when in 2D Studio!)
+        if self.studio_mode == StudioMode::Studio2D {
+            if let Some(doc) = self.active_doc_mut() {
+                if doc.viewport.step_animation(dt) {
+                    ctx.request_repaint();
+                }
+                if doc.step_animation(dt as f64) {
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -2321,11 +2501,18 @@ impl eframe::App for PaintItApp {
         }
 
         // Sync window title only when changed
-        let desired_title = if let Some(doc) = self.active_doc() {
-            let dirty = if doc.dirty_saved { "*" } else { "" };
-            format!("{}{} — T-CreativeStudio (TPX)", doc.title, dirty)
-        } else {
-            "T-CreativeStudio — TPX".to_string()
+        let desired_title = match self.studio_mode {
+            StudioMode::Studio2D => {
+                if let Some(doc) = self.active_doc() {
+                    let dirty = if doc.dirty_saved { "*" } else { "" };
+                    format!("{}{} — T-CreativeStudio (TPX)", doc.title, dirty)
+                } else {
+                    "T-CreativeStudio — TPX".to_string()
+                }
+            }
+            StudioMode::Audio => "Audio Studio — T-CreativeStudio (TPX)".to_string(),
+            StudioMode::Video => "Video Editor — T-CreativeStudio (TPX)".to_string(),
+            StudioMode::Studio3D => "3D Studio — T-CreativeStudio (TPX)".to_string(),
         };
         if desired_title != self.last_window_title {
             self.last_window_title = desired_title.clone();
@@ -2361,158 +2548,367 @@ impl eframe::App for PaintItApp {
 
         let mut actions = Vec::new();
         self.handle_shortcuts(ctx, &mut actions);
-        self.sync_gpu_textures(ctx);
+        if self.studio_mode == StudioMode::Studio2D {
+            self.sync_gpu_textures(ctx);
+        }
 
         crate::ui::menu_bar::render_top_bars(ctx, self, &mut actions);
-        crate::ui::panels::render_side_panels(ctx, self, &mut actions);
 
-        // Feature #11: Dockable bottom Animation Timeline Studio (F11)
-        if self.show_timeline_panel {
-            let dark = self.config.dark_mode;
-            let mut open = self.show_timeline_panel;
-            let tl_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                self.timeline_ui.draw(ctx, doc, dark, &mut open)
-            } else {
-                Vec::new()
-            };
-            self.show_timeline_panel = open;
-            for ta in tl_acts {
-                match ta {
-                    TimelineAction::SwitchFrame(idx) => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.switch_frame(idx);
+        match self.studio_mode {
+            StudioMode::Studio2D => {
+                crate::ui::panels::render_side_panels(ctx, self, &mut actions);
+
+                // Dockable bottom Animation Timeline Studio (F11)
+                if self.show_timeline_panel {
+                    let dark = self.config.dark_mode;
+                    let mut open = self.show_timeline_panel;
+                    let tl_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        self.timeline_ui.draw(ctx, doc, dark, &mut open)
+                    } else {
+                        Vec::new()
+                    };
+                    self.show_timeline_panel = open;
+                    for ta in tl_acts {
+                        match ta {
+                            TimelineAction::SwitchFrame(idx) => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.switch_frame(idx);
+                                }
+                            }
+                            TimelineAction::AddBlankFrame => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.add_blank_frame();
+                                }
+                            }
+                            TimelineAction::AddFrameFromBase => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.add_frame_from_base();
+                                }
+                            }
+                            TimelineAction::AddEmptyTransparentFrame => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.add_empty_transparent_frame();
+                                }
+                            }
+                            TimelineAction::SetBaseFromFrame => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.set_base_from_current_frame();
+                                }
+                                self.set_toast("Set current frame as Animation Base Image!".to_string());
+                            }
+                            TimelineAction::SetBaseFromLayer => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.set_base_from_active_layer();
+                                }
+                                self.set_toast("Set active layer as Animation Base Image!".to_string());
+                            }
+                            TimelineAction::ClearBaseImage => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.clear_base_image();
+                                }
+                                self.set_toast("Cleared Animation Base Image".to_string());
+                            }
+                            TimelineAction::DuplicateFrame => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.duplicate_frame();
+                                }
+                            }
+                            TimelineAction::DeleteFrame(idx) => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.delete_frame(idx);
+                                }
+                            }
+                            TimelineAction::MoveFrame(from, to) => {
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.move_frame(from, to);
+                                }
+                            }
+                            TimelineAction::ReverseFrames => {
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.reverse_frames();
+                                }
+                            }
+                            TimelineAction::TogglePlay => {
+                                self.commit_interactive();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.sync_active_to_frame();
+                                    doc.animation.playing = !doc.animation.playing;
+                                    doc.animation.accum_secs = 0.0;
+                                    doc.mark_dirty_all();
+                                }
+                            }
+                            TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
+                            TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
+                            TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
+                            TimelineAction::OnionChanged => {
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.sync_active_to_frame();
+                                    doc.mark_dirty_all();
+                                }
+                            }
                         }
                     }
-                    TimelineAction::AddBlankFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.add_blank_frame();
+                }
+
+                crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
+                crate::ui::vector_panel::render_vector_logo_panel(ctx, self, &mut actions);
+
+                // Alternate History Pop-out Version Control Graph Window!
+                if self.history_graph.open {
+                    let dark = self.config.dark_mode;
+                    let hg_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        self.history_graph
+                            .show(ctx, doc, &mut self.config.history_settings, dark)
+                    } else {
+                        Vec::new()
+                    };
+                    for ha in hg_acts {
+                        match ha {
+                            HistoryGraphAction::JumpToNode(nid) => actions.push(AppAction::JumpHistoryNode(nid)),
+                            HistoryGraphAction::ForkBranch(name) => actions.push(AppAction::ForkHistoryBranch(name)),
+                            HistoryGraphAction::DeleteBranch(bid) => {
+                                if let Some(doc) = self.active_doc_mut() {
+                                    if doc.history.delete_branch(bid) {
+                                        self.set_toast("Deleted alternate timeline branch".to_string());
+                                    }
+                                }
+                            }
+                            HistoryGraphAction::PruneNow => {
+                                let hs = self.config.history_settings.clone();
+                                if let Some(doc) = self.active_doc_mut() {
+                                    doc.history_settings = hs.clone();
+                                    doc.history.prune_with_settings(&hs);
+                                }
+                                self.set_toast("Pruned history tree according to settings".to_string());
+                            }
+                            HistoryGraphAction::SettingsChanged => {
+                                let hs = self.config.history_settings.clone();
+                                for doc in &mut self.documents {
+                                    doc.history_settings = hs.clone();
+                                }
+                                self.config.save();
+                            }
                         }
                     }
-                    TimelineAction::AddFrameFromBase => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.add_frame_from_base();
+                }
+            }
+
+            StudioMode::Audio => {
+                let mut sigs = Vec::new();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::audio_studio::render_audio_studio(
+                        ctx,
+                        ui,
+                        &mut self.audio_project,
+                        &mut self.audio_engine,
+                        &mut self.audio_ui,
+                        &mut sigs,
+                    );
+                });
+                for sig in sigs {
+                    match sig {
+                        AudioStudioSignal::Toast(m) => self.set_toast(m),
+                        AudioStudioSignal::SendMixToVideo { name, samples, sample_rate } => {
+                            let dur = (samples.len() as f64 / sample_rate.max(1) as f64).max(0.2);
+                            let peaks = Arc::new(AudioClip::build_peaks(&samples));
+                            let tr = self.video_project.find_track_idx(VideoTrackKind::Audio, false);
+                            let clip = VideoClip::new(
+                                0,
+                                name,
+                                tr,
+                                self.video_project.playhead_secs,
+                                dur,
+                                VideoClipSource::AudioOnly {
+                                    samples: Arc::new(samples),
+                                    sample_rate,
+                                    peaks,
+                                },
+                            );
+                            self.video_project.add_clip(clip);
+                            self.studio_mode = StudioMode::Video;
+                            self.set_toast(format!("Sent Audio Mix ({dur:.1}s) onto Video Editor timeline!"));
                         }
                     }
-                    TimelineAction::AddEmptyTransparentFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.add_empty_transparent_frame();
+                }
+            }
+
+            StudioMode::Video => {
+                // Ensure any open 2D documents have fresh composites for Live2D / LiveAnimation clips!
+                for doc in &mut self.documents {
+                    doc.update_composite();
+                }
+                let mut sigs = Vec::new();
+                let scene_ref = &self.scene_3d;
+                let render_3d = |w: u32, h: u32, t: f64| scene_ref.render_for_video_time(w, h, t);
+                let docs_ref = &self.documents;
+                let active_idx = self.active_doc_idx;
+                crate::ui::video_studio::render_video_studio(
+                    ctx,
+                    &mut self.video_project,
+                    &mut self.audio_engine,
+                    &mut self.video_ui,
+                    docs_ref,
+                    active_idx,
+                    Some(&render_3d),
+                    &mut sigs,
+                );
+                for sig in sigs {
+                    match sig {
+                        VideoStudioSignal::Toast(m) => self.set_toast(m),
+                        VideoStudioSignal::PaintFrameIn2D(surf, title) => {
+                            let mut doc = Document::from_surface(title.clone(), surf, None);
+                            doc.history_settings = self.config.history_settings.clone();
+                            self.documents.push(doc);
+                            self.active_doc_idx = self.documents.len() - 1;
+                            self.studio_mode = StudioMode::Studio2D;
+                            self.set_toast(format!("Opened video frame '{title}' in 2D Studio for painting!"));
+                        }
+                        VideoStudioSignal::SendAudioToAudioStudio { name, samples, sample_rate } => {
+                            let ready = if sample_rate != self.audio_project.sample_rate && sample_rate > 0 {
+                                crate::audio::resample_speed(
+                                    &samples,
+                                    sample_rate as f32 / self.audio_project.sample_rate as f32,
+                                )
+                            } else {
+                                samples
+                            };
+                            self.audio_project.add_clip_to_track(
+                                self.audio_project.selected_track,
+                                name.clone(),
+                                self.audio_project.playhead_secs,
+                                ready,
+                            );
+                            self.studio_mode = StudioMode::Audio;
+                            self.set_toast(format!("Sent '{name}' to Audio Studio for Noise Reduction & DSP!"));
                         }
                     }
-                    TimelineAction::SetBaseFromFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.set_base_from_current_frame();
+                }
+            }
+
+            StudioMode::Studio3D => {
+                let mut sigs = Vec::new();
+                let paint_col = self.primary_color;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::studio3d_ui::render_studio_3d(
+                        ctx,
+                        ui,
+                        &mut self.scene_3d,
+                        &mut self.studio3d_ui,
+                        paint_col,
+                        &mut sigs,
+                    );
+                });
+                for sig in sigs {
+                    match sig {
+                        Studio3DSignal::Toast(m) => self.set_toast(m),
+                        Studio3DSignal::OpenTextureIn2D { obj_id, obj_name, texture } => {
+                            let title = format!("3D Tex: {obj_name}");
+                            let mut doc = Document::from_surface(title.clone(), texture, None);
+                            doc.history_settings = self.config.history_settings.clone();
+                            let doc_id = doc.id;
+                            self.documents.push(doc);
+                            self.active_doc_idx = self.documents.len() - 1;
+                            if let Some(o) = self.scene_3d.objects.iter_mut().find(|o| o.id == obj_id) {
+                                o.linked_doc_id = Some(doc_id);
+                            }
+                            self.studio_mode = StudioMode::Studio2D;
+                            self.set_toast(format!(
+                                "Opened '{title}' in 2D Editor! Paint freely, then click 3D to auto-sync!"
+                            ));
                         }
-                        self.set_toast("Set current frame as Animation Base Image!".to_string());
-                    }
-                    TimelineAction::SetBaseFromLayer => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.set_base_from_active_layer();
+                        Studio3DSignal::SyncLinkedTexturesFrom2D => {
+                            let n = self.sync_linked_3d_textures();
+                            self.set_toast(if n > 0 {
+                                format!("Synced {n} linked 2D texture(s) onto 3D scene!")
+                            } else {
+                                "No linked 2D texture tabs open yet — click 'Open Texture in 2D Editor' on a 3D object!".into()
+                            });
                         }
-                        self.set_toast("Set active layer as Animation Base Image!".to_string());
-                    }
-                    TimelineAction::ClearBaseImage => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.clear_base_image();
+                        Studio3DSignal::Render3DTo2DLayer(surf) => {
+                            if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                                let resized = if surf.width != doc.width || surf.height != doc.height {
+                                    let mut dst = Surface::new(doc.width, doc.height);
+                                    for y in 0..doc.height {
+                                        let fy = y as f32 * (surf.height as f32 / doc.height.max(1) as f32);
+                                        for x in 0..doc.width {
+                                            let fx = x as f32 * (surf.width as f32 / doc.width.max(1) as f32);
+                                            dst.set_pixel(x, y, surf.sample_bilinear(fx, fy));
+                                        }
+                                    }
+                                    dst
+                                } else {
+                                    surf
+                                };
+                                let layer = Layer::from_surface("3D Render", resized);
+                                let ins = (doc.active_layer + 1).min(doc.layers.len());
+                                doc.layers.insert(ins, layer);
+                                doc.active_layer = ins;
+                                doc.mark_dirty_all();
+                                doc.push_history("Render 3D to Layer");
+                                self.studio_mode = StudioMode::Studio2D;
+                                self.set_toast("Stamped 3D Studio render onto a new 2D layer!".into());
+                            }
                         }
-                        self.set_toast("Cleared Animation Base Image".to_string());
-                    }
-                    TimelineAction::DuplicateFrame => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.duplicate_frame();
-                        }
-                    }
-                    TimelineAction::DeleteFrame(idx) => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.delete_frame(idx);
-                        }
-                    }
-                    TimelineAction::MoveFrame(from, to) => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.move_frame(from, to);
-                        }
-                    }
-                    TimelineAction::ReverseFrames => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.reverse_frames();
-                        }
-                    }
-                    TimelineAction::TogglePlay => {
-                        self.commit_interactive();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.sync_active_to_frame();
-                            doc.animation.playing = !doc.animation.playing;
-                            doc.animation.accum_secs = 0.0;
-                            doc.mark_dirty_all();
-                        }
-                    }
-                    TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
-                    TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
-                    TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
-                    TimelineAction::OnionChanged => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.sync_active_to_frame();
-                            doc.mark_dirty_all();
-                        }
+                        Studio3DSignal::ExtrudeActiveSvgLogo => match self.extrude_active_svg_to_3d() {
+                            Ok(m) => self.set_toast(m),
+                            Err(e) => self.set_toast(e),
+                        },
                     }
                 }
             }
         }
 
-        crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
+        // Shared Dialogs, Command Palette (Ctrl+K), and Toast overlay across ALL Studios!
         crate::ui::dialogs::render_dialogs(ctx, self, &mut actions);
-        crate::ui::vector_panel::render_vector_logo_panel(ctx, self, &mut actions);
+        crate::ui::command_palette::render_command_palette(ctx, self, &mut actions);
 
-        // Alternate History Pop-out Version Control Graph Window!
-        if self.history_graph.open {
-            let dark = self.config.dark_mode;
-            let hg_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                self.history_graph
-                    .show(ctx, doc, &mut self.config.history_settings, dark)
-            } else {
-                Vec::new()
-            };
-            for ha in hg_acts {
-                match ha {
-                    HistoryGraphAction::JumpToNode(nid) => actions.push(AppAction::JumpHistoryNode(nid)),
-                    HistoryGraphAction::ForkBranch(name) => actions.push(AppAction::ForkHistoryBranch(name)),
-                    HistoryGraphAction::DeleteBranch(bid) => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            if doc.history.delete_branch(bid) {
-                                self.set_toast("Deleted alternate timeline branch".to_string());
-                            }
-                        }
-                    }
-                    HistoryGraphAction::PruneNow => {
-                        let hs = self.config.history_settings.clone();
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.history_settings = hs.clone();
-                            doc.history.prune_with_settings(&hs);
-                        }
-                        self.set_toast("Pruned history tree according to settings".to_string());
-                    }
-                    HistoryGraphAction::SettingsChanged => {
-                        let hs = self.config.history_settings.clone();
-                        for doc in &mut self.documents {
-                            doc.history_settings = hs.clone();
-                        }
-                        self.config.save();
-                    }
+        // Render subtle animated toast in non-2D studios too
+        if self.studio_mode != StudioMode::Studio2D {
+            if let Some((msg, t0, t1)) = &self.toast {
+                if now <= *t1 {
+                    let fade = ((*t1 - now) / 0.45).clamp(0.0, 1.0) as f32;
+                    let enter = ((now - *t0) / 0.16).clamp(0.0, 1.0) as f32;
+                    let alpha = (fade * enter * 235.0) as u8;
+                    egui::Area::new(egui::Id::new("tcs_global_toast"))
+                        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -18.0))
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(16, 26, 22, alpha))
+                                .stroke(egui::Stroke::new(
+                                    1.2,
+                                    egui::Color32::from_rgba_unmultiplied(30, 238, 118, alpha),
+                                ))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(12, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(msg)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(egui::Color32::from_rgba_unmultiplied(235, 255, 244, alpha)),
+                                    );
+                                });
+                        });
+                    ctx.request_repaint();
                 }
             }
         }
 
         if !actions.is_empty() {
             self.process_actions(ctx, actions);
-            self.sync_gpu_textures(ctx);
+            if self.studio_mode == StudioMode::Studio2D {
+                self.sync_gpu_textures(ctx);
+            }
         }
 
         // Optional automated screenshot capture (`--screenshot <path>`)
@@ -2547,6 +2943,7 @@ impl eframe::App for PaintItApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.audio_engine.stop();
         if self.auto_screenshot.is_none() {
             self.config.save();
         }

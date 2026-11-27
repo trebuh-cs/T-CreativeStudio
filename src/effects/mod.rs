@@ -1,6 +1,7 @@
 pub mod adjustments;
 pub mod bg_remove;
 pub mod filters;
+pub mod procedural;
 pub mod stylize_pro;
 
 use serde::{Deserialize, Serialize};

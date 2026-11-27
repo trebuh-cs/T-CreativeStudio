@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod effects;
 mod engine;
 mod io;
+mod studio3d;
 mod tools;
 mod ui;
+mod video;
 #[cfg(test)]
 mod tests;
 
@@ -16,11 +19,21 @@ fn main() -> eframe::Result<()> {
 
     let mut startup_files: Vec<PathBuf> = Vec::new();
     let mut auto_screenshot: Option<PathBuf> = None;
+    let mut initial_studio = app::StudioMode::Studio2D;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             if let Some(out) = args.next() {
                 auto_screenshot = Some(PathBuf::from(out));
+            }
+        } else if arg == "--studio" {
+            if let Some(s) = args.next() {
+                match s.to_string_lossy().to_ascii_lowercase().as_str() {
+                    "audio" => initial_studio = app::StudioMode::Audio,
+                    "video" => initial_studio = app::StudioMode::Video,
+                    "3d" => initial_studio = app::StudioMode::Studio3D,
+                    _ => initial_studio = app::StudioMode::Studio2D,
+                }
             }
         } else {
             let p = PathBuf::from(arg);
@@ -55,6 +68,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "T-CreativeStudio",
         options,
-        Box::new(move |cc| Ok(Box::new(app::PaintItApp::new(cc, startup_files, auto_screenshot)))),
+        Box::new(move |cc| {
+            let mut app = app::PaintItApp::new(cc, startup_files, auto_screenshot);
+            app.studio_mode = initial_studio;
+            app.prev_studio_mode = initial_studio;
+            Ok(Box::new(app))
+        }),
     )
 }

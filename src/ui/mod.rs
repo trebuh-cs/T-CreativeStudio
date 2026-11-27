@@ -1,11 +1,15 @@
+pub mod audio_studio;
 pub mod canvas_view;
+pub mod command_palette;
 pub mod dialogs;
 pub mod history_graph;
 pub mod icons;
 pub mod menu_bar;
 pub mod panels;
+pub mod studio3d_ui;
 pub mod timeline;
 pub mod vector_panel;
+pub mod video_studio;
 
 use egui::{Color32, ColorImage, Context, Painter, Rect, TextureHandle, TextureOptions, Visuals};
 

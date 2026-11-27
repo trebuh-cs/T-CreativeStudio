@@ -1105,12 +1105,21 @@ fn handle_tool_input(
                     let tol = app.tool_settings.tolerance;
                     let fmode = app.tool_settings.flood_mode;
                     let blend = app.tool_settings.alpha_blending;
+                    let sample_all = app.tool_settings.bucket_sample_all;
+                    let close_gap = app.tool_settings.bucket_close_gap;
+                    let expand_px = app.tool_settings.bucket_expand_px;
                     if let Some(doc) = app.active_doc_mut() {
                         if sx >= 0 && sy >= 0 && sx < doc.width as i32 && sy < doc.height as i32 {
                             let sel = doc.selection.clone();
+                            let sample_surf = if sample_all {
+                                doc.composite.clone()
+                            } else {
+                                doc.active_layer_ref().surface.clone()
+                            };
                             doc.active_layer_mut().rasterize();
-                            let dirty = fill::paint_bucket_fill(
+                            let dirty = fill::paint_bucket_fill_smart(
                                 &mut doc.active_layer_mut().surface,
+                                &sample_surf,
                                 &sel,
                                 sx as u32,
                                 sy as u32,
@@ -1118,6 +1127,8 @@ fn handle_tool_input(
                                 tol,
                                 fmode,
                                 blend,
+                                close_gap,
+                                expand_px,
                             );
                             if !dirty.is_empty() {
                                 doc.active_layer_mut().mark_modified();

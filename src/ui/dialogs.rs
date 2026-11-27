@@ -1665,18 +1665,18 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
                     ui.image((tex.id(), vec2(106.0, 106.0)));
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("T-CreativeStudio v0.4.0").size(22.0).strong().color(TPX_EMERALD));
-                ui.label(RichText::new("Powered by TPX · Native Rust Painting, SVG Logo & Animation Suite").color(TPX_MINT));
+                ui.label(RichText::new("T-CreativeStudio v1.0.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("Powered by TPX · Unified Image, SVG Logo, Animation, Audio, Video & 3D Suite").color(TPX_MINT));
                 ui.add_space(6.0);
-                ui.label("SVG Logo Studio (Dynamic Booleans: Union/Sub/Int/XOR, Spline Bend & .SVG Export)");
-                ui.label("Animation Studio (Multi-Layer Frames, Base Image Plates, Onion Skin, GIF & Sprite Sheets)");
-                ui.label("Alternate History (Git-Style 100MB+ Branching Undo Tree & Animation Sync)");
-                ui.label("26+ Brushes · Vector Pen · 3x3/4x4 Mesh Warp · Adjustment Layers · 14 Stylized Pro Effects");
+                ui.label("Audio Studio (Audacity-Grade Multi-Track DSP, 2-Step Dynamic Noise Reduction, 10-Band EQ, Mic Rec)");
+                ui.label("Video Editor (CapCut-Style Timeline, In/Out Anim, Keyframes, Detach Audio, Chroma Key, 2D/3D Live Links)");
+                ui.label("3D Studio (Blender-Lite Meshes, Modifiers, Lighting, Rigid-Body Physics, Direct 3D Paint & 2D Texture Sync)");
+                ui.label("2D Draw, SVG Logo Studio (Booleans & Spline Bend), Animation Studio & 100MB Alternate History");
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("Key Shortcuts").strong());
-                ui.label("Y: SVG Logo Studio · A: Vector Pen · B: Brush · E: Eraser · Shift+D: Mesh Warp · V: Perspective");
-                ui.label("Shift+Q: Quick Mask · F10: Navigator/Ref · F11: Animation Studio · F12: SVG Logo Inspector");
+                ui.label("Alt+1: 2D Studio · Alt+2: Audio Studio · Alt+3: Video Editor · Alt+4: 3D Studio · Ctrl+K: Command Palette");
+                ui.label("Y: SVG Logo · A: Vector Pen · B: Brush · E: Eraser · F: Smart Bucket · F11: Animation · F12: SVG");
                 ui.label("F5-F9: Tools/History/Layers/Colors/Brushes · [ / ]: Size");
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {

@@ -1,41 +1,58 @@
-# T-CreativeStudio v0.4.0 (TPX)
+# T-CreativeStudio v1.0.0 (TPX)
 
-A **super-fast, native Windows Creative Studio** for **Painting & Sketching, SVG Logo Design, Photo Editing & Frame-by-Frame Animation** written in Rust and branded with the **TPX** phoenix logo — powered by multi-threaded `rayon` rendering, GPU-accelerated canvas display, Git-style Alternate History branching, and 29 tools.
+**T-CreativeStudio** is an ultra-fast, native Rust unified creative suite for Windows combining **2D Painting & Photo Editing**, **SVG Logo Design**, **2D Frame Animation**, **Audacity-Grade Audio Editing**, **CapCut-Style Video Editing**, and **Blender-Lite 3D Modeling & Physics**—all in one lightweight executable branded with the **TPX** emerald phoenix logo.
 
-## What's New in v0.4.0
+Every studio stays **100% out of your way with 0% CPU overhead** until you toggle it from the top bar (`2D` | `Audio` | `Video` | `3D` or `Alt+1..4`) or search anything via the fuzzy **Command Palette (`Ctrl+K`)**.
 
-- **Renamed to `T-CreativeStudio`**: Branded throughout the executable, window title, dialogs, menus, `.tcs` project format (with 100% backwards compatibility for `.pit` files!), and migrated settings.
-- **Smart Main-Monitor Startup & Last-Monitor Memory**:
-  - Launches centered on your OS **Main / Primary Monitor** on first run (never stuck on a side laptop screen!), and remembers the exact monitor, window position, size, and maximized state you last used — automatically falling back to the Main Monitor if an external monitor is unplugged.
-- **SVG Logo Studio (`Y` / `F12` Inspector / `SVG Logo` pill)**:
-  - **Dynamic Live Boolean Shape Interactions**: Stack shapes (`Rectangle`, `Rounded Rect`, `Ellipse`, `Triangle`, `Diamond`, `Pentagon`, `Hexagon`, `5-Point Star`, `Bendable Arrow`, `Ring`, `Shield`, `Heart`) and set any shape to **`Normal`**, **`Union (+)`**, **`Subtract (-)`**, **`Intersect (&)`**, or **`Exclude (XOR)`** — watch overlapping shapes carve, merge, and intersect live at 144 FPS as you drag!
-  - **Freely Bendable Shapes (Spline Spine Mode)**: Bend **any** shape (Arrows, Rectangles, Stars, Triangles, Shields, etc.) smoothly along an interactive multi-point spline! Drag spine points, click anywhere on the spine to add bend points, right-click to remove points, and adjust **Bend Sharpness** (`0% Smooth` <-> `100% Sharp Corner`)!
-  - **Freeform Node Editing & Exact Math Controls**: Convert any shape to editable contour vertices (drag, click edge to add, right-click to delete, double-click to toggle Sharp <-> Smooth), plus exact `X / Y / W / H / Rotation / Skew X / Skew Y / Corner Radius`.
-  - **True Vector `.svg` Export** (`File -> Export SVG Vector Logo (.svg)...` & Smart Export): Exports crisp, infinitely scalable `.svg` files preserving spline bends, custom nodes, text, and Boolean cutouts!
-- **Animation Studio Overhaul (`F11` / `Anim` pill)**:
-  - **Bulletproof Onion Skinning**: Fixed onion skinning over opaque backgrounds! Ghosts now render cleanly **On Top** (or Behind for sprites) with automatic **Skip BG** detection (automatically excludes opaque bottom background layers, Base Image plates, and solid backdrops) and a cached ghost overlay for smooth 144 FPS drawing.
-  - **Base Image Plates for New Frames**: Set your current frame or active layer as a **Base Image** (`Base Image` menu) and click **`+ Base`** to create new animation frames pre-loaded with your Base Image + a fresh transparent Ink layer on top (or **`+ Blank`** for an empty transparent frame).
-  - **Full Geometry & Alternate History Sync**: Resize, Canvas Size, Crop, Flip, and Rotate transform **all** animation frames & Base Image consistently, and every frame add/dup/delete/reorder/edit is unified with Alternate History!
-- **100 MB+ Configurable Alternate History ("Version Control for Drawing & Animation")**:
-  - `Arc`-deduplicated compressed timeline snapshots so unchanged layers and non-active animation frames consume **zero** duplicate RAM!
-  - Generous raised defaults: **100 MB** per-project memory budget (configurable `10–2048 MB` with a live Memory Meter bar!), **500** undo depth, **32** alternate timelines, **24-hour** branch age, and **2000** nodes.
+---
 
-## Core Studio Highlights
+## Core Suites
 
-- **26+ Unique Pens, Pencils, Brushes & Erasers (`F9`)**: Graphite, Charcoal, Mechanical, Wax, Fineliner, Fountain, Calligraphy Chisel, Manga G-Pen, Copic Marker, Highlighter, Airbrush, Oil Bristle, Watercolor, Gouache, Dry Brush, Spray, Splatter, Chalk, Neon Glow, Pixel Dither, 4 Erasers, Custom PNG Tip, Stabilizer, Velocity Taper & Mirror/Quad/Radial Mandala Symmetry.
-- **14 Stylized & Retro Pro Effects + Pro Color Grading**: Chromatic Aberration, Glitch/VHS, Comic Halftone, CRT Scanlines, Bayer/Floyd-Steinberg Dithering, Duotone, Pixel Sort, Kuwahara Painterly, Stained Glass, ASCII/Matrix, Kaleidoscope, Wave Ripple, Cinematic Bloom, Vintage 35mm Film, Color Balance, Shadows/Highlights, Selective Color, Gradient Map, Color Harmony Wheel & Palette Extractor.
-- **Pro Layers (`F7`)**: Non-Destructive Adjustment Layers (`+Adj`), SVG Vector Logo Layers (`SVG`), Layer Masks, Clipping Masks, Layer Styles (`fx`), Editable Text & Shape Layers, Groups, Drag-and-Drop Reorder, 14 Blend Modes, 35% Trace toggle.
-- **Pro Retouching & Workflow**: Healing Brush, Content-Aware Remove/Inpaint, Smudge, Liquify, Dodge/Burn, Blur/Sharpen, Vector Pen (`A`), 3×3/4×4 Mesh Warp (`Shift+D`), 4-Corner Perspective (`V`), Color Range, Quick Mask (`Shift+Q`), Seamless 3×3 Tile Mode, Navigator/Reference Window (`F10`), and Timelapse Speedpaint Player.
+### 1. 2D Painting, Sketching & Photo Studio (`Alt+1`)
+- **26+ Natural Brushes, Pencils, Pens & Erasers** (`F9`) with lazy-mouse stabilizer, velocity taper, Mirror/Quad/Radial Symmetry, and Custom PNG Brush Tips.
+- **Smart Paint Bucket (`F`)** with **All-Layers Reference Sampling**, **Auto-Close Gaps**, and **+Expand Fill** (zero white halo fringes).
+- **Layers, Masks, Clipping Masks, Groups, Layer Styles** (Drop Shadow, Glow, Stroke, Bevel) & **Non-Destructive Adjustment Layers**.
+- **Vector Pen (`A`), 3×3/4×4 Mesh Warp, 4-Corner Perspective, Healing Brush, Content-Aware Inpaint, Smudge, Liquify, Quick Mask (`Shift+Q`) & Seamless 3×3 Tile Mode**.
+- **14 Stylized Pro Effects** + **8 Procedural Texture Generators** (Perlin Clouds, Voronoi Crystals, Brushed Metal, Wood Grain, Paper/Canvas, Hex Grid, Starfield, Marble).
+- **100 MB+ Alternate History Tree ("Git for Drawing")**: Automatic timeline branching on undo + re-edit with content-hashed `Arc` deduplication and full multi-frame Animation sync.
 
-## Building & Running
+### 2. SVG Logo Studio (`Y` / `F12`)
+- 12 parametric vector primitives (Bendable Arrow, Star, Shield, Heart, Ring, Polygons, etc.) + freeform editable nodes.
+- **Dynamic Live Overlap Booleans**: `Union`, `Subtract`, `Intersect`, and `Exclude (XOR)` update interactively as you drag shapes.
+- **Spline Spine Bending**: Bend any shape along a multi-point spline with live add/remove points and **Bend Sharpness (`0–100%`)**.
+- **True `.svg` Vector Export** + **1-Click Extrude to 3D Studio**!
+
+### 3. 2D Animation Studio (`F11`)
+- Multi-layer frame timeline with **Fixed Onion Skinning** (`On Top` + smart `Skip BG`), **Base Image Plates** (`+ Base`, `+ Blank`, `Dup`), Animated GIF, Game Sprite Sheet, PNG Sequence & Timelapse GIF export.
+
+### 4. Audacity-Grade Audio Studio (`Alt+2`)
+- **Real-Time Low-Latency WASAPI Playback & Live Microphone Recording** with Stereo Peak VU Meter.
+- **Multi-Track Waveform & STFT Spectrogram Editor**: Cut, Copy, Paste, Trim, Split at Playhead, Ripple Delete, Mute/Solo/Gain/Pan, Drag clips, Undo/Redo.
+- **Audacity-Style 2-Step Dynamic Spectral Noise Reduction**: Select quiet room noise -> *Step 1: Get Noise Profile* -> *Step 2: Apply Dynamic Spectral Gating* (Reduction dB, Sensitivity, Frequency Smoothing + Temporal Attack/Release smoothing).
+- **Full DSP Rack**: Amplify, Normalize, Compressor/Limiter, Noise Gate, Auto-Duck under voice, **10-Band Graphic EQ with Presets**, High-Pass / Low-Pass / 50–60Hz Hum Notch, Fades, Studio Reverb, Echo/Delay, Change Speed / WSOLA Tempo / Pitch Shift, Reverse, Invert, and 9 Audio Generators.
+- **Formats**: Import WAV, MP3, OGG, FLAC, AAC, M4A, MP4 audio tracks; Export WAV; 1-click **Send Mix to Video Editor**.
+
+### 5. CapCut-Style Integrated Video Editor (`Alt+3`)
+- **Deep Creative Integration**: Drop in **Live 2D Canvases**, **2D Animation Studio Sequences**, **Live 3D Studio Scenes (with physics!)**, external Videos/GIFs/Images/Audio, and Animated Text Clips—or click **Paint Frame in 2D** to rotoscope/paint any video frame!
+- **Multi-Track Timeline**: Split (`B`), Edge-Trim, Drag Move, Ripple Delete, Duplicate, Freeze Frame, Reverse, Speed (`0.1×–8×`), Keyframe Animation, Clip Masks, and Green/Blue-Screen **Chroma Key**.
+- **In / Out Clip Animations** (14 presets + Easing curves) & **Animated Rich Text** (Typewriter, Pop Bounce, Slide Up, Zoom Stamp, Wave, Glitch).
+- **24 Curated Video Effects** + **12 Cinematic Color Filters** + Manual Color Grading.
+- **Separate Audio from Video (`Detach Audio`)** and send straight to Audio Studio for Noise Reduction & EQ.
+- **Export**: Pure-Rust **MJPEG-AVI + 16-bit Stereo PCM Audio** & **Animated GIF** out-of-the-box, plus automatic **H.264 + AAC `.mp4`** export/import when FFmpeg is installed.
+
+### 6. Blender-Lite Integrated 3D Studio (`Alt+4`)
+- **9 3D Primitives** + **1-Click Extrude Active SVG Logo to 3D** + **Wavefront `.obj` Import & Export**.
+- **Non-Destructive Modifiers**: Subdivision Smooth, Bevel/Chamfer, Mirror Symmetry, Array, Twist, Bend, Taper.
+- **Global Hemisphere Environment Lighting + Placeable Sun / Point / Spot Lights** + Lit/Clay/Toon-Cel/Wireframe shading + Transparent Alpha background option.
+- **Real-Time 3D Rigid-Body Physics**: Gravity, Static/Dynamic bodies, Mass, Bounciness (Restitution), Friction, Initial Velocity, Play / Pause / Step / Reset!
+- **Direct 3D Surface Painting & Live 2D Texture Editing**: Paint directly onto any 3D mesh in the viewport with your active brush color, apply procedural textures, or click **Open Texture in 2D Editor** to paint with all 26+ brushes and auto-sync back onto the 3D model!
+
+---
+
+## Build & Run
 
 ```powershell
-# Run optimized release build
-cargo run --release
-
-# Or launch the compiled standalone executable directly
-.\target\release\T-CreativeStudio.exe
-
-# Run all automated unit, integration, SVG roundtrip & 1080p benchmark tests
 cargo test --release -- --nocapture
+cargo build --release
+.\target\release\T-CreativeStudio.exe
 ```

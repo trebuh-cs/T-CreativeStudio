@@ -1,7 +1,7 @@
 use egui::{vec2, Align, Color32, ComboBox, Layout, RichText, Stroke, Ui};
 
-use crate::app::{AppAction, PaintItApp};
-use crate::effects::{CurveChannel, DitherMode, EffectConfig};
+use crate::app::{AppAction, PaintItApp, StudioMode};
+use crate::effects::{procedural::ProceduralTexKind, CurveChannel, DitherMode, EffectConfig};
 use crate::engine::{AlignKind, ColorRgba, SelectionCombineMode};
 use crate::tools::{
     text::system_fonts, BooleanOp, BrushPreset, DashStyle, FloodMode, GradientKind, GradientMode,
@@ -16,11 +16,13 @@ pub fn render_top_bars(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut 
         .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 3)))
         .show(ctx, |ui| {
             render_menu_bar(ui, app, actions);
-            ui.add_space(2.0);
-            ui.separator();
-            render_document_strip(ui, app, actions);
-            ui.separator();
-            render_tool_options_bar(ui, app, actions);
+            if app.studio_mode == StudioMode::Studio2D {
+                ui.add_space(2.0);
+                ui.separator();
+                render_document_strip(ui, app, actions);
+                ui.separator();
+                render_tool_options_bar(ui, app, actions);
+            }
         });
 }
 
@@ -812,11 +814,32 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     actions.push(AppAction::OpenEffect(EffectConfig::GridLines { cell_size: 32, line_width: 1 }));
                     ui.close_menu();
                 }
+                ui.separator();
+                ui.menu_button("Procedural Texture Layer", |ui| {
+                    for kind in ProceduralTexKind::ALL {
+                        if ui.button(kind.name()).clicked() {
+                            actions.push(AppAction::GenerateProceduralLayer(kind));
+                            ui.close_menu();
+                        }
+                    }
+                });
             });
         });
 
         // WINDOW
         ui.menu_button("Window", |ui| {
+            ui.label(RichText::new("Creative Suite Workspaces").strong().size(11.0).color(TPX_EMERALD));
+            for mode in StudioMode::ALL {
+                if ui.selectable_label(app.studio_mode == mode, format!("{}   ({})", mode.full_name(), mode.shortcut())).clicked() {
+                    app.studio_mode = mode;
+                    ui.close_menu();
+                }
+            }
+            if ui.button("Command Palette...   (Ctrl+K)").clicked() {
+                app.show_command_palette = true;
+                ui.close_menu();
+            }
+            ui.separator();
             ui.checkbox(&mut app.show_tools_panel, "Tools   (F5)");
             ui.checkbox(&mut app.show_history_panel, "History   (F6)");
             ui.checkbox(&mut app.show_layers_panel, "Layers   (F7)");
@@ -838,38 +861,81 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
 
         // HELP
         ui.menu_button("Help", |ui| {
+            if ui.button("Command Palette...   (Ctrl+K)").clicked() {
+                app.show_command_palette = true;
+                ui.close_menu();
+            }
             if ui.button("About T-CreativeStudio (TPX)...").clicked() {
                 app.show_about_dialog = true;
                 ui.close_menu();
             }
         });
 
+        ui.separator();
+
+        // Compact Studio Switcher Pills (2D | Audio | Video | 3D) — 0% overhead when unused!
+        for mode in StudioMode::ALL {
+            let active = app.studio_mode == mode;
+            let btn = egui::Button::new(
+                RichText::new(mode.pill_name())
+                    .strong()
+                    .size(11.0)
+                    .color(if active {
+                        Color32::from_rgb(12, 20, 16)
+                    } else {
+                        ui.visuals().text_color()
+                    }),
+            )
+            .fill(if active { TPX_EMERALD } else { Color32::TRANSPARENT })
+            .stroke(if active {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0, Color32::from_rgb(52, 62, 60))
+            });
+            if ui
+                .add(btn)
+                .on_hover_text(format!("{} ({})", mode.full_name(), mode.shortcut()))
+                .clicked()
+            {
+                app.studio_mode = mode;
+            }
+        }
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let tl_open = app.show_timeline_panel;
-            ui.toggle_value(&mut app.show_timeline_panel, RichText::new("Anim").color(if tl_open { TPX_EMERALD } else { ui.visuals().text_color() }))
-                .on_hover_text("Toggle Animation Timeline Studio (F11)");
-            let logo_open = app.show_vector_logo_panel;
-            ui.toggle_value(&mut app.show_vector_logo_panel, RichText::new("SVG Logo").color(if logo_open { TPX_MINT } else { ui.visuals().text_color() }))
-                .on_hover_text("Toggle SVG Logo Studio Inspector (F12)");
-            ui.toggle_value(&mut app.show_navigator_panel, "Ref/Nav")
-                .on_hover_text("Toggle Navigator Minimap & Reference Window (F10)");
-            ui.toggle_value(&mut app.show_brushes_panel, "Brushes")
-                .on_hover_text("Toggle 26+ Brush & Pen Library (F9)");
-            ui.toggle_value(&mut app.show_colors_panel, "Colors")
-                .on_hover_text("Toggle Colors panel (F8)");
-            ui.toggle_value(&mut app.show_layers_panel, "Layers")
-                .on_hover_text("Toggle Layers panel (F7)");
-            ui.toggle_value(&mut app.show_history_panel, "History")
-                .on_hover_text("Toggle History panel (F6)");
-            ui.toggle_value(&mut app.show_tools_panel, "Tools")
-                .on_hover_text("Toggle Tools panel (F5)");
-            if let Some(doc) = app.active_doc_mut() {
-                ui.separator();
-                ui.toggle_value(&mut doc.seamless_tile_mode, "Tile")
-                    .on_hover_text("Seamless 3x3 Wrap-Around Tile Painting Mode");
-                let mut qm = doc.quick_mask_mode;
-                if ui.toggle_value(&mut qm, "QMask").on_hover_text("Quick Mask Selection Paint (Shift+Q)").changed() {
-                    actions.push(AppAction::ToggleQuickMask);
+            if ui
+                .small_button(RichText::new("Cmd").color(TPX_MINT))
+                .on_hover_text("Fuzzy Command Palette (Ctrl+K)")
+                .clicked()
+            {
+                app.show_command_palette = !app.show_command_palette;
+            }
+            if app.studio_mode == StudioMode::Studio2D {
+                let tl_open = app.show_timeline_panel;
+                ui.toggle_value(&mut app.show_timeline_panel, RichText::new("Anim").color(if tl_open { TPX_EMERALD } else { ui.visuals().text_color() }))
+                    .on_hover_text("Toggle Animation Timeline Studio (F11)");
+                let logo_open = app.show_vector_logo_panel;
+                ui.toggle_value(&mut app.show_vector_logo_panel, RichText::new("SVG").color(if logo_open { TPX_MINT } else { ui.visuals().text_color() }))
+                    .on_hover_text("Toggle SVG Logo Studio Inspector (F12)");
+                ui.toggle_value(&mut app.show_navigator_panel, "Nav")
+                    .on_hover_text("Toggle Navigator Minimap & Reference Window (F10)");
+                ui.toggle_value(&mut app.show_brushes_panel, "Brushes")
+                    .on_hover_text("Toggle 26+ Brush & Pen Library (F9)");
+                ui.toggle_value(&mut app.show_colors_panel, "Colors")
+                    .on_hover_text("Toggle Colors panel (F8)");
+                ui.toggle_value(&mut app.show_layers_panel, "Layers")
+                    .on_hover_text("Toggle Layers panel (F7)");
+                ui.toggle_value(&mut app.show_history_panel, "History")
+                    .on_hover_text("Toggle History panel (F6)");
+                ui.toggle_value(&mut app.show_tools_panel, "Tools")
+                    .on_hover_text("Toggle Tools panel (F5)");
+                if let Some(doc) = app.active_doc_mut() {
+                    ui.separator();
+                    ui.toggle_value(&mut doc.seamless_tile_mode, "Tile")
+                        .on_hover_text("Seamless 3x3 Wrap-Around Tile Painting Mode");
+                    let mut qm = doc.quick_mask_mode;
+                    if ui.toggle_value(&mut qm, "QM").on_hover_text("Quick Mask Selection Paint (Shift+Q)").changed() {
+                        actions.push(AppAction::ToggleQuickMask);
+                    }
                 }
             }
         });
@@ -1032,7 +1098,13 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Contiguous, "Contiguous");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Global, "Global");
                 ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
-                ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha Blend");
+                ui.checkbox(&mut app.tool_settings.bucket_sample_all, "All Layers")
+                    .on_hover_text("Sample line-art from all visible layers while filling cleanly on active Color Layer!");
+                ui.add(egui::DragValue::new(&mut app.tool_settings.bucket_close_gap).range(0..=6).prefix("CloseGap:").suffix("px"))
+                    .on_hover_text("Auto-close tiny gaps in hand-drawn line art!");
+                ui.add(egui::DragValue::new(&mut app.tool_settings.bucket_expand_px).range(0..=4).prefix("Expand:").suffix("px"))
+                    .on_hover_text("Expand fill slightly under anti-aliased lines (zero white halos!)");
+                ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha");
             }
             ToolId::Paintbrush => {
                 ComboBox::from_id_salt("quick_brush_preset")
