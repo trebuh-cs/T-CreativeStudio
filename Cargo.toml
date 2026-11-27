@@ -1,6 +1,6 @@
 [package]
 name = "paintit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "PaintIt — A super-fast native Paint.NET clone powered by TPX"
 authors = ["Tristan (TPX)"]

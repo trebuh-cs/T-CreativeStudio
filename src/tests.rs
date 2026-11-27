@@ -203,6 +203,7 @@ fn test_tools_brush_fill_gradient_shapes_curve_text() {
             arrow_start: true,
             arrow_end: true,
             antialiasing: true,
+            spline_mode: true,
         },
     );
     assert!(cv_surf.data.iter().skip(3).step_by(4).any(|&a| a > 0));
@@ -412,6 +413,7 @@ fn test_all_26_brushes_symmetry_and_custom_tip() {
             smart_erase_target: Some([40, 180, 120, 255]),
             smart_erase_tolerance: 25.0,
             custom_tip: Some(&custom_tip),
+            wrap_tile: false,
         };
         let dirty = brushes::stroke_layer_segment(
             &mut layer,
@@ -563,4 +565,269 @@ fn test_retouch_inpaint_perspective_bg_remove_selection_refine_and_svg() {
             _ => panic!("Expected flat rasterized SVG"),
         }
     }
+}
+
+
+#[test]
+fn test_v030_alternate_history_branching_and_pruning() {
+    use crate::engine::HistorySettings;
+
+    let mut doc = Document::new_blank("AltHist", 64, 64, ColorRgba::WHITE);
+    doc.history_settings = HistorySettings {
+        max_tree_length: 40,
+        max_branches: 4,
+        max_branch_age_mins: 180,
+        min_undo_for_branch: 5,
+        max_total_nodes: 120,
+    };
+
+    // Push 7 edits along Main
+    for i in 1..=7 {
+        doc.active_layer_mut()
+            .surface
+            .set_pixel(i, i, [i as u8 * 20, 100, 200, 255]);
+        doc.push_history(format!("Edit {i}"));
+    }
+    let main_tip = doc.history.current_id;
+    assert_eq!(doc.history.branches.len(), 1);
+
+    // Undo 5 times (reaches min_undo_for_branch = 5!)
+    for _ in 0..5 {
+        assert!(doc.undo());
+    }
+    assert_eq!(doc.history.undo_streak, 5);
+
+    // Making a new edit MUST automatically fork Timeline 2 without destroying Main!
+    doc.active_layer_mut().surface.set_pixel(50, 50, [255, 0, 128, 255]);
+    doc.push_history("Alternate Fork Edit");
+    assert_eq!(doc.history.branches.len(), 2, "Expected automatic Alternate Timeline fork after 5 undos!");
+    let alt_tip = doc.history.current_id;
+    assert!(doc.history.nodes.contains_key(&main_tip), "Main tip must survive after fork!");
+
+    // Jump back to Main tip and verify pixel (7, 7) is intact!
+    assert!(doc.jump_history_node(main_tip));
+    assert_eq!(doc.active_layer_ref().surface.get_pixel(7, 7), [140, 100, 200, 255]);
+
+    // Jump back to Alternate Timeline tip and verify pixel (50, 50) is intact!
+    assert!(doc.jump_history_node(alt_tip));
+    assert_eq!(doc.active_layer_ref().surface.get_pixel(50, 50), [255, 0, 128, 255]);
+
+    // Manual forks exceeding max_branches=4 must prune gracefully!
+    for k in 0..5 {
+        doc.fork_branch(Some(format!("Idea {k}")));
+    }
+    assert!(doc.history.branches.len() <= 4, "max_branches cap must be enforced");
+}
+
+#[test]
+fn test_v030_fast_line_curve_spline_benchmark() {
+    let mut surf = Surface::new(1920, 1080);
+    let sel = Selection::new(1920, 1080);
+    let curve = InteractiveCurve {
+        pts: [[100.0, 900.0], [580.0, 180.0], [1280.0, 920.0], [1820.0, 140.0]],
+        color: ColorRgba::TPX_EMERALD,
+        width: 14.0,
+        dash: DashStyle::Solid,
+        arrow_start: false,
+        arrow_end: true,
+        antialiasing: true,
+        spline_mode: true,
+    };
+
+    let t0 = Instant::now();
+    shapes::render_curve(&mut surf, &sel, &curve);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[PaintIt Line/Curve 1080p Spline] rendered in {:.2} ms", ms);
+
+    // Spline mode must pass directly through inner control points (580, 180) and (1280, 920)!
+    assert!(surf.get_pixel(580, 180)[3] > 200, "Spline must pass through nub 1!");
+    assert!(surf.get_pixel(1280, 920)[3] > 200, "Spline must pass through nub 2!");
+    assert!(ms < 80.0, "Line/Curve render took too long: {ms:.2} ms");
+}
+
+#[test]
+fn test_v030_all_14_stylized_effects_adjustments_and_adjustment_layers() {
+    use crate::effects::DitherMode;
+
+    let mut src = Surface::filled(96, 96, ColorRgba::from_rgb(70, 110, 180));
+    for y in 16..80 {
+        for x in 16..80 {
+            src.set_pixel(x, y, [(x * 3) as u8, (y * 3) as u8, 200, 255]);
+        }
+    }
+    let sel = Selection::new(96, 96);
+
+    let configs = vec![
+        EffectConfig::ColorBalance {
+            shadows: [10.0, 0.0, -10.0],
+            midtones: [0.0, 15.0, 0.0],
+            highlights: [15.0, 5.0, -15.0],
+        },
+        EffectConfig::ShadowsHighlights { shadows_lift: 35.0, highlights_recover: 25.0 },
+        EffectConfig::SelectiveColor { target_hue: 210.0, hue_shift: 30.0, sat_shift: 25.0, light_shift: 5.0 },
+        EffectConfig::GradientMap {
+            dark: ColorRgba::from_rgb(10, 15, 40),
+            mid: ColorRgba::TPX_EMERALD,
+            light: ColorRgba::WHITE,
+        },
+        EffectConfig::CinematicBloom { threshold: 165.0, intensity: 0.9, anamorphic_streak: 20.0 },
+        EffectConfig::VintageFilm { grain: 22.0, fade: 0.2, warmth: 0.3, seed: 42 },
+        EffectConfig::ChromaticAberration { strength: 6.0, radial: true },
+        EffectConfig::GlitchVhs { intensity: 0.6, slice_count: 10, rgb_shift: 6.0, seed: 99 },
+        EffectConfig::ComicHalftone { dot_size: 6.0, angle: 30.0, color_mode: true },
+        EffectConfig::CrtScanlines { line_spacing: 3, darkness: 0.5, curvature: 0.2 },
+        EffectConfig::RetroDither { levels: 4, mode: DitherMode::Bayer4x4 },
+        EffectConfig::RetroDither { levels: 4, mode: DitherMode::FloydSteinberg },
+        EffectConfig::Duotone { shadow: ColorRgba::from_rgb(20, 20, 60), highlight: ColorRgba::TPX_EMERALD, contrast: 1.2 },
+        EffectConfig::PixelSort { low_thresh: 0.2, high_thresh: 0.85, vertical: false },
+        EffectConfig::Kuwahara { radius: 3 },
+        EffectConfig::StainedGlass { cell_size: 20, border_width: 1.5, seed: 7 },
+        EffectConfig::AsciiMatrix { cell_size: 8, green_matrix: true },
+        EffectConfig::Kaleidoscope { segments: 8, rotation: 15.0 },
+        EffectConfig::WaveRipple { amplitude: 8.0, wavelength: 32.0, phase: 0.5 },
+    ];
+
+    for cfg in configs {
+        let out = cfg.apply(&src, &sel, ColorRgba::TPX_EMERALD, ColorRgba::BLACK);
+        assert_eq!((out.width, out.height), (96, 96));
+    }
+
+    // Dominant palette extraction
+    let pal = adjustments::extract_dominant_palette(&src, 8);
+    assert!(!pal.is_empty() && pal.len() <= 8);
+
+    // Non-destructive Adjustment Layer compositing + `.pit` roundtrip
+    let mut doc = Document::new_blank("AdjTest", 64, 64, ColorRgba::from_rgb(100, 150, 200));
+    doc.add_adjustment_layer(EffectConfig::InvertColors);
+    doc.update_composite();
+    assert_eq!(doc.composite.get_pixel(32, 32), [155, 105, 55, 255]);
+
+    let pit_path = std::env::temp_dir().join("paintit_v030_adj.pit");
+    io::save_document(&doc, &pit_path, 92).expect("save adj pit");
+    match io::load_file(&pit_path).expect("load adj pit") {
+        LoadedDocument::Layered(_, _, layers) => {
+            assert_eq!(layers.len(), 2);
+            assert!(layers[1].is_adjustment());
+        }
+        _ => panic!("Expected layered .pit with adjustment layer"),
+    }
+    let _ = std::fs::remove_file(&pit_path);
+}
+
+#[test]
+fn test_v030_vector_pen_mesh_warp_color_range_quick_mask_and_seamless_tile() {
+    use crate::tools::brushes::{self, BrushPreset, StrokeContext, SymmetryMode};
+    use crate::tools::{MeshWarp, PenNode, VectorPath};
+
+    // Vector Pen: multi-node Bezier path stroke, fill, and selection
+    let mut path = VectorPath::default();
+    path.nodes.push(PenNode { pos: [10.0, 50.0], handle_in: [-10.0, 0.0], handle_out: [15.0, -30.0] });
+    path.nodes.push(PenNode { pos: [70.0, 50.0], handle_in: [-15.0, 30.0], handle_out: [10.0, 0.0] });
+    path.nodes.push(PenNode::corner([40.0, 85.0]));
+    path.closed = true;
+
+    let mut layer = crate::engine::Layer::new("PenLayer", 96, 96);
+    let sel = Selection::new(96, 96);
+    let fill_dirty = path.fill_into(&mut layer.surface, &sel, ColorRgba::TPX_MINT);
+    assert!(!fill_dirty.is_empty());
+
+    let sctx = StrokeContext {
+        preset: BrushPreset::Fineliner,
+        radius: 3.0,
+        hardness: 0.9,
+        opacity: 1.0,
+        antialiasing: true,
+        alpha_blending: true,
+        angle_deg: 0.0,
+        pressure: 1.0,
+        symmetry: SymmetryMode::Off,
+        radial_axes: 6,
+        smart_erase_target: None,
+        smart_erase_tolerance: 25.0,
+        custom_tip: None,
+        wrap_tile: true,
+    };
+    let stroke_dirty = path.stroke_with_brush(&mut layer, &sel, ColorRgba::BLACK, sctx);
+    assert!(!stroke_dirty.is_empty());
+
+    let mut psel = Selection::new(96, 96);
+    path.to_selection(&mut psel, SelectionCombineMode::Replace);
+    assert!(psel.is_active());
+
+    // Seamless Tile Mode wrap-around stroke across left/right boundary!
+    let mut tile_layer = crate::engine::Layer::new("Tile", 64, 64);
+    let tile_sel = Selection::new(64, 64);
+    brushes::stroke_layer_segment(&mut tile_layer, &tile_sel, [1.0, 32.0], [1.0, 32.0], ColorRgba::TPX_EMERALD, sctx);
+    assert!(tile_layer.surface.get_pixel(63, 32)[3] > 0, "Seamless tile stroke must wrap from x=1 to x=63!");
+
+    // Quick Mask paint + Color Range selection
+    let mut qsel = Selection::new(64, 64);
+    brushes::stroke_quick_mask_segment(&mut qsel, [20.0, 20.0], [40.0, 20.0], 255, sctx);
+    qsel.recompute_cache();
+    assert!(qsel.contains(30, 20));
+
+    let mut cr_sel = Selection::new(96, 96);
+    cr_sel.select_color_range(&layer.surface, [73, 236, 193], 45.0, false, SelectionCombineMode::Replace);
+    assert!(cr_sel.is_active());
+
+    // Mesh Warp 4x4 grid
+    let src_box = Surface::filled(48, 48, ColorRgba::TPX_EMERALD);
+    let mut mw = MeshWarp::new(src_box, IntRect::new(20, 20, 48, 48), Surface::new(96, 96), 0, 4);
+    mw.pts[5] = [42.0, 28.0];
+    mw.pts[10] = [56.0, 58.0];
+    let mut warped = Surface::new(96, 96);
+    mw.render_into(&mut warped);
+    assert!(warped.data.iter().skip(3).step_by(4).any(|&a| a > 0));
+}
+
+#[test]
+fn test_v030_animation_studio_onion_skin_gif_spritesheet_and_timelapse() {
+    let mut doc = Document::new_blank("AnimTest", 64, 64, ColorRgba::WHITE);
+    doc.active_layer_mut().surface.set_pixel(10, 32, [255, 0, 0, 255]);
+    doc.push_history("Frame 1 dot");
+
+    doc.add_blank_frame();
+    doc.active_layer_mut().surface.set_pixel(32, 32, [0, 200, 80, 255]);
+    doc.push_history("Frame 2 dot");
+
+    doc.duplicate_frame();
+    doc.active_layer_mut().surface.set_pixel(50, 32, [0, 100, 255, 255]);
+    doc.push_history("Frame 3 dot");
+
+    assert_eq!(doc.animation.frames.len(), 3);
+    assert!(doc.timelapse.len() >= 3);
+
+    // Onion skin blending
+    doc.animation.onion_skin = true;
+    doc.switch_frame(1);
+    doc.mark_dirty_all();
+    doc.update_composite();
+    assert!(doc.onion_composite.is_some());
+
+    // Playback stepping
+    doc.animation.playing = true;
+    doc.animation.fps = 20.0;
+    assert!(doc.step_animation(0.06));
+    assert_eq!(doc.animation.current_frame, 2);
+
+    // Export Animated GIF, Sprite Sheet PNG, PNG Sequence, and Timelapse GIF!
+    let tmp = std::env::temp_dir();
+    let gif_path = tmp.join("paintit_v030_anim.gif");
+    let sheet_path = tmp.join("paintit_v030_sheet.png");
+    let tl_path = tmp.join("paintit_v030_timelapse.gif");
+    let seq_dir = tmp.join("paintit_v030_seq");
+
+    let gif_bytes = doc.animation.export_gif(&gif_path, doc.width, doc.height).expect("export anim gif");
+    assert!(gif_bytes > 100);
+    let (sw, sh) = doc.animation.export_spritesheet(&sheet_path, doc.width, doc.height, 2, 4).expect("export spritesheet");
+    assert_eq!((sw, sh), (64 * 2 + 4, 64 * 2 + 4));
+    let seq_count = doc.animation.export_png_sequence(&seq_dir, doc.width, doc.height).expect("export png seq");
+    assert_eq!(seq_count, 3);
+    let tl_bytes = doc.timelapse.export_gif(&tl_path, 8.0).expect("export timelapse gif");
+    assert!(tl_bytes > 100);
+
+    let _ = std::fs::remove_file(&gif_path);
+    let _ = std::fs::remove_file(&sheet_path);
+    let _ = std::fs::remove_file(&tl_path);
+    let _ = std::fs::remove_dir_all(&seq_dir);
 }

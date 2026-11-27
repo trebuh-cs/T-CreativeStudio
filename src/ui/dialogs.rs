@@ -1,8 +1,8 @@
-use egui::{pos2, vec2, Color32, ComboBox, Pos2, RichText, Sense, Shape, Stroke, Ui, Window};
+use egui::{pos2, vec2, Color32, ColorImage, ComboBox, Pos2, RichText, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Window};
 
 use crate::app::{AppAction, PaintItApp};
-use crate::effects::{adjustments, CurveChannel, EffectConfig};
-use crate::engine::{BlendMode, ColorRgba, Compositor, FloatingOverlay, LayerStyle, ResampleMethod, Selection, Surface};
+use crate::effects::{adjustments, CurveChannel, DitherMode, EffectConfig};
+use crate::engine::{BlendMode, ColorRgba, Compositor, FloatingOverlay, LayerKind, LayerStyle, ResampleMethod, Selection, SelectionCombineMode, Surface};
 use crate::io::{self, ExportFormat};
 
 use super::{TPX_EMERALD, TPX_MINT};
@@ -86,16 +86,44 @@ pub struct ExportDialog {
 }
 
 /// Feature #12: Live-Preview Adjustments & Effects Dialog with Split-Screen Before/After!
+/// Also supports live non-destructive editing of `LayerKind::Adjustment` layers!
 #[derive(Clone)]
 pub struct EffectDialogState {
     pub config: EffectConfig,
     pub initial_config: EffectConfig,
     pub source_surface: Surface,
     pub target_layer_index: usize,
+    pub editing_adjustment_layer: bool,
     pub histogram: [f32; 256],
     pub split_preview: bool,
     pub split_ratio: f32,
     pub dirty_preview: bool,
+}
+
+/// Feature #10: Color Range Selection Dialog!
+#[derive(Clone)]
+pub struct ColorRangeDialog {
+    pub target_color: ColorRgba,
+    pub fuzziness: f32,
+    pub invert: bool,
+    pub orig_selection: Selection,
+    pub dirty: bool,
+}
+
+/// Feature #13: Timelapse Speedpaint Player & GIF Export Dialog!
+pub struct TimelapseDialog {
+    pub frame_idx: usize,
+    pub playing: bool,
+    pub fps: f32,
+    pub accum: f64,
+    pub preview_tex: Option<(usize, TextureHandle, String)>,
+}
+
+/// Feature #11: Game Sprite Sheet PNG Export Dialog!
+#[derive(Clone)]
+pub struct SpriteSheetDialog {
+    pub columns: u32,
+    pub padding: u32,
 }
 
 #[derive(Clone)]
@@ -111,7 +139,10 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut V
     render_layer_props_dialog(ctx, app);
     render_layer_styles_dialog(ctx, app);
     render_refine_selection_dialog(ctx, app);
+    render_color_range_dialog(ctx, app);
     render_export_dialog(ctx, app);
+    render_timelapse_dialog(ctx, app);
+    render_spritesheet_dialog(ctx, app);
     render_effect_dialog(ctx, app);
     render_jpeg_dialog(ctx, app);
     render_about_dialog(ctx, app);
@@ -836,18 +867,38 @@ fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         let pri = app.primary_color;
         let sec = app.secondary_color;
         if let Some(doc) = app.active_doc_mut() {
-            let preview = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
-            let split_x = if dlg.split_preview {
-                Some(doc.width as f32 * dlg.split_ratio)
+            if dlg.editing_adjustment_layer {
+                if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
+                    layer.kind = LayerKind::Adjustment(dlg.config.clone());
+                    layer.mark_modified();
+                }
+                if dlg.split_preview {
+                    let empty_sel = Selection::new(dlg.source_surface.width, dlg.source_surface.height);
+                    let preview = dlg.config.apply(&dlg.source_surface, &empty_sel, pri, sec);
+                    doc.set_overlay(Some(FloatingOverlay {
+                        target_layer_index: dlg.target_layer_index,
+                        replace_layer: true,
+                        surface: preview,
+                        split_x: Some(doc.width as f32 * dlg.split_ratio),
+                    }));
+                } else {
+                    doc.set_overlay(None);
+                    doc.mark_dirty_all();
+                }
             } else {
-                None
-            };
-            doc.set_overlay(Some(FloatingOverlay {
-                target_layer_index: dlg.target_layer_index,
-                replace_layer: true,
-                surface: preview,
-                split_x,
-            }));
+                let preview = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
+                let split_x = if dlg.split_preview {
+                    Some(doc.width as f32 * dlg.split_ratio)
+                } else {
+                    None
+                };
+                doc.set_overlay(Some(FloatingOverlay {
+                    target_layer_index: dlg.target_layer_index,
+                    replace_layer: true,
+                    surface: preview,
+                    split_x,
+                }));
+            }
         }
         dlg.dirty_preview = false;
     }
@@ -858,18 +909,36 @@ fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         let eff_name = dlg.config.name();
         app.last_effect = Some(dlg.config.clone());
         if let Some(doc) = app.active_doc_mut() {
-            let final_surf = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
-            if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
-                layer.surface = final_surf;
-                layer.rasterize();
-                layer.mark_modified();
+            if dlg.editing_adjustment_layer {
+                if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
+                    layer.kind = LayerKind::Adjustment(dlg.config.clone());
+                    layer.name = format!("Adj: {eff_name}");
+                    layer.mark_modified();
+                }
+                doc.set_overlay(None);
+                doc.mark_dirty_all();
+                doc.push_history(format!("Edit Adjustment: {eff_name}"));
+            } else {
+                let final_surf = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
+                if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
+                    layer.surface = final_surf;
+                    layer.rasterize();
+                    layer.mark_modified();
+                }
+                doc.set_overlay(None);
+                doc.push_history(eff_name);
             }
-            doc.set_overlay(None);
-            doc.push_history(eff_name);
         }
         app.effect_dialog = None;
     } else if cancel || !open {
         if let Some(doc) = app.active_doc_mut() {
+            if dlg.editing_adjustment_layer {
+                if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
+                    layer.kind = LayerKind::Adjustment(dlg.initial_config);
+                    layer.mark_modified();
+                }
+                doc.mark_dirty_all();
+            }
             doc.set_overlay(None);
         }
         app.effect_dialog = None;
@@ -1108,6 +1177,148 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
             c |= ui.add(egui::Slider::new(tolerance, 2.0..=75.0).text("Tolerance %")).changed();
             c |= ui.add(egui::Slider::new(edge_softness, 0.0..=6.0).text("Edge Softness")).changed();
         }
+        EffectConfig::ColorBalance { shadows, midtones, highlights } => {
+            ui.label(RichText::new("Shadows (Cyan-Red / Mag-Green / Yel-Blue)").size(11.0).strong());
+            c |= ui.add(egui::Slider::new(&mut shadows[0], -100.0..=100.0).text("S-Red")).changed();
+            c |= ui.add(egui::Slider::new(&mut shadows[1], -100.0..=100.0).text("S-Green")).changed();
+            c |= ui.add(egui::Slider::new(&mut shadows[2], -100.0..=100.0).text("S-Blue")).changed();
+            ui.label(RichText::new("Midtones").size(11.0).strong());
+            c |= ui.add(egui::Slider::new(&mut midtones[0], -100.0..=100.0).text("M-Red")).changed();
+            c |= ui.add(egui::Slider::new(&mut midtones[1], -100.0..=100.0).text("M-Green")).changed();
+            c |= ui.add(egui::Slider::new(&mut midtones[2], -100.0..=100.0).text("M-Blue")).changed();
+            ui.label(RichText::new("Highlights").size(11.0).strong());
+            c |= ui.add(egui::Slider::new(&mut highlights[0], -100.0..=100.0).text("H-Red")).changed();
+            c |= ui.add(egui::Slider::new(&mut highlights[1], -100.0..=100.0).text("H-Green")).changed();
+            c |= ui.add(egui::Slider::new(&mut highlights[2], -100.0..=100.0).text("H-Blue")).changed();
+        }
+        EffectConfig::ShadowsHighlights { shadows_lift, highlights_recover } => {
+            c |= ui.add(egui::Slider::new(shadows_lift, -100.0..=100.0).text("Shadows Lift")).changed();
+            c |= ui.add(egui::Slider::new(highlights_recover, -100.0..=100.0).text("Highlights Recover")).changed();
+        }
+        EffectConfig::SelectiveColor { target_hue, hue_shift, sat_shift, light_shift } => {
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, h) in [("Red", 0.0), ("Yel", 60.0), ("Grn", 120.0), ("Cyn", 180.0), ("Blu", 240.0), ("Mag", 300.0)] {
+                    if ui.small_button(lbl).clicked() {
+                        *target_hue = h;
+                        c = true;
+                    }
+                }
+            });
+            c |= ui.add(egui::Slider::new(target_hue, 0.0..=360.0).suffix("°").text("Target Hue")).changed();
+            c |= ui.add(egui::Slider::new(hue_shift, -180.0..=180.0).suffix("°").text("Hue Shift")).changed();
+            c |= ui.add(egui::Slider::new(sat_shift, -100.0..=100.0).suffix("%").text("Sat Shift")).changed();
+            c |= ui.add(egui::Slider::new(light_shift, -100.0..=100.0).text("Light Shift")).changed();
+        }
+        EffectConfig::GradientMap { dark, mid, light } => {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("TPX Cyber").clicked() {
+                    *dark = ColorRgba::from_rgb(14, 18, 36);
+                    *mid = ColorRgba::TPX_EMERALD;
+                    *light = ColorRgba::from_rgb(240, 255, 245);
+                    c = true;
+                }
+                if ui.small_button("Sunset").clicked() {
+                    *dark = ColorRgba::from_rgb(28, 12, 58);
+                    *mid = ColorRgba::from_rgb(235, 72, 108);
+                    *light = ColorRgba::from_rgb(255, 224, 130);
+                    c = true;
+                }
+                if ui.small_button("Thermal").clicked() {
+                    *dark = ColorRgba::from_rgb(12, 14, 92);
+                    *mid = ColorRgba::from_rgb(220, 40, 60);
+                    *light = ColorRgba::from_rgb(255, 248, 140);
+                    c = true;
+                }
+            });
+            c |= color_rgb_picker(ui, "Shadows:", dark);
+            c |= color_rgb_picker(ui, "Midtones:", mid);
+            c |= color_rgb_picker(ui, "Highlights:", light);
+        }
+        EffectConfig::BlackAndWhite | EffectConfig::InvertColors | EffectConfig::Sepia => {
+            ui.label(RichText::new("Non-destructive preset adjustment (adjust opacity or blend mode in Layers!).").weak());
+        }
+        EffectConfig::CinematicBloom { threshold, intensity, anamorphic_streak } => {
+            c |= ui.add(egui::Slider::new(threshold, 50.0..=245.0).text("Bright Threshold")).changed();
+            c |= ui.add(egui::Slider::new(intensity, 0.0..=2.5).text("Glow Intensity")).changed();
+            c |= ui.add(egui::Slider::new(anamorphic_streak, 0.0..=60.0).suffix(" px").text("Anamorphic Streak")).changed();
+        }
+        EffectConfig::VintageFilm { grain, fade, warmth, seed } => {
+            c |= ui.add(egui::Slider::new(grain, 0.0..=80.0).text("35mm Grain")).changed();
+            c |= ui.add(egui::Slider::new(fade, 0.0..=0.6).text("Matte Black Fade")).changed();
+            c |= ui.add(egui::Slider::new(warmth, -0.5..=0.8).text("Color Warmth")).changed();
+            if ui.button("Reseed Grain").clicked() {
+                *seed = seed.wrapping_add(73);
+                c = true;
+            }
+        }
+        EffectConfig::ChromaticAberration { strength, radial } => {
+            c |= ui.add(egui::Slider::new(strength, 0.0..=40.0).suffix(" px").text("RGB Shift")).changed();
+            c |= ui.checkbox(radial, "Radial Lens Fringe (stronger at edges)").changed();
+        }
+        EffectConfig::GlitchVhs { intensity, slice_count, rgb_shift, seed } => {
+            c |= ui.add(egui::Slider::new(intensity, 0.05..=1.0).text("Intensity")).changed();
+            c |= ui.add(egui::Slider::new(slice_count, 2..=60).text("Glitch Slices")).changed();
+            c |= ui.add(egui::Slider::new(rgb_shift, 0.0..=30.0).suffix(" px").text("RGB Split")).changed();
+            if ui.button("Randomize Glitch").clicked() {
+                *seed = seed.wrapping_add(509);
+                c = true;
+            }
+        }
+        EffectConfig::ComicHalftone { dot_size, angle, color_mode } => {
+            c |= ui.add(egui::Slider::new(dot_size, 3.0..=28.0).suffix(" px").text("Dot Size")).changed();
+            c |= ui.add(egui::Slider::new(angle, 0.0..=90.0).suffix("°").text("Screen Angle")).changed();
+            c |= ui.checkbox(color_mode, "Color Pop-Art (off = B&W Newspaper)").changed();
+        }
+        EffectConfig::CrtScanlines { line_spacing, darkness, curvature } => {
+            c |= ui.add(egui::Slider::new(line_spacing, 2..=10).suffix(" px").text("Line Spacing")).changed();
+            c |= ui.add(egui::Slider::new(darkness, 0.05..=0.95).text("Scanline Darkness")).changed();
+            c |= ui.add(egui::Slider::new(curvature, 0.0..=0.6).text("CRT Barrel Curvature")).changed();
+        }
+        EffectConfig::RetroDither { levels, mode } => {
+            c |= ui.add(egui::Slider::new(levels, 2..=16).text("Palette Levels/Ch")).changed();
+            ui.horizontal(|ui| {
+                ui.label("Algorithm:");
+                c |= ui.selectable_value(mode, DitherMode::Bayer4x4, "Bayer 4x4 Ordered").changed();
+                c |= ui.selectable_value(mode, DitherMode::FloydSteinberg, "Floyd-Steinberg").changed();
+            });
+        }
+        EffectConfig::Duotone { shadow, highlight, contrast } => {
+            c |= color_rgb_picker(ui, "Shadow Color:", shadow);
+            c |= color_rgb_picker(ui, "Highlight Color:", highlight);
+            c |= ui.add(egui::Slider::new(contrast, 0.4..=2.5).text("Contrast")).changed();
+        }
+        EffectConfig::PixelSort { low_thresh, high_thresh, vertical } => {
+            c |= ui.add(egui::Slider::new(low_thresh, 0.0..=0.95).text("Low Luminance")).changed();
+            c |= ui.add(egui::Slider::new(high_thresh, 0.05..=1.0).text("High Luminance")).changed();
+            if *low_thresh >= *high_thresh {
+                *high_thresh = (*low_thresh + 0.05).min(1.0);
+            }
+            c |= ui.checkbox(vertical, "Sort Vertically (Columns)").changed();
+        }
+        EffectConfig::Kuwahara { radius } => {
+            c |= ui.add(egui::Slider::new(radius, 2..=9).text("Brush Radius")).changed();
+        }
+        EffectConfig::StainedGlass { cell_size, border_width, seed } => {
+            c |= ui.add(egui::Slider::new(cell_size, 8..=96).suffix(" px").text("Cell Size")).changed();
+            c |= ui.add(egui::Slider::new(border_width, 0.0..=6.0).text("Lead Border")).changed();
+            if ui.button("Shuffle Cells").clicked() {
+                *seed = seed.wrapping_add(199);
+                c = true;
+            }
+        }
+        EffectConfig::AsciiMatrix { cell_size, green_matrix } => {
+            c |= ui.add(egui::Slider::new(cell_size, 4..=24).suffix(" px").text("Block Size")).changed();
+            c |= ui.checkbox(green_matrix, "Phosphor Green Matrix Mode").changed();
+        }
+        EffectConfig::Kaleidoscope { segments, rotation } => {
+            c |= ui.add(egui::Slider::new(segments, 3..=24).text("Mirror Slices")).changed();
+            c |= ui.add(egui::Slider::new(rotation, 0.0..=360.0).suffix("°").text("Rotation")).changed();
+        }
+        EffectConfig::WaveRipple { amplitude, wavelength, phase } => {
+            c |= ui.add(egui::Slider::new(amplitude, 0.0..=60.0).suffix(" px").text("Amplitude")).changed();
+            c |= ui.add(egui::Slider::new(wavelength, 8.0..=200.0).suffix(" px").text("Wavelength")).changed();
+            c |= ui.add(egui::Slider::new(phase, 0.0..=6.28).text("Wave Phase")).changed();
+        }
     }
     c
 }
@@ -1165,6 +1376,276 @@ fn render_jpeg_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
     }
 }
 
+fn render_color_range_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.color_range_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut ok = false;
+    let mut cancel = false;
+
+    Window::new("Color Range Selection")
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(pos2(320.0, 140.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(275.0);
+            if color_rgb_picker(ui, "Target Color:", &mut dlg.target_color) {
+                dlg.dirty = true;
+            }
+            if ui.small_button("Use Primary Color").clicked() {
+                dlg.target_color = app.primary_color;
+                dlg.dirty = true;
+            }
+            if ui.add(egui::Slider::new(&mut dlg.fuzziness, 1.0..=180.0).text("Fuzziness")).changed() {
+                dlg.dirty = true;
+            }
+            if ui.checkbox(&mut dlg.invert, "Invert Range").changed() {
+                dlg.dirty = true;
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Select").strong().color(TPX_EMERALD)).clicked() {
+                    ok = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if dlg.dirty {
+        if let Some(doc) = app.active_doc_mut() {
+            let src = doc.composite.clone();
+            doc.selection.select_color_range(
+                &src,
+                [dlg.target_color.r, dlg.target_color.g, dlg.target_color.b],
+                dlg.fuzziness,
+                dlg.invert,
+                SelectionCombineMode::Replace,
+            );
+        }
+        dlg.dirty = false;
+    }
+
+    if ok {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.push_history("Color Range Selection");
+        }
+        app.color_range_dialog = None;
+    } else if cancel || !open {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.selection = dlg.orig_selection;
+        }
+        app.color_range_dialog = None;
+    } else {
+        app.color_range_dialog = Some(dlg);
+    }
+}
+
+fn render_timelapse_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    if app.timelapse_dialog.is_none() {
+        return;
+    }
+    let frame_count = app.active_doc().map(|d| d.timelapse.len()).unwrap_or(0);
+    let dt = ctx.input(|i| i.unstable_dt as f64).clamp(0.001, 0.1);
+    let mut open = true;
+    let mut do_export_gif = false;
+    let mut do_clear = false;
+    let mut fps_export = 10.0f32;
+
+    if let Some(dlg) = &mut app.timelapse_dialog {
+        if frame_count > 0 {
+            dlg.frame_idx = dlg.frame_idx.min(frame_count - 1);
+            if dlg.playing && frame_count > 1 {
+                dlg.accum += dt;
+                let step = 1.0 / dlg.fps.clamp(1.0, 30.0) as f64;
+                if dlg.accum >= step {
+                    dlg.accum -= step;
+                    dlg.frame_idx = (dlg.frame_idx + 1) % frame_count;
+                }
+                ctx.request_repaint();
+            }
+            let need_decode = dlg
+                .preview_tex
+                .as_ref()
+                .map(|(idx, _, _)| *idx != dlg.frame_idx)
+                .unwrap_or(true);
+            if need_decode {
+                if let Some(doc) = app.documents.get(app.active_doc_idx) {
+                    if let Some((surf, lbl)) = doc.timelapse.decode_frame(dlg.frame_idx) {
+                        let ci = ColorImage::from_rgba_unmultiplied(
+                            [surf.width as usize, surf.height as usize],
+                            &surf.data,
+                        );
+                        let tex = ctx.load_texture("timelapse_preview", ci, TextureOptions::LINEAR);
+                        dlg.preview_tex = Some((dlg.frame_idx, tex, lbl.to_string()));
+                    }
+                }
+            }
+        }
+        fps_export = dlg.fps;
+
+        Window::new("Timelapse Speedpaint Player & Export")
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(520.0, 440.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut doc.timelapse.enabled, "Auto-Record Edits in Background");
+                        ui.separator();
+                        ui.label(RichText::new(format!("Recorded Steps: {frame_count}")).color(TPX_MINT));
+                    });
+                }
+                ui.separator();
+
+                if frame_count == 0 {
+                    ui.label("No timelapse frames recorded yet — draw a few strokes first!");
+                } else {
+                    if let Some((_, tex, lbl)) = &dlg.preview_tex {
+                        ui.label(RichText::new(format!("Step {}/{frame_count}: {lbl}", dlg.frame_idx + 1)).strong());
+                        let avail = vec2(ui.available_width().max(240.0), 270.0);
+                        let (prect, _) = ui.allocate_exact_size(avail, Sense::hover());
+                        super::draw_checkerboard(ui.painter(), prect, 8.0);
+                        let sz = tex.size_vec2();
+                        let scale = (prect.width() / sz.x.max(1.0)).min(prect.height() / sz.y.max(1.0));
+                        let img_r = egui::Rect::from_center_size(prect.center(), sz * scale);
+                        ui.painter().image(
+                            tex.id(),
+                            img_r,
+                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+
+                    let max_idx = frame_count.saturating_sub(1);
+                    ui.add(egui::Slider::new(&mut dlg.frame_idx, 0..=max_idx).text("Timeline"));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new(if dlg.playing { "Pause" } else { "Play" }).strong().color(TPX_EMERALD))
+                            .clicked()
+                        {
+                            dlg.playing = !dlg.playing;
+                        }
+                        ui.add(egui::Slider::new(&mut dlg.fps, 2.0..=30.0).text("Speed FPS"));
+                    });
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            frame_count > 0,
+                            egui::Button::new(RichText::new("Export Speedpaint GIF...").strong().color(TPX_EMERALD)),
+                        )
+                        .clicked()
+                    {
+                        do_export_gif = true;
+                    }
+                    if ui.add_enabled(frame_count > 0, egui::Button::new("Clear Recording")).clicked() {
+                        do_clear = true;
+                    }
+                });
+            });
+    }
+
+    if do_clear {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.timelapse.clear();
+        }
+        if let Some(dlg) = &mut app.timelapse_dialog {
+            dlg.frame_idx = 0;
+            dlg.playing = false;
+            dlg.preview_tex = None;
+        }
+    }
+    if do_export_gif {
+        let default_name = app
+            .active_doc()
+            .map(|d| format!("{}_timelapse.gif", d.title.split('.').next().unwrap_or("PaintIt")))
+            .unwrap_or_else(|| "timelapse.gif".to_string());
+        if let Some(path) = io::pick_save_gif(&default_name) {
+            let res = app.active_doc().map(|d| d.timelapse.export_gif(&path, fps_export));
+            match res {
+                Some(Ok(bytes)) => app.set_toast(format!("Exported Timelapse GIF ({:.1} KB)!", bytes as f64 / 1024.0)),
+                Some(Err(e)) => app.set_toast(format!("Timelapse GIF failed: {e}")),
+                None => {}
+            }
+        }
+    }
+    if !open {
+        app.timelapse_dialog = None;
+    }
+}
+
+fn render_spritesheet_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.spritesheet_dialog.clone() else {
+        return;
+    };
+    let Some((doc_w, doc_h, n_frames, title)) = app
+        .active_doc()
+        .map(|d| (d.width, d.height, d.animation.frames.len() as u32, d.title.clone()))
+    else {
+        app.spritesheet_dialog = None;
+        return;
+    };
+    let mut open = true;
+    let mut do_export = false;
+    let mut cancel = false;
+
+    let cols = dlg.columns.clamp(1, n_frames.max(1));
+    let rows = n_frames.max(1).div_ceil(cols);
+    let sheet_w = cols * doc_w + dlg.padding * cols.saturating_sub(1);
+    let sheet_h = rows * doc_h + dlg.padding * rows.saturating_sub(1);
+
+    Window::new("Export Game Sprite Sheet PNG")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(290.0);
+            ui.label(RichText::new(format!("Animation Frames: {n_frames}")).strong().color(TPX_MINT));
+            ui.add(egui::Slider::new(&mut dlg.columns, 1..=n_frames.max(1)).text("Columns"));
+            ui.add(egui::Slider::new(&mut dlg.padding, 0..=64).suffix(" px").text("Padding"));
+            ui.separator();
+            ui.label(RichText::new(format!("Layout: {cols} cols x {rows} rows")).monospace());
+            ui.label(RichText::new(format!("Output PNG: {sheet_w} x {sheet_h} px")).strong().color(TPX_EMERALD));
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Export PNG...").strong().color(TPX_EMERALD)).clicked() {
+                    do_export = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if do_export {
+        let default_name = format!("{}_spritesheet.png", title.split('.').next().unwrap_or("sprite"));
+        if let Some(path) = io::pick_save_png(&default_name, "Export Sprite Sheet PNG — PaintIt") {
+            let res = app.active_doc().map(|d| {
+                d.animation
+                    .export_spritesheet(&path, d.width, d.height, dlg.columns, dlg.padding)
+            });
+            match res {
+                Some(Ok((sw, sh))) => app.set_toast(format!("Exported Sprite Sheet ({sw}x{sh} px)!")),
+                Some(Err(e)) => app.set_toast(format!("Sprite Sheet export failed: {e}")),
+                None => {}
+            }
+        }
+        app.spritesheet_dialog = None;
+    } else if cancel || !open {
+        app.spritesheet_dialog = None;
+    } else {
+        app.spritesheet_dialog = Some(dlg);
+    }
+}
+
 fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
     if !app.show_about_dialog {
         return;
@@ -1181,19 +1662,19 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
                     ui.image((tex.id(), vec2(106.0, 106.0)));
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("PaintIt v0.2.0").size(22.0).strong().color(TPX_EMERALD));
-                ui.label(RichText::new("Powered by TPX · Native Rust Studio Engine").color(TPX_MINT));
+                ui.label(RichText::new("PaintIt v0.3.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("Powered by TPX · Native Rust Studio & Animation Engine").color(TPX_MINT));
                 ui.add_space(6.0);
-                ui.label("26+ Sketching/Painting/Eraser Brushes · Stabilizer & Symmetry");
-                ui.label("Layer Masks, Clipping, Styles (fx), Groups & Editable Text/Shape Layers");
-                ui.label("Healing, Content-Aware Remove, Liquify, Smudge, Dodge/Burn & Perspective");
-                ui.label("PSD/SVG/PIT Support · Smart Export · Split-Screen Before/After");
+                ui.label("Animation Studio (Multi-Layer Frames, Onion Skinning, GIF & Sprite Sheets)");
+                ui.label("Alternate History (Git-Style Branching Undo Tree & Timeline Graph)");
+                ui.label("26+ Brushes · Vector Pen · 3x3/4x4 Mesh Warp · Seamless 3x3 Tile Mode");
+                ui.label("Non-Destructive Adjustment Layers · 14 Stylized Pro Effects · Timelapse");
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("Key Shortcuts").strong());
-                ui.label("B: Brush · E: Eraser · P: Pixel · J: Heal/Inpaint · U: Smudge · Q: Liquify");
-                ui.label("W: Dodge/Burn · N: Blur/Sharpen · V: Perspective · S/M/O: Select/Move/Shapes");
-                ui.label("F4: Props · F5-F9: Tools/History/Layers/Colors/Brushes · [ / ]: Size");
+                ui.label("B: Brush · E: Eraser · A: Vector Pen · D: Mesh Warp · V: Perspective");
+                ui.label("Shift+Q: Quick Mask · F10: Navigator/Ref · F11: Animation Studio");
+                ui.label("F5-F9: Tools/History/Layers/Colors/Brushes · [ / ]: Size");
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {
                     app.show_about_dialog = false;

@@ -319,3 +319,167 @@ pub fn compute_luminance_histogram(src: &Surface) -> [f32; 256] {
     }
     out
 }
+
+/// Feature #5: Gradient Map — remaps pixel luminance through a 3-stop gradient (dark -> mid -> light)!
+pub fn gradient_map(
+    src: &Surface,
+    selection: &Selection,
+    dark: ColorRgba,
+    mid: ColorRgba,
+    light: ColorRgba,
+) -> Surface {
+    let mut lut = [[0u8; 3]; 256];
+    for v in 0..256 {
+        let t = v as f32 / 255.0;
+        let (a, b, u) = if t < 0.5 {
+            (dark, mid, t * 2.0)
+        } else {
+            (mid, light, (t - 0.5) * 2.0)
+        };
+        let inv = 1.0 - u;
+        lut[v] = [
+            (a.r as f32 * inv + b.r as f32 * u).round() as u8,
+            (a.g as f32 * inv + b.g as f32 * u).round() as u8,
+            (a.b as f32 * inv + b.b as f32 * u).round() as u8,
+        ];
+    }
+    map_pixels(src, selection, |px| {
+        let l = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
+            .round()
+            .clamp(0.0, 255.0) as usize;
+        let c = lut[l];
+        [c[0], c[1], c[2], px[3]]
+    })
+}
+
+/// Feature #7: Pro Color Balance (independent RGB shifts for Shadows, Midtones, and Highlights)!
+#[allow(clippy::too_many_arguments)]
+pub fn color_balance(
+    src: &Surface,
+    selection: &Selection,
+    shadows_rgb: [f32; 3],
+    midtones_rgb: [f32; 3],
+    highlights_rgb: [f32; 3],
+) -> Surface {
+    map_pixels(src, selection, |px| {
+        if px[3] == 0 {
+            return px;
+        }
+        let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+        let w_sh = (1.0 - (lum * 2.0)).clamp(0.0, 1.0);
+        let w_hi = ((lum - 0.5) * 2.0).clamp(0.0, 1.0);
+        let w_mid = (1.0 - (lum - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+
+        let dr = (shadows_rgb[0] * w_sh + midtones_rgb[0] * w_mid + highlights_rgb[0] * w_hi) * 1.25;
+        let dg = (shadows_rgb[1] * w_sh + midtones_rgb[1] * w_mid + highlights_rgb[1] * w_hi) * 1.25;
+        let db = (shadows_rgb[2] * w_sh + midtones_rgb[2] * w_mid + highlights_rgb[2] * w_hi) * 1.25;
+
+        [
+            (px[0] as f32 + dr).round().clamp(0.0, 255.0) as u8,
+            (px[1] as f32 + dg).round().clamp(0.0, 255.0) as u8,
+            (px[2] as f32 + db).round().clamp(0.0, 255.0) as u8,
+            px[3],
+        ]
+    })
+}
+
+/// Feature #7: Shadows / Highlights tonal recovery!
+pub fn shadows_highlights(
+    src: &Surface,
+    selection: &Selection,
+    shadows_lift: f32,       // -100..100
+    highlights_recover: f32, // -100..100
+) -> Surface {
+    let sh = shadows_lift / 100.0;
+    let hi = highlights_recover / 100.0;
+    map_pixels(src, selection, |px| {
+        if px[3] == 0 {
+            return px;
+        }
+        let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+        let w_sh = (1.0 - lum).powi(2);
+        let w_hi = lum.powi(2);
+        let delta = (sh * w_sh - hi * w_hi) * 95.0;
+        [
+            (px[0] as f32 + delta).round().clamp(0.0, 255.0) as u8,
+            (px[1] as f32 + delta).round().clamp(0.0, 255.0) as u8,
+            (px[2] as f32 + delta).round().clamp(0.0, 255.0) as u8,
+            px[3],
+        ]
+    })
+}
+
+/// Feature #7: Selective Color (shift Hue/Sat/Light ONLY for pixels matching a target hue band!)
+pub fn selective_color(
+    src: &Surface,
+    selection: &Selection,
+    target_hue_deg: f32, // 0=Red, 60=Yellow, 120=Green, 180=Cyan, 240=Blue, 300=Magenta
+    hue_shift: f32,
+    sat_shift: f32,
+    light_shift: f32,
+) -> Surface {
+    let s_delta = sat_shift / 100.0;
+    let l_delta = light_shift / 100.0;
+    map_pixels(src, selection, |px| {
+        if px[3] == 0 {
+            return px;
+        }
+        let (h, s, l) = ColorRgba::from_array(px).to_hsl();
+        if s < 0.08 {
+            return px;
+        }
+        let mut dh = (h - target_hue_deg).abs();
+        if dh > 180.0 {
+            dh = 360.0 - dh;
+        }
+        if dh >= 48.0 {
+            return px;
+        }
+        let w = (1.0 - dh / 48.0).clamp(0.0, 1.0);
+        let nh = (h + hue_shift * w).rem_euclid(360.0);
+        let ns = (s + s_delta * w).clamp(0.0, 1.0);
+        let nl = (l + l_delta * 0.5 * w).clamp(0.0, 1.0);
+        ColorRgba::from_hsl(nh, ns, nl, px[3]).to_array()
+    })
+}
+
+/// Feature #5: Extract top N dominant signature colors from any Surface using fast quantized clustering!
+pub fn extract_dominant_palette(src: &Surface, count: usize) -> Vec<ColorRgba> {
+    let mut clusters: Vec<([f32; 3], u32)> = Vec::new();
+    let step = ((src.width * src.height) / 16_000).max(1) as usize;
+
+    for (idx, px) in src.data.chunks_exact(4).enumerate() {
+        if idx % step != 0 || px[3] < 40 {
+            continue;
+        }
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let mut best_i = None;
+        let mut best_d = 38.0f32;
+        for (ci, (c, _)) in clusters.iter().enumerate() {
+            let d = ((c[0] - r).powi(2) + (c[1] - g).powi(2) + (c[2] - b).powi(2)).sqrt();
+            if d < best_d {
+                best_d = d;
+                best_i = Some(ci);
+            }
+        }
+        if let Some(ci) = best_i {
+            let (c, n) = &mut clusters[ci];
+            let nf = *n as f32;
+            c[0] = (c[0] * nf + r) / (nf + 1.0);
+            c[1] = (c[1] * nf + g) / (nf + 1.0);
+            c[2] = (c[2] * nf + b) / (nf + 1.0);
+            *n += 1;
+        } else if clusters.len() < 48 {
+            clusters.push(([r, g, b], 1));
+        }
+    }
+
+    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    clusters
+        .into_iter()
+        .take(count)
+        .map(|(c, _)| ColorRgba::from_rgb(c[0].round() as u8, c[1].round() as u8, c[2].round() as u8))
+        .collect()
+}

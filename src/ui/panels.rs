@@ -6,8 +6,9 @@ use egui::{
 };
 
 use crate::app::{AppAction, PaintItApp};
+use crate::effects::{CurveChannel, EffectConfig};
 use crate::engine::{BlendMode, ColorRgba, LayerKind};
-use crate::tools::{BrushCategory, BrushPreset, ToolId};
+use crate::tools::{BrushCategory, BrushPreset, ColorHarmony, ToolId};
 
 use super::{draw_checkerboard, icons::paint_tool_icon, TPX_EMERALD, TPX_MINT};
 
@@ -40,7 +41,7 @@ pub fn render_side_panels(ctx: &egui::Context, app: &mut PaintItApp, actions: &m
                             }
                         }
                         if app.show_colors_panel {
-                            render_colors_panel(ui, ctx, app);
+                            render_colors_panel(ui, ctx, app, actions);
                         }
                     });
             });
@@ -66,6 +67,9 @@ pub fn render_side_panels(ctx: &egui::Context, app: &mut PaintItApp, actions: &m
                     render_layers_panel(ui, ctx, app, actions);
                 }
             });
+    }
+    if app.show_navigator_panel {
+        render_navigator_reference_window(ctx, app, actions);
     }
 }
 
@@ -350,7 +354,7 @@ fn ensure_color_wheel_texture(ctx: &egui::Context, cache: &mut Option<TextureHan
     tex
 }
 
-fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp) {
+fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Colors").strong().size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -464,8 +468,68 @@ fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp) {
 
     let rad = h * PI / 180.0;
     let marker = Pos2::new(center.x + rad.cos() * s * radius, center.y + rad.sin() * s * radius);
+
+    // Feature #5: Color Harmony markers & connecting lines right on the HSV Wheel!
+    let harmony = app.tool_settings.color_harmony;
+    let harm_offsets = harmony.hue_offsets_deg();
+    let mut harm_colors: Vec<ColorRgba> = Vec::with_capacity(harm_offsets.len());
+    if !harm_offsets.is_empty() {
+        let mut h_pts = Vec::with_capacity(harm_offsets.len() + 1);
+        h_pts.push(marker);
+        for &off in harm_offsets {
+            let hh = (h + off).rem_euclid(360.0);
+            let hrad = hh * PI / 180.0;
+            let hp = Pos2::new(center.x + hrad.cos() * s * radius, center.y + hrad.sin() * s * radius);
+            h_pts.push(hp);
+            harm_colors.push(ColorRgba::from_hsv(hh, s, v, a));
+            ui.painter().line_segment(
+                [center, hp],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+            );
+            ui.painter().circle_filled(hp, 4.0, ColorRgba::from_hsv(hh, s, v, 255).to_egui());
+            ui.painter().circle_stroke(hp, 4.5, Stroke::new(1.3, Color32::WHITE));
+        }
+        if h_pts.len() >= 3 {
+            ui.painter().add(egui::Shape::closed_line(
+                h_pts,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
+            ));
+        }
+    }
+
     ui.painter().circle_stroke(marker, 5.5, Stroke::new(2.0, Color32::BLACK));
     ui.painter().circle_stroke(marker, 4.0, Stroke::new(1.5, Color32::WHITE));
+
+    // Harmony rule selector + clickable harmony swatches
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Harmony:").size(10.5));
+        egui::ComboBox::from_id_salt("color_harmony_combo")
+            .width(105.0)
+            .selected_text(app.tool_settings.color_harmony.name())
+            .show_ui(ui, |ui| {
+                for m in ColorHarmony::ALL {
+                    ui.selectable_value(&mut app.tool_settings.color_harmony, m, m.name());
+                }
+            });
+    });
+    if !harm_colors.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label(RichText::new("Harmonics:").weak().size(10.0));
+            for hc in harm_colors {
+                let (hr, hresp) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::click());
+                ui.painter().rect_filled(hr, 2.5, hc.to_egui_opaque());
+                ui.painter().rect_stroke(hr, 2.5, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Inside);
+                let hresp = hresp.on_hover_text(format!("#{} (LMB=Pri, RMB=Sec)", hc.to_hex()));
+                if hresp.clicked() {
+                    app.primary_color = ColorRgba::new(hc.r, hc.g, hc.b, app.primary_color.a);
+                }
+                if hresp.secondary_clicked() {
+                    app.secondary_color = ColorRgba::new(hc.r, hc.g, hc.b, app.secondary_color.a);
+                }
+            }
+        });
+    }
 
     ui.add_space(3.0);
     let mut v_pct = (v * 100.0).round() as u32;
@@ -515,7 +579,18 @@ fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp) {
     }
 
     ui.add_space(4.0);
-    ui.label(RichText::new("Palette (LMB=Pri, RMB=Sec)").weak().size(10.5));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Palette (LMB=Pri, RMB=Sec)").weak().size(10.5));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Extract")
+                .on_hover_text("Extract 12 dominant colors from the active image into your palette!")
+                .clicked()
+            {
+                actions.push(AppAction::ExtractImagePalette);
+            }
+        });
+    });
     let cols = 8;
     let sw = ((ui.available_width() - 28.0) / cols as f32).clamp(14.0, 22.0);
     egui::Grid::new("palette_grid")
@@ -549,8 +624,25 @@ fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp) {
 fn render_history_panel(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("History").strong().size(13.0));
+        if let Some(doc) = app.active_doc() {
+            let bcount = doc.history.branches.len();
+            if let Some(br) = doc.history.branch_by_id(doc.history.current_branch_id()) {
+                let bcol = Color32::from_rgb(br.color_rgb[0], br.color_rgb[1], br.color_rgb[2]);
+                ui.label(
+                    RichText::new(format!("[{}{}]", br.name, if bcount > 1 { format!(" /{bcount}") } else { String::new() }))
+                        .size(10.0)
+                        .color(bcol),
+                );
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new("F6").weak().size(10.0));
+            if ui
+                .small_button(RichText::new("Timelines...").color(TPX_EMERALD))
+                .on_hover_text("Open Alternate History Version-Control Tree & Settings")
+                .clicked()
+            {
+                actions.push(AppAction::OpenHistoryGraph);
+            }
         });
     });
 
@@ -561,29 +653,38 @@ fn render_history_panel(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<App
 
     let can_undo = doc.history.can_undo();
     let can_redo = doc.history.can_redo();
-    let current = doc.history.current;
-    let items: Vec<String> = doc
+    let current = doc.history.active_line_cursor;
+    let undo_streak = doc.history.undo_streak;
+    let fork_thresh = doc.history_settings.min_undo_for_branch;
+    let items: Vec<(String, bool)> = doc
         .history
-        .entries
+        .active_line
         .iter()
-        .map(|e| e.action_name.clone())
+        .map(|nid| {
+            if let Some(n) = doc.history.nodes.get(nid) {
+                (n.action_name.clone(), n.children.len() > 1)
+            } else {
+                ("Snapshot".to_string(), false)
+            }
+        })
         .collect();
 
-    let list_h = (ui.available_height() - 28.0).max(52.0);
+    let list_h = (ui.available_height() - 32.0).max(52.0);
     egui::ScrollArea::vertical()
         .id_salt("history_list_scroll")
         .max_height(list_h)
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            for (idx, name) in items.iter().enumerate() {
+            for (idx, (name, has_fork)) in items.iter().enumerate() {
                 let is_cur = idx == current;
                 let is_future = idx > current;
+                let fork_mark = if *has_fork { " [Y]" } else { "" };
                 let text = if is_cur {
-                    RichText::new(format!("> {name}")).strong().color(Color32::WHITE)
+                    RichText::new(format!("> {name}{fork_mark}")).strong().color(Color32::WHITE)
                 } else if is_future {
-                    RichText::new(format!("  {name}")).weak()
+                    RichText::new(format!("  {name}{fork_mark}")).weak()
                 } else {
-                    RichText::new(format!("  {name}"))
+                    RichText::new(format!("  {name}{fork_mark}"))
                 };
                 if ui.selectable_label(is_cur, text).clicked() {
                     actions.push(AppAction::JumpHistory(idx));
@@ -597,6 +698,25 @@ fn render_history_panel(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<App
         }
         if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
             actions.push(AppAction::Redo);
+        }
+        if ui
+            .small_button("+Fork")
+            .on_hover_text("Fork a new Alternate Timeline from this state right now")
+            .clicked()
+        {
+            actions.push(AppAction::ForkHistoryBranch(None));
+        }
+        if undo_streak > 0 {
+            let ready = undo_streak >= fork_thresh;
+            ui.label(
+                RichText::new(if ready {
+                    format!("Fork ready ({undo_streak})")
+                } else {
+                    format!("{undo_streak}/{fork_thresh}")
+                })
+                .size(10.0)
+                .color(if ready { TPX_EMERALD } else { Color32::from_gray(155) }),
+            );
         }
     });
 }
@@ -785,7 +905,9 @@ fn render_layers_panel(
                                     }
                                     if resp.double_clicked() {
                                         select_layer = Some(idx);
-                                        if layer.is_smart() {
+                                        if layer.is_adjustment() {
+                                            actions.push(AppAction::EditAdjustmentLayer(idx));
+                                        } else if layer.is_smart() {
                                             edit_smart = Some(idx);
                                         } else {
                                             open_props = true;
@@ -850,7 +972,9 @@ fn render_layers_panel(
                                         }
                                         if name_resp.double_clicked() {
                                             select_layer = Some(idx);
-                                            if layer.is_smart() {
+                                            if layer.is_adjustment() {
+                                                actions.push(AppAction::EditAdjustmentLayer(idx));
+                                            } else if layer.is_smart() {
                                                 edit_smart = Some(idx);
                                             } else {
                                                 open_props = true;
@@ -961,12 +1085,69 @@ fn render_layers_panel(
             actions.push(AppAction::MoveLayerDown);
         }
     });
-    // Row 2: Pro Layer Power-Ups (Styles fx, Mask, Clip, Props)
+    // Row 2: Pro Layer Power-Ups (Styles fx, +Adj, Mask, Clip, Props)
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
         if ui.small_button("fx").on_hover_text("Layer Styles (Drop Shadow, Glow, Stroke, Bevel)").clicked() {
             actions.push(AppAction::OpenLayerStylesDialog);
         }
+        ui.menu_button(RichText::new("+Adj").size(10.5).color(TPX_MINT), |ui| {
+            ui.label(RichText::new("Non-Destructive Adjustment Layer").strong().size(11.0));
+            ui.separator();
+            if ui.button("Brightness / Contrast").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::BrightnessContrast { brightness: 10.0, contrast: 15.0 }));
+                ui.close_menu();
+            }
+            if ui.button("Hue / Saturation").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::HueSaturation { hue: 0.0, saturation: 120.0, lightness: 0.0 }));
+                ui.close_menu();
+            }
+            if ui.button("Curves").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::Curves {
+                    points: vec![[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]],
+                    channel: CurveChannel::Rgb,
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Levels").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::Levels {
+                    in_black: 10, in_white: 245, gamma: 1.0, out_black: 0, out_white: 255,
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Color Balance").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::ColorBalance {
+                    shadows: [0.0; 3], midtones: [8.0, 0.0, -8.0], highlights: [0.0; 3],
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Shadows / Highlights").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::ShadowsHighlights {
+                    shadows_lift: 25.0, highlights_recover: 20.0,
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Gradient Map").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::GradientMap {
+                    dark: ColorRgba::from_rgb(16, 18, 42),
+                    mid: ColorRgba::TPX_EMERALD,
+                    light: ColorRgba::from_rgb(245, 250, 232),
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Black & White").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::BlackAndWhite));
+                ui.close_menu();
+            }
+            if ui.button("Invert Colors").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::InvertColors));
+                ui.close_menu();
+            }
+            if ui.button("Sepia").clicked() {
+                actions.push(AppAction::AddAdjustmentLayer(EffectConfig::Sepia));
+                ui.close_menu();
+            }
+        });
         if active_has_mask {
             if ui.small_button("Mask").on_hover_text("Toggle editing Layer Mask").clicked() {
                 if let Some(doc) = app.active_doc() {
@@ -987,4 +1168,174 @@ fn render_layers_panel(
             actions.push(AppAction::OpenLayerProperties);
         }
     });
+}
+
+/// Feature #3: Floating **Navigator Minimap & Reference Image Window (F10)**!
+/// - Navigator tab: live zoomed-out overview with interactive draggable viewport box!
+/// - Reference tab: load any external reference image, zoom/pan/flip, and click directly to eyedropper colors!
+fn render_navigator_reference_window(
+    ctx: &egui::Context,
+    app: &mut PaintItApp,
+    actions: &mut Vec<AppAction>,
+) {
+    let mut open = app.show_navigator_panel;
+    egui::Window::new("Navigator & Reference (F10)")
+        .id(egui::Id::new("paintit_nav_ref_window"))
+        .open(&mut open)
+        .default_size(vec2(260.0, 290.0))
+        .default_pos(pos2(280.0, 100.0))
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut app.ref_window_tab, 0, RichText::new("Navigator").strong());
+                ui.selectable_value(&mut app.ref_window_tab, 1, RichText::new("Reference").strong());
+            });
+            ui.separator();
+
+            if app.ref_window_tab == 0 {
+                // Live Minimap Navigator
+                let Some(doc_id) = app.active_doc().map(|d| d.id) else {
+                    ui.label("No active document");
+                    return;
+                };
+                let (dw, dh, zoom, pan) = {
+                    let d = app.active_doc().unwrap();
+                    (d.width as f32, d.height as f32, d.viewport.zoom, d.viewport.pan)
+                };
+                let avail = ui.available_size() - vec2(4.0, 32.0);
+                let box_w = avail.x.max(120.0);
+                let box_h = avail.y.max(110.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(box_w, box_h), Sense::click_and_drag());
+                ui.painter().rect_filled(rect, 3.0, Color32::from_rgb(18, 20, 24));
+
+                let scale = (rect.width() / dw.max(1.0)).min(rect.height() / dh.max(1.0)) * 0.94;
+                let img_sz = vec2(dw * scale, dh * scale);
+                let img_rect = Rect::from_center_size(rect.center(), img_sz);
+                draw_checkerboard(ui.painter(), img_rect, 6.0);
+                if let Some(tex) = app.canvas_textures.get(&doc_id) {
+                    ui.painter().image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                ui.painter().rect_stroke(img_rect, 0.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
+
+                // Compute approximate visible viewport rect on canvas and draw interactive emerald frame!
+                let view_w_c = app.last_viewport_size[0] / zoom.max(0.05);
+                let view_h_c = app.last_viewport_size[1] / zoom.max(0.05);
+                let center_c = [dw * 0.5 - pan[0] / zoom.max(0.05), dh * 0.5 - pan[1] / zoom.max(0.05)];
+                let vx0 = img_rect.min.x + (center_c[0] - view_w_c * 0.5) * scale;
+                let vy0 = img_rect.min.y + (center_c[1] - view_h_c * 0.5) * scale;
+                let vp_rect = Rect::from_min_size(pos2(vx0, vy0), vec2(view_w_c * scale, view_h_c * scale))
+                    .intersect(img_rect.expand(2.0));
+                if vp_rect.is_positive() {
+                    ui.painter().rect_stroke(vp_rect, 1.0, Stroke::new(1.8, TPX_EMERALD), egui::StrokeKind::Middle);
+                }
+
+                // Clicking or dragging on the minimap immediately centers the canvas viewport there!
+                if resp.clicked() || resp.dragged() {
+                    if let Some(mp) = resp.interact_pointer_pos() {
+                        let cx = ((mp.x - img_rect.min.x) / scale).clamp(0.0, dw);
+                        let cy = ((mp.y - img_rect.min.y) / scale).clamp(0.0, dh);
+                        if let Some(doc) = app.active_doc_mut() {
+                            doc.viewport.target_pan = None;
+                            doc.viewport.pan = [
+                                (dw * 0.5 - cx) * doc.viewport.zoom,
+                                (dh * 0.5 - cy) * doc.viewport.zoom,
+                            ];
+                        }
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("-").clicked() { actions.push(AppAction::ZoomOut); }
+                    if ui.small_button("Fit").clicked() { actions.push(AppAction::ZoomFit); }
+                    if ui.small_button("100%").clicked() { actions.push(AppAction::Zoom100); }
+                    if ui.small_button("+").clicked() { actions.push(AppAction::ZoomIn); }
+                    ui.label(RichText::new(format!("{:.0}%", zoom * 100.0)).monospace().size(11.0));
+                });
+            } else {
+                // External Reference Image Viewer + Direct Eyedropper!
+                ui.horizontal(|ui| {
+                    if ui.small_button("Load Image...").clicked() {
+                        actions.push(AppAction::LoadReferenceImage);
+                    }
+                    if app.ref_image.is_some() {
+                        ui.toggle_value(&mut app.ref_flip_h, "Flip H");
+                        if ui.small_button("Reset").clicked() {
+                            app.ref_zoom = 1.0;
+                            app.ref_pan = [0.0, 0.0];
+                        }
+                    }
+                });
+
+                if let (Some(surf), Some(tex)) = (&app.ref_image, &app.ref_image_tex) {
+                    let avail = ui.available_size() - vec2(4.0, 26.0);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        vec2(avail.x.max(120.0), avail.y.max(110.0)),
+                        Sense::click_and_drag(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 3.0, Color32::from_rgb(18, 20, 24));
+
+                    let fit_scale = (rect.width() / surf.width.max(1) as f32)
+                        .min(rect.height() / surf.height.max(1) as f32);
+                    let scale = fit_scale * app.ref_zoom;
+                    let draw_sz = vec2(surf.width as f32 * scale, surf.height as f32 * scale);
+                    let img_rect = Rect::from_center_size(
+                        rect.center() + vec2(app.ref_pan[0], app.ref_pan[1]),
+                        draw_sz,
+                    );
+                    let uv = if app.ref_flip_h {
+                        Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0))
+                    } else {
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+                    };
+                    painter.image(tex.id(), img_rect, uv, Color32::WHITE);
+
+                    // Middle/Right-drag pans; Left-click samples Primary color, Alt+Click or Secondary-click samples Secondary!
+                    if resp.dragged_by(egui::PointerButton::Middle) {
+                        let d = resp.drag_delta();
+                        app.ref_pan[0] += d.x;
+                        app.ref_pan[1] += d.y;
+                    }
+                    if resp.hovered() {
+                        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.1 {
+                            app.ref_zoom = (app.ref_zoom * (1.0 + scroll * 0.002)).clamp(0.25, 6.0);
+                        }
+                    }
+                    if resp.clicked() || resp.secondary_clicked() {
+                        if let Some(mp) = resp.interact_pointer_pos() {
+                            let mut u = (mp.x - img_rect.min.x) / img_rect.width().max(1.0);
+                            let v = (mp.y - img_rect.min.y) / img_rect.height().max(1.0);
+                            if app.ref_flip_h {
+                                u = 1.0 - u;
+                            }
+                            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                                let px = (u * (surf.width - 1) as f32).round() as u32;
+                                let py = (v * (surf.height - 1) as f32).round() as u32;
+                                let c = ColorRgba::from_array(surf.get_pixel(px, py));
+                                if resp.secondary_clicked() {
+                                    app.secondary_color = c;
+                                } else {
+                                    app.primary_color = c;
+                                }
+                            }
+                        }
+                    }
+                    ui.label(RichText::new("LMB/RMB: Pick Color · Scroll: Zoom · MMB: Pan").weak().size(9.5));
+                } else {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Load any reference photo or concept art").weak());
+                        ui.label(RichText::new("Click directly on it to pick colors!").weak().size(11.0));
+                    });
+                }
+            }
+        });
+    app.show_navigator_panel = open;
 }

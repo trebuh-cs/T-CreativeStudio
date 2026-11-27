@@ -1,12 +1,15 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::animation::{AnimFrame, AnimationState};
 use super::color::ColorRgba;
 use super::compositor::{Compositor, FloatingOverlay};
-use super::history::{DocumentSnapshot, HistoryStack};
+use super::history::{DocumentSnapshot, HistorySettings, HistoryStack};
 use super::layer::{Layer, LayerKind, ShapeLayerData, TextLayerData};
 use super::selection::Selection;
 use super::surface::{IntRect, ResampleMethod, Surface};
+use super::timelapse::TimelapseRecorder;
+use crate::effects::EffectConfig;
 
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -99,85 +102,90 @@ pub struct Document {
     pub active_layer: usize,
     pub selection: Selection,
     pub history: HistoryStack,
+    pub history_settings: HistorySettings,
     pub dirty_saved: bool,
 
     pub composite: Surface,
+    /// Optional composite blended with Onion Skin ghosts (kept separate from `composite` so eyedropper/timelapse stay pure!)
+    pub onion_composite: Option<Surface>,
     pub dirty_rect: Option<IntRect>,
     pub composite_revision: u64,
     pub overlay: Option<FloatingOverlay>,
     pub viewport: ViewportState,
 
-    /// Feature #10: Draggable ruler guides & smart snapping
+    /// Draggable ruler guides & smart snapping
     pub guides: Vec<Guide>,
     pub show_guides: bool,
     pub snap_to_guides: bool,
+
+    /// Feature #10: Quick Mask Mode (paint selection mask with ruby-red overlay)
+    pub quick_mask_mode: bool,
+    /// Feature #12: Seamless Tile / Wrap-Around Mode (3x3 viewport tiling + modulo stroke wrap)
+    pub seamless_tile_mode: bool,
+    /// Feature #11: Full multi-layer Frame-by-Frame Animation Studio
+    pub animation: AnimationState,
+    /// Feature #13: Background Timelapse Speedpaint Recorder
+    pub timelapse: TimelapseRecorder,
 }
 
 impl Document {
-    pub fn new_blank(title: impl Into<String>, width: u32, height: u32, bg: ColorRgba) -> Self {
-        let w = width.clamp(1, 16384);
-        let h = height.clamp(1, 16384);
-        let bg_layer = Layer::new_filled("Background", w, h, bg);
-        let layers = vec![bg_layer];
-        let selection = Selection::new(w, h);
-        let snapshot = DocumentSnapshot::capture(w, h, 0, &layers, &selection);
-        let history = HistoryStack::new("New Image", snapshot);
+    fn build_document(
+        title: String,
+        width: u32,
+        height: u32,
+        layers: Vec<Layer>,
+        path: Option<PathBuf>,
+        init_action: &str,
+    ) -> Self {
+        let selection = Selection::new(width, height);
+        let composite = Compositor::flatten(&layers, width, height);
+        let thumb = composite.make_thumbnail(64);
+        let snapshot = DocumentSnapshot::capture(width, height, 0, &layers, &selection);
+        let history = HistoryStack::new(init_action, snapshot, thumb);
+        let animation = AnimationState::new(layers.clone(), 0, width, height);
+        let mut timelapse = TimelapseRecorder::default();
+        timelapse.record(&composite, init_action);
 
-        let mut doc = Self {
+        Self {
             id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
-            title: title.into(),
-            file_path: None,
-            width: w,
-            height: h,
+            title,
+            file_path: path,
+            width,
+            height,
             layers,
             active_layer: 0,
             selection,
             history,
+            history_settings: HistorySettings::default(),
             dirty_saved: false,
-            composite: Surface::new(w, h),
-            dirty_rect: Some(IntRect::from_size(w, h)),
+            composite,
+            onion_composite: None,
+            dirty_rect: None,
             composite_revision: 1,
             overlay: None,
             viewport: ViewportState::default(),
             guides: Vec::new(),
             show_guides: true,
             snap_to_guides: true,
-        };
-        doc.update_composite();
-        doc
+            quick_mask_mode: false,
+            seamless_tile_mode: false,
+            animation,
+            timelapse,
+        }
+    }
+
+    pub fn new_blank(title: impl Into<String>, width: u32, height: u32, bg: ColorRgba) -> Self {
+        let w = width.clamp(1, 16384);
+        let h = height.clamp(1, 16384);
+        let bg_layer = Layer::new_filled("Background", w, h, bg);
+        Self::build_document(title.into(), w, h, vec![bg_layer], None, "New Image")
     }
 
     pub fn from_surface(title: impl Into<String>, surface: Surface, path: Option<PathBuf>) -> Self {
         let w = surface.width;
         let h = surface.height;
         let bg_layer = Layer::from_surface("Background", surface);
-        let layers = vec![bg_layer];
-        let selection = Selection::new(w, h);
-        let snapshot = DocumentSnapshot::capture(w, h, 0, &layers, &selection);
-        let history = HistoryStack::new("Open Image", snapshot);
-
-        let mut doc = Self {
-            id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
-            title: title.into(),
-            file_path: path,
-            width: w,
-            height: h,
-            layers,
-            active_layer: 0,
-            selection,
-            history,
-            dirty_saved: false,
-            composite: Surface::new(w, h),
-            dirty_rect: Some(IntRect::from_size(w, h)),
-            composite_revision: 1,
-            overlay: None,
-            viewport: ViewportState::default(),
-            guides: Vec::new(),
-            show_guides: true,
-            snap_to_guides: true,
-        };
-        doc.update_composite();
-        doc
+        Self::build_document(title.into(), w, h, vec![bg_layer], path, "Open Image")
     }
 
     pub fn from_layers(
@@ -192,32 +200,7 @@ impl Document {
         } else {
             layers
         };
-        let selection = Selection::new(width, height);
-        let snapshot = DocumentSnapshot::capture(width, height, 0, &layers, &selection);
-        let history = HistoryStack::new("Open Project", snapshot);
-
-        let mut doc = Self {
-            id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
-            title: title.into(),
-            file_path: path,
-            width,
-            height,
-            layers,
-            active_layer: 0,
-            selection,
-            history,
-            dirty_saved: false,
-            composite: Surface::new(width, height),
-            dirty_rect: Some(IntRect::from_size(width, height)),
-            composite_revision: 1,
-            overlay: None,
-            viewport: ViewportState::default(),
-            guides: Vec::new(),
-            show_guides: true,
-            snap_to_guides: true,
-        };
-        doc.update_composite();
-        doc
+        Self::build_document(title.into(), width, height, layers, path, "Open Project")
     }
 
     #[inline]
@@ -251,6 +234,12 @@ impl Document {
         self.mark_dirty_all();
     }
 
+    /// Returns the display surface (with Onion Skinning blended when active, or pure `composite`).
+    #[inline]
+    pub fn display_composite(&self) -> &Surface {
+        self.onion_composite.as_ref().unwrap_or(&self.composite)
+    }
+
     pub fn update_composite(&mut self) {
         if self.composite.width != self.width || self.composite.height != self.height {
             self.composite = Surface::new(self.width, self.height);
@@ -279,11 +268,24 @@ impl Document {
                 effective_rect,
                 self.overlay.as_ref(),
             );
+            // Update onion-skin display surface if Onion Skinning is enabled
+            if self.animation.onion_skin && self.animation.frames.len() > 1 && !self.animation.playing {
+                self.onion_composite = Some(self.animation.blend_onion_skin(
+                    &self.composite,
+                    self.width,
+                    self.height,
+                ));
+            } else {
+                self.onion_composite = None;
+            }
             self.composite_revision = self.composite_revision.wrapping_add(1);
         }
     }
 
     pub fn push_history(&mut self, action_name: impl Into<String>) {
+        let name = action_name.into();
+        self.update_composite();
+        self.sync_active_to_frame();
         let snap = DocumentSnapshot::capture(
             self.width,
             self.height,
@@ -291,7 +293,10 @@ impl Document {
             &self.layers,
             &self.selection,
         );
-        self.history.push(action_name, snap);
+        let thumb = self.composite.make_thumbnail(64);
+        self.history
+            .push_with_settings(&name, snap, thumb, &self.history_settings, false);
+        self.timelapse.record(&self.composite, &name);
         self.dirty_saved = true;
     }
 
@@ -305,6 +310,7 @@ impl Document {
         self.overlay = None;
         self.mark_dirty_all();
         self.update_composite();
+        self.sync_active_to_frame();
         self.dirty_saved = true;
     }
 
@@ -333,6 +339,160 @@ impl Document {
         } else {
             false
         }
+    }
+
+    pub fn jump_history_node(&mut self, node_id: u64) -> bool {
+        if let Some(snap) = self.history.jump_to_node(node_id).cloned() {
+            self.apply_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn fork_branch(&mut self, custom_name: Option<String>) -> u64 {
+        self.history
+            .fork_manual_branch(custom_name, &self.history_settings)
+    }
+
+    // --- Animation Studio Multi-Layer Frame Operations ---
+
+    pub fn sync_active_to_frame(&mut self) {
+        if let Some(frame) = self.animation.frames.get_mut(self.animation.current_frame) {
+            frame.layers = self.layers.clone();
+            frame.active_layer = self.active_layer;
+            frame.thumb = self.composite.make_thumbnail(54);
+            self.animation.revision = self.animation.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn switch_frame(&mut self, idx: usize) {
+        if idx >= self.animation.frames.len() || idx == self.animation.current_frame {
+            return;
+        }
+        self.sync_active_to_frame();
+        self.animation.current_frame = idx;
+        let frame = &self.animation.frames[idx];
+        self.layers = frame.layers.clone();
+        self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
+        self.overlay = None;
+        self.mark_dirty_all();
+        self.update_composite();
+    }
+
+    pub fn add_blank_frame(&mut self) {
+        self.sync_active_to_frame();
+        let num = self.animation.frames.len() + 1;
+        let layers = vec![
+            Layer::new_filled("Background", self.width, self.height, ColorRgba::WHITE),
+            Layer::new(format!("Ink {num}"), self.width, self.height),
+        ];
+        let frame = AnimFrame::from_layers(format!("Frame {num}"), layers, 1, self.width, self.height);
+        let insert_at = (self.animation.current_frame + 1).min(self.animation.frames.len());
+        self.animation.frames.insert(insert_at, frame);
+        self.animation.current_frame = insert_at;
+        self.layers = self.animation.frames[insert_at].layers.clone();
+        self.active_layer = 1;
+        self.overlay = None;
+        self.mark_dirty_all();
+        self.update_composite();
+        self.animation.revision = self.animation.revision.wrapping_add(1);
+        self.dirty_saved = true;
+    }
+
+    pub fn duplicate_frame(&mut self) {
+        self.sync_active_to_frame();
+        let num = self.animation.frames.len() + 1;
+        let mut dup = self.animation.frames[self.animation.current_frame].clone();
+        dup.name = format!("Frame {num}");
+        let insert_at = self.animation.current_frame + 1;
+        self.animation.frames.insert(insert_at, dup);
+        self.animation.current_frame = insert_at;
+        self.layers = self.animation.frames[insert_at].layers.clone();
+        self.active_layer = self.animation.frames[insert_at]
+            .active_layer
+            .min(self.layers.len().saturating_sub(1));
+        self.overlay = None;
+        self.mark_dirty_all();
+        self.update_composite();
+        self.animation.revision = self.animation.revision.wrapping_add(1);
+        self.dirty_saved = true;
+    }
+
+    pub fn delete_frame(&mut self, idx: usize) -> bool {
+        if self.animation.frames.len() <= 1 || idx >= self.animation.frames.len() {
+            return false;
+        }
+        self.animation.frames.remove(idx);
+        let new_idx = self
+            .animation
+            .current_frame
+            .min(self.animation.frames.len() - 1);
+        self.animation.current_frame = new_idx;
+        let frame = &self.animation.frames[new_idx];
+        self.layers = frame.layers.clone();
+        self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
+        self.overlay = None;
+        self.mark_dirty_all();
+        self.update_composite();
+        self.animation.revision = self.animation.revision.wrapping_add(1);
+        self.dirty_saved = true;
+        true
+    }
+
+    pub fn move_frame(&mut self, from: usize, to: usize) {
+        let len = self.animation.frames.len();
+        if from == to || from >= len || to >= len {
+            return;
+        }
+        self.sync_active_to_frame();
+        let f = self.animation.frames.remove(from);
+        self.animation.frames.insert(to, f);
+        self.animation.current_frame = to;
+        self.animation.revision = self.animation.revision.wrapping_add(1);
+    }
+
+    pub fn reverse_frames(&mut self) {
+        if self.animation.frames.len() <= 1 {
+            return;
+        }
+        self.sync_active_to_frame();
+        self.animation.frames.reverse();
+        let len = self.animation.frames.len();
+        self.animation.current_frame = len - 1 - self.animation.current_frame;
+        let frame = &self.animation.frames[self.animation.current_frame];
+        self.layers = frame.layers.clone();
+        self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
+        self.mark_dirty_all();
+        self.update_composite();
+        self.animation.revision = self.animation.revision.wrapping_add(1);
+    }
+
+    /// Step animation playback by `dt` seconds; switches active frame when due. Returns true if playing.
+    pub fn step_animation(&mut self, dt: f64) -> bool {
+        if let Some(next_idx) = self.animation.step_playback(dt) {
+            // Fast switch during playback without re-compressing thumbnails every tick
+            if let Some(cur) = self.animation.frames.get_mut(self.animation.current_frame) {
+                cur.layers = self.layers.clone();
+                cur.active_layer = self.active_layer;
+            }
+            self.animation.current_frame = next_idx;
+            let frame = &self.animation.frames[next_idx];
+            self.layers = frame.layers.clone();
+            self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
+            self.mark_dirty_all();
+            self.update_composite();
+        }
+        self.animation.playing
+    }
+
+    pub fn add_adjustment_layer(&mut self, cfg: EffectConfig) {
+        let layer = Layer::new_adjustment_layer(self.width, self.height, cfg);
+        let insert_at = (self.active_layer + 1).min(self.layers.len());
+        self.layers.insert(insert_at, layer);
+        self.active_layer = insert_at;
+        self.mark_dirty_all();
+        self.push_history("Add Adjustment Layer");
     }
 
     // --- Layer operations (including Groups, Masks, Clipping, Smart Layers & Drag Reorder) ---

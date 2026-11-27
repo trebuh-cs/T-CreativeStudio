@@ -1,19 +1,67 @@
 pub mod brushes;
 pub mod fill;
 pub mod gradient;
+pub mod pen;
 pub mod raster;
 pub mod retouch;
 pub mod shapes;
 pub mod text;
 pub mod transform;
+pub mod warp;
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{ColorRgba, IntRect, Surface};
 
 pub use brushes::{BrushCategory, BrushPreset, CustomBrushTip, SymmetryMode};
+pub use pen::{PenNode, VectorPath};
 pub use retouch::LiquifyMode;
 pub use transform::PerspectiveTransform;
+pub use warp::MeshWarp;
+
+/// Feature #5: Color Harmony rules for the HSV Color Wheel!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorHarmony {
+    None,
+    Complementary,
+    Analogous,
+    Triadic,
+    SplitComplementary,
+    Tetradic,
+}
+
+impl ColorHarmony {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Complementary,
+        Self::Analogous,
+        Self::Triadic,
+        Self::SplitComplementary,
+        Self::Tetradic,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Complementary => "Complementary",
+            Self::Analogous => "Analogous",
+            Self::Triadic => "Triadic",
+            Self::SplitComplementary => "Split-Comp",
+            Self::Tetradic => "Tetradic",
+        }
+    }
+
+    pub const fn hue_offsets_deg(self) -> &'static [f32] {
+        match self {
+            Self::None => &[],
+            Self::Complementary => &[180.0],
+            Self::Analogous => &[-30.0, 30.0],
+            Self::Triadic => &[120.0, 240.0],
+            Self::SplitComplementary => &[150.0, 210.0],
+            Self::Tetradic => &[90.0, 180.0, 270.0],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolId {
@@ -36,7 +84,7 @@ pub enum ToolId {
     Text,
     LineCurve,
     Shapes,
-    // --- Pro Retouching & Sketching Tools ---
+    // --- Pro Retouching, Vector & Warp Tools ---
     HealingBrush,
     ContentAwareRemove,
     Smudge,
@@ -44,10 +92,12 @@ pub enum ToolId {
     DodgeBurn,
     BlurSharpen,
     PerspectiveWarp,
+    VectorPen,
+    MeshWarp,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 26] = [
+    pub const ALL: [ToolId; 28] = [
         ToolId::RectSelect,
         ToolId::MoveSelectedPixels,
         ToolId::LassoSelect,
@@ -74,6 +124,8 @@ impl ToolId {
         ToolId::DodgeBurn,
         ToolId::BlurSharpen,
         ToolId::PerspectiveWarp,
+        ToolId::VectorPen,
+        ToolId::MeshWarp,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -104,6 +156,8 @@ impl ToolId {
             Self::DodgeBurn => "Dodge / Burn",
             Self::BlurSharpen => "Blur / Sharpen Brush",
             Self::PerspectiveWarp => "Perspective Transform",
+            Self::VectorPen => "Vector Pen (Bézier Path)",
+            Self::MeshWarp => "Mesh Warp (3x3 / 4x4)",
         }
     }
 
@@ -135,6 +189,8 @@ impl ToolId {
             Self::DodgeBurn => "W",
             Self::BlurSharpen => "N",
             Self::PerspectiveWarp => "V",
+            Self::VectorPen => "A",
+            Self::MeshWarp => "D",
         }
     }
 
@@ -157,7 +213,7 @@ impl ToolId {
             Self::CloneStamp => "Ctrl+Click sets source anchor, then paint to clone.",
             Self::Recolor => "Replaces Secondary color with Primary while keeping shading.",
             Self::Text => "Click to place live editable Text layer! Type, drag handle, Enter to finish.",
-            Self::LineCurve => "Drag to draw a line, drag 4 nubs to bend into a curve. Enter to commit.",
+            Self::LineCurve => "Drag to draw a line, then drag the 4 nubs to bend smoothly! Enter to commit.",
             Self::Shapes => "Drag to draw a live editable Shape layer (Shift for 1:1). Enter to commit.",
             Self::HealingBrush => "Ctrl+Click to set clean texture source, then paint to heal seams & blemishes!",
             Self::ContentAwareRemove => "Paint over any unwanted object or watermark; release to seamlessly inpaint!",
@@ -166,6 +222,8 @@ impl ToolId {
             Self::DodgeBurn => "Left-drag to Dodge (lighten), Right-drag to Burn (darken).",
             Self::BlurSharpen => "Left-drag to locally Blur, Right-drag to locally Sharpen.",
             Self::PerspectiveWarp => "Drag any of the 4 corners independently for true perspective warp! Enter to commit.",
+            Self::VectorPen => "Click to add corner nodes, Click+Drag to pull Bezier curve handles! Click node 1 to close, Enter to stroke.",
+            Self::MeshWarp => "Drag any lattice control point to smoothly bend and warp the layer! Enter to commit, Esc to cancel.",
         }
     }
 }
@@ -318,6 +376,9 @@ pub struct ToolSettings {
     pub retouch_strength: f32,     // 0.05..1.0 for Smudge/Liquify/DodgeBurn/Blur
     pub liquify_mode: LiquifyMode,
     pub create_smart_layers: bool, // Text & Shapes create editable vector layers by default!
+    pub curve_spline_mode: bool,   // Paint.NET smooth 4-point Spline mode (default true!) vs Cubic Bezier
+    pub color_harmony: ColorHarmony,
+    pub mesh_warp_grid: usize,     // 3 (3x3) or 4 (4x4)
 
     pub antialiasing: bool,
     pub alpha_blending: bool,
@@ -358,6 +419,9 @@ impl Default for ToolSettings {
             retouch_strength: 0.55,
             liquify_mode: LiquifyMode::Push,
             create_smart_layers: true,
+            curve_spline_mode: true,
+            color_harmony: ColorHarmony::None,
+            mesh_warp_grid: 4,
             antialiasing: true,
             alpha_blending: true,
             tolerance: 25.0,
@@ -480,6 +544,8 @@ pub struct InteractiveCurve {
     pub arrow_start: bool,
     pub arrow_end: bool,
     pub antialiasing: bool,
+    /// When true (default), renders a Paint.NET-style smooth spline passing directly through all 4 nubs!
+    pub spline_mode: bool,
 }
 
 #[derive(Clone)]

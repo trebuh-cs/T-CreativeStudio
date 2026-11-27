@@ -309,6 +309,51 @@ impl Selection {
         self.apply_mask(mask, mode);
     }
 
+    /// Feature #10: Select pixels matching a target color with soft fuzziness ramp (Photoshop Color Range!).
+    pub fn select_color_range(
+        &mut self,
+        src: &super::surface::Surface,
+        target_rgb: [u8; 3],
+        fuzziness: f32,
+        invert: bool,
+        mode: SelectionCombineMode,
+    ) {
+        let fuzz = fuzziness.clamp(1.0, 200.0);
+        let soft_band = (fuzz * 0.45).max(4.0);
+        let tr = target_rgb[0] as f32;
+        let tg = target_rgb[1] as f32;
+        let tb = target_rgb[2] as f32;
+        let len = (self.width as usize) * (self.height as usize);
+        let mut mask = vec![0u8; len];
+
+        for (i, px) in src.data.chunks_exact(4).enumerate() {
+            if i >= len {
+                break;
+            }
+            if px[3] == 0 {
+                mask[i] = if invert { 255 } else { 0 };
+                continue;
+            }
+            let dr = px[0] as f32 - tr;
+            let dg = px[1] as f32 - tg;
+            let db = px[2] as f32 - tb;
+            // Perceptually weighted Euclidean RGB distance
+            let dist = (0.30 * dr * dr + 0.59 * dg * dg + 0.11 * db * db).sqrt() * 1.732;
+            let w = if dist <= fuzz * 0.65 {
+                1.0
+            } else if dist >= fuzz + soft_band {
+                0.0
+            } else {
+                let u = (dist - fuzz * 0.65) / (fuzz * 0.35 + soft_band);
+                let s = 1.0 - u.clamp(0.0, 1.0);
+                s * s * (3.0 - 2.0 * s)
+            };
+            let v = (w * 255.0).round().clamp(0.0, 255.0) as u8;
+            mask[i] = if invert { 255 - v } else { v };
+        }
+        self.apply_mask(mask, mode);
+    }
+
     pub fn translate(&mut self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;

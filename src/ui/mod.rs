@@ -1,8 +1,10 @@
 pub mod canvas_view;
 pub mod dialogs;
+pub mod history_graph;
 pub mod icons;
 pub mod menu_bar;
 pub mod panels;
+pub mod timeline;
 
 use egui::{Color32, ColorImage, Context, Painter, Rect, TextureHandle, TextureOptions, Visuals};
 

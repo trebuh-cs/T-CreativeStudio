@@ -279,6 +279,42 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, tool: ToolId, active: bool
                 painter.circle_filled(p, 2.2, accent);
             }
         }
+        ToolId::VectorPen => {
+            // Fountain pen nib + Bezier anchor & tangent handle
+            let nib = vec![
+                pos2(c.x, c.y - s * 0.82),
+                pos2(c.x + s * 0.48, c.y + s * 0.15),
+                pos2(c.x + s * 0.28, c.y + s * 0.75),
+                pos2(c.x - s * 0.28, c.y + s * 0.75),
+                pos2(c.x - s * 0.48, c.y + s * 0.15),
+            ];
+            painter.add(Shape::closed_line(nib, st));
+            painter.line_segment([pos2(c.x, c.y - s * 0.82), pos2(c.x, c.y - s * 0.05)], st_acc);
+            painter.circle_filled(pos2(c.x, c.y + s * 0.05), 2.1, accent);
+        }
+        ToolId::MeshWarp => {
+            // Warped curved 3x3 mesh grid
+            for i in 0..3 {
+                let t = i as f32 - 1.0;
+                let y_off = t * s * 0.65;
+                let pts = vec![
+                    pos2(c.x - s * 0.78, c.y + y_off + s * 0.12),
+                    pos2(c.x, c.y + y_off - s * 0.16),
+                    pos2(c.x + s * 0.78, c.y + y_off + s * 0.12),
+                ];
+                painter.add(Shape::line(pts, st_thin));
+                let x_off = t * s * 0.68;
+                let vpts = vec![
+                    pos2(c.x + x_off - s * 0.12, c.y - s * 0.72),
+                    pos2(c.x + x_off + s * 0.14, c.y),
+                    pos2(c.x + x_off - s * 0.12, c.y + s * 0.72),
+                ];
+                painter.add(Shape::line(vpts, st_thin));
+            }
+            painter.circle_filled(pos2(c.x, c.y - s * 0.16), 2.4, accent);
+            painter.circle_filled(pos2(c.x + s * 0.78, c.y + s * 0.77), 2.1, accent);
+            painter.circle_filled(pos2(c.x - s * 0.78, c.y - s * 0.53), 2.1, accent);
+        }
     }
 }
 

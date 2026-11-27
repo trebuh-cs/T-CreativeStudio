@@ -47,6 +47,8 @@ pub enum LayerKind {
     Raster,
     Text(TextLayerData),
     Shape(ShapeLayerData),
+    /// Feature #6: Non-Destructive Adjustment Layer continuously re-grading layers below!
+    Adjustment(crate::effects::EffectConfig),
     Group {
         collapsed: bool,
     },
@@ -135,12 +137,30 @@ impl Layer {
         l
     }
 
+    pub fn new_adjustment_layer(
+        width: u32,
+        height: u32,
+        config: crate::effects::EffectConfig,
+    ) -> Self {
+        let name = format!("Adj: {}", config.name());
+        let mut l = Self::new(name, width, height);
+        l.kind = LayerKind::Adjustment(config);
+        l
+    }
+
     pub fn is_group(&self) -> bool {
         matches!(self.kind, LayerKind::Group { .. })
     }
 
+    pub fn is_adjustment(&self) -> bool {
+        matches!(self.kind, LayerKind::Adjustment(_))
+    }
+
     pub fn is_smart(&self) -> bool {
-        matches!(self.kind, LayerKind::Text(_) | LayerKind::Shape(_))
+        matches!(
+            self.kind,
+            LayerKind::Text(_) | LayerKind::Shape(_) | LayerKind::Adjustment(_)
+        )
     }
 
     pub fn kind_badge(&self) -> &'static str {
@@ -148,6 +168,7 @@ impl Layer {
             LayerKind::Raster => "",
             LayerKind::Text(_) => "T",
             LayerKind::Shape(_) => "S",
+            LayerKind::Adjustment(_) => "ADJ",
             LayerKind::Group { .. } => "GRP",
         }
     }

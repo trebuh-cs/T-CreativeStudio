@@ -10,14 +10,18 @@ use crate::engine::{
 };
 use crate::io::{self, AppConfig, ExportFormat, LoadedDocument};
 use crate::tools::{
-    brushes, retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels,
-    InteractiveCurve, InteractiveGradient, InteractiveShape, InteractiveText,
-    PerspectiveTransform, ToolId, ToolSettings,
+    brushes::{self, StrokeContext},
+    retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels, InteractiveCurve,
+    InteractiveGradient, InteractiveShape, InteractiveText, MeshWarp, PerspectiveTransform, ToolId,
+    ToolSettings, VectorPath,
 };
 use crate::ui::dialogs::{
-    CanvasSizeDialog, EffectDialogState, ExportDialog, JpegQualityDialog, LayerPropsDialog,
-    LayerStylesDialog, NewBgMode, NewImageDialog, RefineSelectionDialog, ResizeDialog,
+    CanvasSizeDialog, ColorRangeDialog, EffectDialogState, ExportDialog, JpegQualityDialog,
+    LayerPropsDialog, LayerStylesDialog, NewBgMode, NewImageDialog, RefineSelectionDialog,
+    ResizeDialog, SpriteSheetDialog, TimelapseDialog,
 };
+use crate::ui::history_graph::{HistoryGraphAction, HistoryGraphWindow};
+use crate::ui::timeline::{TimelineAction, TimelineUiState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragHandle {
@@ -42,6 +46,9 @@ pub enum AppAction {
     Undo,
     Redo,
     JumpHistory(usize),
+    JumpHistoryNode(u64),
+    ForkHistoryBranch(Option<String>),
+    OpenHistoryGraph,
     Cut,
     Copy,
     CopyMerged,
@@ -55,6 +62,8 @@ pub enum AppAction {
     Deselect,
     InvertSelection,
     OpenRefineSelectionDialog,
+    OpenColorRangeDialog,
+    ToggleQuickMask,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -71,6 +80,8 @@ pub enum AppAction {
     Flatten,
     AddLayer,
     AddGroup,
+    AddAdjustmentLayer(EffectConfig),
+    EditAdjustmentLayer(usize),
     DeleteLayer,
     DuplicateLayer,
     MergeLayerDown,
@@ -93,6 +104,16 @@ pub enum AppAction {
     EditSmartLayer(usize),
     AlignLayer(AlignKind),
     StartPerspectiveTransform,
+    StartMeshWarp,
+    VectorPenStroke,
+    VectorPenFill,
+    VectorPenToSelection,
+    ExtractImagePalette,
+    LoadReferenceImage,
+    OpenTimelapseDialog,
+    OpenSpriteSheetDialog,
+    ExportAnimationGif,
+    ExportAnimationPngSeq,
     QuickAutoLevel,
     QuickBlackAndWhite,
     QuickInvertColors,
@@ -124,13 +145,28 @@ pub struct PaintItApp {
     pub hex_input: String,
     pub hex_input_synced: String,
 
-    // Panel visibility (F5..F9)
+    // Panel visibility (F5..F11)
     pub show_tools_panel: bool,
     pub show_history_panel: bool,
     pub show_layers_panel: bool,
     pub show_colors_panel: bool,
     pub show_brushes_panel: bool,
+    pub show_navigator_panel: bool,
+    pub show_timeline_panel: bool,
     pub brush_category_filter: BrushCategory,
+
+    // Navigator & Reference Window (F10)
+    pub ref_window_tab: u8,
+    pub ref_image: Option<Surface>,
+    pub ref_image_tex: Option<TextureHandle>,
+    pub ref_zoom: f32,
+    pub ref_pan: [f32; 2],
+    pub ref_flip_h: bool,
+    pub last_viewport_size: [f32; 2],
+
+    // Quick Mask overlay texture
+    pub quick_mask_tex: Option<TextureHandle>,
+    pub quick_mask_dirty: bool,
 
     // GPU Texture caches
     pub tpx_logo_tex: Option<TextureHandle>,
@@ -173,19 +209,26 @@ pub struct PaintItApp {
     // Interactive uncommitted objects
     pub floating_pixels: Option<FloatingPixels>,
     pub perspective_transform: Option<PerspectiveTransform>,
+    pub mesh_warp: Option<MeshWarp>,
+    pub vector_path: VectorPath,
     pub interactive_shape: Option<InteractiveShape>,
     pub interactive_curve: Option<InteractiveCurve>,
     pub interactive_gradient: Option<InteractiveGradient>,
     pub interactive_text: Option<InteractiveText>,
 
-    // Dialogs & status
+    // Studio windows & dialogs
+    pub timeline_ui: TimelineUiState,
+    pub history_graph: HistoryGraphWindow,
     pub new_image_dialog: Option<NewImageDialog>,
     pub resize_dialog: Option<ResizeDialog>,
     pub canvas_size_dialog: Option<CanvasSizeDialog>,
     pub layer_props_dialog: Option<LayerPropsDialog>,
     pub layer_styles_dialog: Option<LayerStylesDialog>,
     pub refine_sel_dialog: Option<RefineSelectionDialog>,
+    pub color_range_dialog: Option<ColorRangeDialog>,
     pub export_dialog: Option<ExportDialog>,
+    pub timelapse_dialog: Option<TimelapseDialog>,
+    pub spritesheet_dialog: Option<SpriteSheetDialog>,
     pub effect_dialog: Option<EffectDialogState>,
     pub jpeg_dialog: Option<JpegQualityDialog>,
     pub show_about_dialog: bool,
@@ -228,7 +271,18 @@ impl PaintItApp {
             show_layers_panel: true,
             show_colors_panel: true,
             show_brushes_panel: true,
+            show_navigator_panel: false,
+            show_timeline_panel: false,
             brush_category_filter: BrushCategory::Pencils,
+            ref_window_tab: 0,
+            ref_image: None,
+            ref_image_tex: None,
+            ref_zoom: 1.0,
+            ref_pan: [0.0, 0.0],
+            ref_flip_h: false,
+            last_viewport_size: [900.0, 620.0],
+            quick_mask_tex: None,
+            quick_mask_dirty: false,
             tpx_logo_tex,
             checkerboard_tex,
             color_wheel_tex: None,
@@ -265,17 +319,24 @@ impl PaintItApp {
             drag_layer_idx: None,
             floating_pixels: None,
             perspective_transform: None,
+            mesh_warp: None,
+            vector_path: VectorPath::default(),
             interactive_shape: None,
             interactive_curve: None,
             interactive_gradient: None,
             interactive_text: None,
+            timeline_ui: TimelineUiState::default(),
+            history_graph: HistoryGraphWindow::default(),
             new_image_dialog: None,
             resize_dialog: None,
             canvas_size_dialog: None,
             layer_props_dialog: None,
             layer_styles_dialog: None,
             refine_sel_dialog: None,
+            color_range_dialog: None,
             export_dialog: None,
+            timelapse_dialog: None,
+            spritesheet_dialog: None,
             effect_dialog: None,
             jpeg_dialog: None,
             show_about_dialog: false,
@@ -307,6 +368,8 @@ impl PaintItApp {
     pub fn has_active_interactive(&self) -> bool {
         self.floating_pixels.is_some()
             || self.perspective_transform.is_some()
+            || self.mesh_warp.is_some()
+            || !self.vector_path.is_empty()
             || self.interactive_shape.is_some()
             || self.interactive_curve.is_some()
             || self.interactive_gradient.is_some()
@@ -320,7 +383,10 @@ impl PaintItApp {
             || self.layer_props_dialog.is_some()
             || self.layer_styles_dialog.is_some()
             || self.refine_sel_dialog.is_some()
+            || self.color_range_dialog.is_some()
             || self.export_dialog.is_some()
+            || self.timelapse_dialog.is_some()
+            || self.spritesheet_dialog.is_some()
             || self.jpeg_dialog.is_some()
             || self.show_about_dialog
     }
@@ -332,7 +398,8 @@ impl PaintItApp {
     fn create_new_doc(&mut self, w: u32, h: u32, bg: ColorRgba) {
         let title = format!("Untitled {}", self.next_untitled_num);
         self.next_untitled_num += 1;
-        let doc = Document::new_blank(title, w, h, bg);
+        let mut doc = Document::new_blank(title, w, h, bg);
+        doc.history_settings = self.config.history_settings.clone();
         self.documents.push(doc);
         self.active_doc_idx = self.documents.len() - 1;
     }
@@ -345,7 +412,8 @@ impl PaintItApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Image")
                     .to_string();
-                let doc = Document::from_surface(title, surf, Some(path.clone()));
+                let mut doc = Document::from_surface(title, surf, Some(path.clone()));
+                doc.history_settings = self.config.history_settings.clone();
                 self.documents.push(doc);
                 self.active_doc_idx = self.documents.len() - 1;
                 self.config.push_recent(path);
@@ -358,7 +426,8 @@ impl PaintItApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Project")
                     .to_string();
-                let doc = Document::from_layers(title, w, h, layers, Some(path.clone()));
+                let mut doc = Document::from_layers(title, w, h, layers, Some(path.clone()));
+                doc.history_settings = self.config.history_settings.clone();
                 self.documents.push(doc);
                 self.active_doc_idx = self.documents.len() - 1;
                 self.config.push_recent(path);
@@ -385,6 +454,7 @@ impl PaintItApp {
             cv.arrow_start = self.tool_settings.arrow_start;
             cv.arrow_end = self.tool_settings.arrow_end;
             cv.antialiasing = self.tool_settings.antialiasing;
+            cv.spline_mode = self.tool_settings.curve_spline_mode;
         }
         if let Some(g) = &mut self.interactive_gradient {
             g.primary = self.primary_color;
@@ -404,6 +474,23 @@ impl PaintItApp {
 
     pub fn commit_interactive(&mut self) {
         self.active_snap_lines = (None, None);
+        if let Some(mw) = self.mesh_warp.take() {
+            if let Some(doc) = self.active_doc_mut() {
+                if let Some(layer) = doc.layers.get_mut(mw.layer_index) {
+                    mw.render_into(&mut layer.surface);
+                    layer.rasterize();
+                    layer.mark_modified();
+                }
+                doc.set_overlay(None);
+                doc.selection.clear();
+                doc.push_history("Mesh Warp");
+            }
+            return;
+        }
+        if self.active_tool == ToolId::VectorPen && self.vector_path.nodes.len() >= 2 {
+            self.stroke_vector_path();
+            return;
+        }
         if let Some(pt) = self.perspective_transform.take() {
             if let Some(doc) = self.active_doc_mut() {
                 if let Some(layer) = doc.layers.get_mut(pt.layer_index) {
@@ -558,6 +645,18 @@ impl PaintItApp {
 
     pub fn cancel_interactive(&mut self) {
         self.active_snap_lines = (None, None);
+        if let Some(mw) = self.mesh_warp.take() {
+            if let Some(doc) = self.active_doc_mut() {
+                if let Some(layer) = doc.layers.get_mut(mw.layer_index) {
+                    layer.surface = mw.layer_backup;
+                    layer.mark_modified();
+                }
+                doc.set_overlay(None);
+            }
+        }
+        if !self.vector_path.is_empty() && self.active_tool == ToolId::VectorPen {
+            self.vector_path.clear();
+        }
         if let Some(pt) = self.perspective_transform.take() {
             if let Some(doc) = self.active_doc_mut() {
                 if let Some(layer) = doc.layers.get_mut(pt.layer_index) {
@@ -632,9 +731,10 @@ impl PaintItApp {
                 .map(|&(rev, old_near)| rev != doc.composite_revision || old_near != nearest)
                 .unwrap_or(true);
             if need_upload {
+                let disp = doc.display_composite();
                 let ci = ColorImage::from_rgba_unmultiplied(
-                    [doc.composite.width as usize, doc.composite.height as usize],
-                    &doc.composite.data,
+                    [disp.width as usize, disp.height as usize],
+                    &disp.data,
                 );
                 let opts = if nearest {
                     TextureOptions::NEAREST
@@ -649,6 +749,36 @@ impl PaintItApp {
                 }
                 self.canvas_uploaded_rev
                     .insert(doc.id, (doc.composite_revision, nearest));
+            }
+
+            // Feature #10: Quick Mask ruby-red overlay texture sync!
+            if doc.quick_mask_mode && (self.quick_mask_dirty || self.quick_mask_tex.is_none()) {
+                let w = doc.width as usize;
+                let h = doc.height as usize;
+                let mut rgba = vec![0u8; w * h * 4];
+                if let Some(mask) = &doc.selection.mask {
+                    for (i, &v) in mask.iter().enumerate() {
+                        if v > 0 {
+                            let p = i * 4;
+                            rgba[p] = 245;
+                            rgba[p + 1] = 32;
+                            rgba[p + 2] = 68;
+                            rgba[p + 3] = ((v as u16 * 130) / 255) as u8;
+                        }
+                    }
+                }
+                let ci = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                if let Some(tex) = &mut self.quick_mask_tex {
+                    tex.set(ci, TextureOptions::NEAREST);
+                } else {
+                    self.quick_mask_tex = Some(ctx.load_texture("paintit_quick_mask", ci, TextureOptions::NEAREST));
+                }
+                self.quick_mask_dirty = false;
+            }
+
+            // Surface auto-fork Alternate History toast notification!
+            if let Some(notice) = doc.history.last_fork_notice.take() {
+                self.toast = Some((notice, self.last_time, self.last_time + 3.5));
             }
 
             // Layer & Mask thumbnails
@@ -760,6 +890,12 @@ impl PaintItApp {
             }
             if i.key_pressed(Key::F9) {
                 self.show_brushes_panel = !self.show_brushes_panel;
+            }
+            if i.key_pressed(Key::F10) {
+                self.show_navigator_panel = !self.show_navigator_panel;
+            }
+            if i.key_pressed(Key::F11) {
+                self.show_timeline_panel = !self.show_timeline_panel;
             }
 
             if ctrl {
@@ -873,9 +1009,13 @@ impl PaintItApp {
                 actions.push(AppAction::FillSelection);
             } else if i.key_pressed(Key::X) {
                 std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
+            } else if i.key_pressed(Key::D) && shift {
+                actions.push(AppAction::StartMeshWarp);
             } else if i.key_pressed(Key::D) {
                 self.primary_color = ColorRgba::BLACK;
                 self.secondary_color = ColorRgba::WHITE;
+            } else if i.key_pressed(Key::A) {
+                actions.push(AppAction::SelectTool(ToolId::VectorPen));
             } else if i.key_pressed(Key::OpenBracket) {
                 self.tool_settings.brush_width = (self.tool_settings.brush_width * 0.82).max(1.0);
             } else if i.key_pressed(Key::CloseBracket) {
@@ -911,6 +1051,8 @@ impl PaintItApp {
                 actions.push(AppAction::SelectTool(next));
             } else if i.key_pressed(Key::U) {
                 actions.push(AppAction::SelectTool(ToolId::Smudge));
+            } else if i.key_pressed(Key::Q) && shift {
+                actions.push(AppAction::ToggleQuickMask);
             } else if i.key_pressed(Key::Q) {
                 actions.push(AppAction::SelectTool(ToolId::Liquify));
             } else if i.key_pressed(Key::W) {
@@ -1047,6 +1189,29 @@ impl PaintItApp {
                     if let Some(doc) = self.active_doc_mut() {
                         doc.jump_history(idx);
                     }
+                }
+                AppAction::JumpHistoryNode(node_id) => {
+                    self.cancel_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        if doc.jump_history_node(node_id) {
+                            self.set_toast(format!("Jumped to snapshot #{node_id}"));
+                        }
+                    }
+                }
+                AppAction::ForkHistoryBranch(name) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        let bid = doc.fork_branch(name);
+                        let bname = doc
+                            .history
+                            .branch_by_id(bid)
+                            .map(|b| b.name.clone())
+                            .unwrap_or_else(|| format!("Timeline {bid}"));
+                        self.set_toast(format!("Forked Alternate Timeline: {bname}"));
+                    }
+                }
+                AppAction::OpenHistoryGraph => {
+                    self.history_graph.open = true;
                 }
                 AppAction::Cut => {
                     self.commit_interactive();
@@ -1204,6 +1369,34 @@ impl PaintItApp {
                         }
                     }
                 }
+                AppAction::OpenColorRangeDialog => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc() {
+                        self.color_range_dialog = Some(ColorRangeDialog {
+                            target_color: self.primary_color,
+                            fuzziness: 40.0,
+                            invert: false,
+                            orig_selection: doc.selection.clone(),
+                            dirty: true,
+                        });
+                    }
+                }
+                AppAction::ToggleQuickMask => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.quick_mask_mode = !doc.quick_mask_mode;
+                        let qm = doc.quick_mask_mode;
+                        if !qm {
+                            doc.selection.recompute_cache();
+                        }
+                        self.quick_mask_dirty = true;
+                        self.set_toast(if qm {
+                            "Quick Mask ON — paint ruby red with any brush to select (Eraser removes)!".to_string()
+                        } else {
+                            "Quick Mask OFF — converted to active selection!".to_string()
+                        });
+                    }
+                }
                 AppAction::ZoomIn => {
                     if let Some(doc) = self.active_doc_mut() {
                         let base = doc.viewport.target_zoom.unwrap_or(doc.viewport.zoom);
@@ -1318,6 +1511,38 @@ impl PaintItApp {
                     if let Some(doc) = self.active_doc_mut() {
                         doc.add_group();
                         self.set_toast("Added Layer Group".to_string());
+                    }
+                }
+                AppAction::AddAdjustmentLayer(cfg) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        let name = cfg.name();
+                        doc.add_adjustment_layer(cfg);
+                        let idx = doc.active_layer;
+                        self.set_toast(format!("Added Non-Destructive Adjustment Layer: {name}"));
+                        self.process_actions(ctx, vec![AppAction::EditAdjustmentLayer(idx)]);
+                    }
+                }
+                AppAction::EditAdjustmentLayer(idx) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc() {
+                        if let Some(layer) = doc.layers.get(idx) {
+                            if let LayerKind::Adjustment(cfg) = &layer.kind {
+                                let below = crate::engine::Compositor::flatten(&doc.layers[..idx], doc.width, doc.height);
+                                let hist = adjustments::compute_luminance_histogram(&below);
+                                self.effect_dialog = Some(EffectDialogState {
+                                    config: cfg.clone(),
+                                    initial_config: cfg.clone(),
+                                    source_surface: below,
+                                    target_layer_index: idx,
+                                    editing_adjustment_layer: true,
+                                    histogram: hist,
+                                    split_preview: false,
+                                    split_ratio: 0.5,
+                                    dirty_preview: false,
+                                });
+                            }
+                        }
                     }
                 }
                 AppAction::DeleteLayer => {
@@ -1607,6 +1832,161 @@ impl PaintItApp {
                         self.set_toast("Perspective Warp: drag the 4 corners, Enter to commit!".to_string());
                     }
                 }
+                AppAction::StartMeshWarp => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        let (surf, bounds) = doc.extract_selected_surface(false);
+                        let backup = doc.active_layer_ref().surface.clone();
+                        let layer_idx = doc.active_layer;
+                        let sel = doc.selection.clone();
+                        if let Some(mask) = &sel.mask {
+                            let layer = doc.active_layer_mut();
+                            for y in 0..layer.surface.height {
+                                let row = y as usize * layer.surface.width as usize;
+                                for x in 0..layer.surface.width {
+                                    if mask[row + x as usize] > 0 {
+                                        layer.surface.set_pixel(x, y, [0, 0, 0, 0]);
+                                    }
+                                }
+                            }
+                        } else {
+                            doc.active_layer_mut().surface.clear();
+                        }
+                        self.mesh_warp = Some(MeshWarp::new(
+                            surf,
+                            bounds,
+                            backup,
+                            layer_idx,
+                            self.tool_settings.mesh_warp_grid,
+                        ));
+                        self.active_tool = ToolId::MeshWarp;
+                        self.refresh_interactive_overlay();
+                        self.set_toast("Mesh Warp: drag lattice points to bend smoothly, Enter to commit!".to_string());
+                    }
+                }
+                AppAction::VectorPenStroke => {
+                    self.stroke_vector_path();
+                }
+                AppAction::VectorPenFill => {
+                    if self.vector_path.nodes.len() >= 3 {
+                        let col = self.primary_color;
+                        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                            let sel = doc.selection.clone();
+                            doc.active_layer_mut().rasterize();
+                            let dirty = self.vector_path.fill_into(&mut doc.active_layer_mut().surface, &sel, col);
+                            doc.active_layer_mut().mark_modified();
+                            doc.mark_dirty_rect(dirty);
+                            doc.push_history("Fill Vector Path");
+                            self.set_toast("Filled Bezier vector path!".to_string());
+                        }
+                    }
+                }
+                AppAction::VectorPenToSelection => {
+                    if self.vector_path.nodes.len() >= 3 {
+                        let mode = self.tool_settings.selection_mode;
+                        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                            self.vector_path.to_selection(&mut doc.selection, mode);
+                            doc.push_history("Path to Selection");
+                            self.set_toast("Converted Bezier path to selection!".to_string());
+                        }
+                    }
+                }
+                AppAction::ExtractImagePalette => {
+                    if let Some(doc) = self.active_doc() {
+                        let extracted = adjustments::extract_dominant_palette(&doc.composite, 12);
+                        if !extracted.is_empty() {
+                            for (i, c) in extracted.into_iter().enumerate() {
+                                if i < self.config.palette.len() {
+                                    self.config.palette[i] = c;
+                                } else {
+                                    self.config.palette.push(c);
+                                }
+                            }
+                            self.config.save();
+                            self.set_toast("Extracted 12 dominant colors into your Palette!".to_string());
+                        }
+                    }
+                }
+                AppAction::LoadReferenceImage => {
+                    if let Some(path) = io::pick_reference_image() {
+                        if let Ok(LoadedDocument::Flat(surf)) = io::load_file(&path) {
+                            let ci = ColorImage::from_rgba_unmultiplied(
+                                [surf.width as usize, surf.height as usize],
+                                &surf.data,
+                            );
+                            let tex = ctx.load_texture("paintit_reference_image", ci, TextureOptions::LINEAR);
+                            self.ref_image = Some(surf);
+                            self.ref_image_tex = Some(tex);
+                            self.ref_zoom = 1.0;
+                            self.ref_pan = [0.0, 0.0];
+                            self.ref_flip_h = false;
+                            self.ref_window_tab = 1;
+                            self.show_navigator_panel = true;
+                            self.set_toast("Reference image loaded — click it to sample colors!".to_string());
+                        } else {
+                            self.set_toast("Failed to load reference image".to_string());
+                        }
+                    }
+                }
+                AppAction::OpenTimelapseDialog => {
+                    let last_idx = self
+                        .active_doc()
+                        .map(|d| d.timelapse.len().saturating_sub(1))
+                        .unwrap_or(0);
+                    self.timelapse_dialog = Some(TimelapseDialog {
+                        frame_idx: last_idx,
+                        playing: false,
+                        fps: 8.0,
+                        accum: 0.0,
+                        preview_tex: None,
+                    });
+                }
+                AppAction::OpenSpriteSheetDialog => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.sync_active_to_frame();
+                        let n = doc.animation.frames.len() as u32;
+                        let default_cols = (n as f32).sqrt().ceil().clamp(1.0, 16.0) as u32;
+                        self.spritesheet_dialog = Some(SpriteSheetDialog {
+                            columns: default_cols,
+                            padding: 2,
+                        });
+                    }
+                }
+                AppAction::ExportAnimationGif => {
+                    let msg = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        doc.sync_active_to_frame();
+                        let name = format!("{}.gif", doc.title.split('.').next().unwrap_or("animation"));
+                        let n_frames = doc.animation.frames.len();
+                        io::pick_save_gif(&name).map(|path| match doc.animation.export_gif(&path, doc.width, doc.height) {
+                            Ok(bytes) => format!(
+                                "Exported Animated GIF ({n_frames} frames, {:.1} KB)!",
+                                bytes as f64 / 1024.0
+                            ),
+                            Err(e) => format!("GIF export failed: {e}"),
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(m) = msg {
+                        self.set_toast(m);
+                    }
+                }
+                AppAction::ExportAnimationPngSeq => {
+                    let msg = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        doc.sync_active_to_frame();
+                        io::pick_export_folder("Select Folder for PNG Frame Sequence").map(|dir| {
+                            match doc.animation.export_png_sequence(&dir, doc.width, doc.height) {
+                                Ok(n) => format!("Exported {n} PNG frames to {}", dir.display()),
+                                Err(e) => format!("PNG sequence failed: {e}"),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(m) = msg {
+                        self.set_toast(m);
+                    }
+                }
                 AppAction::QuickAutoLevel => self.apply_instant_adjustment("Auto-Level", adjustments::auto_level),
                 AppAction::QuickBlackAndWhite => {
                     self.apply_instant_adjustment("Black and White", adjustments::black_and_white)
@@ -1638,6 +2018,7 @@ impl PaintItApp {
                             initial_config: cfg,
                             source_surface: src,
                             target_layer_index: doc.active_layer,
+                            editing_adjustment_layer: false,
                             histogram: hist,
                             split_preview: false,
                             split_ratio: 0.5,
@@ -1669,6 +2050,8 @@ impl PaintItApp {
                         self.active_tool = tool;
                         if tool == ToolId::PerspectiveWarp && self.perspective_transform.is_none() {
                             self.process_actions(ctx, vec![AppAction::StartPerspectiveTransform]);
+                        } else if tool == ToolId::MeshWarp && self.mesh_warp.is_none() {
+                            self.process_actions(ctx, vec![AppAction::StartMeshWarp]);
                         }
                     }
                 }
@@ -1711,6 +2094,41 @@ impl PaintItApp {
                     self.cancel_interactive();
                 }
             }
+        }
+    }
+
+    fn stroke_vector_path(&mut self) {
+        if self.vector_path.nodes.len() < 2 {
+            return;
+        }
+        let col = self.primary_color;
+        let ts = self.tool_settings.clone();
+        let wrap = self.active_doc().map(|d| d.seamless_tile_mode).unwrap_or(false);
+        let tip = self.custom_brush_tip.clone();
+        let sctx = StrokeContext {
+            preset: ts.brush_preset,
+            radius: (ts.brush_width * 0.5).max(0.5),
+            hardness: ts.hardness,
+            opacity: ts.brush_opacity,
+            antialiasing: ts.antialiasing,
+            alpha_blending: ts.alpha_blending,
+            angle_deg: ts.brush_angle_deg,
+            pressure: 1.0,
+            symmetry: ts.symmetry,
+            radial_axes: ts.symmetry_radial_axes,
+            smart_erase_target: None,
+            smart_erase_tolerance: ts.tolerance,
+            custom_tip: tip.as_ref(),
+            wrap_tile: wrap,
+        };
+        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+            let sel = doc.selection.clone();
+            doc.active_layer_mut().rasterize();
+            let dirty = self.vector_path.stroke_with_brush(doc.active_layer_mut(), &sel, col, sctx);
+            doc.active_layer_mut().mark_modified();
+            doc.mark_dirty_rect(dirty);
+            doc.push_history("Stroke Vector Path");
+            self.set_toast(format!("Stroked Bezier path with {}!", ts.brush_preset.name()));
         }
     }
 
@@ -1782,9 +2200,12 @@ impl eframe::App for PaintItApp {
         let dt = ((now - self.last_time) as f32).clamp(0.001, 0.05);
         self.last_time = now;
 
-        // Smooth viewport zoom/pan easing (sleeps at 0% CPU when settled!)
+        // Smooth viewport zoom/pan easing & live Animation Studio playback!
         if let Some(doc) = self.active_doc_mut() {
             if doc.viewport.step_animation(dt) {
+                ctx.request_repaint();
+            }
+            if doc.step_animation(dt as f64) {
                 ctx.request_repaint();
             }
         }
@@ -1819,8 +2240,116 @@ impl eframe::App for PaintItApp {
 
         crate::ui::menu_bar::render_top_bars(ctx, self, &mut actions);
         crate::ui::panels::render_side_panels(ctx, self, &mut actions);
+
+        // Feature #11: Dockable bottom Animation Timeline Studio (F11)
+        if self.show_timeline_panel {
+            let dark = self.config.dark_mode;
+            let mut open = self.show_timeline_panel;
+            let tl_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                self.timeline_ui.draw(ctx, doc, dark, &mut open)
+            } else {
+                Vec::new()
+            };
+            self.show_timeline_panel = open;
+            for ta in tl_acts {
+                match ta {
+                    TimelineAction::SwitchFrame(idx) => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.switch_frame(idx);
+                        }
+                    }
+                    TimelineAction::AddBlankFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.add_blank_frame();
+                        }
+                    }
+                    TimelineAction::DuplicateFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.duplicate_frame();
+                        }
+                    }
+                    TimelineAction::DeleteFrame(idx) => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.delete_frame(idx);
+                        }
+                    }
+                    TimelineAction::MoveFrame(from, to) => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.move_frame(from, to);
+                        }
+                    }
+                    TimelineAction::ReverseFrames => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.reverse_frames();
+                        }
+                    }
+                    TimelineAction::TogglePlay => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.sync_active_to_frame();
+                            doc.animation.playing = !doc.animation.playing;
+                            doc.animation.accum_secs = 0.0;
+                            doc.mark_dirty_all();
+                        }
+                    }
+                    TimelineAction::ExportGif => actions.push(AppAction::ExportAnimationGif),
+                    TimelineAction::OpenSpriteSheetDialog => actions.push(AppAction::OpenSpriteSheetDialog),
+                    TimelineAction::ExportPngSequence => actions.push(AppAction::ExportAnimationPngSeq),
+                    TimelineAction::OnionChanged => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.sync_active_to_frame();
+                            doc.mark_dirty_all();
+                        }
+                    }
+                }
+            }
+        }
+
         crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
         crate::ui::dialogs::render_dialogs(ctx, self, &mut actions);
+
+        // Alternate History Pop-out Version Control Graph Window!
+        if self.history_graph.open {
+            let dark = self.config.dark_mode;
+            let hg_acts = if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                self.history_graph
+                    .show(ctx, doc, &mut self.config.history_settings, dark)
+            } else {
+                Vec::new()
+            };
+            for ha in hg_acts {
+                match ha {
+                    HistoryGraphAction::JumpToNode(nid) => actions.push(AppAction::JumpHistoryNode(nid)),
+                    HistoryGraphAction::ForkBranch(name) => actions.push(AppAction::ForkHistoryBranch(name)),
+                    HistoryGraphAction::DeleteBranch(bid) => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            if doc.history.delete_branch(bid) {
+                                self.set_toast("Deleted alternate timeline branch".to_string());
+                            }
+                        }
+                    }
+                    HistoryGraphAction::PruneNow => {
+                        let hs = self.config.history_settings.clone();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.history_settings = hs.clone();
+                            doc.history.prune_with_settings(&hs);
+                        }
+                        self.set_toast("Pruned history tree according to settings".to_string());
+                    }
+                    HistoryGraphAction::SettingsChanged => {
+                        let hs = self.config.history_settings.clone();
+                        for doc in &mut self.documents {
+                            doc.history_settings = hs.clone();
+                        }
+                        self.config.save();
+                    }
+                }
+            }
+        }
 
         if !actions.is_empty() {
             self.process_actions(ctx, actions);

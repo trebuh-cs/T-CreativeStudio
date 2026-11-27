@@ -343,6 +343,8 @@ pub struct StrokeContext<'a> {
     pub smart_erase_target: Option<[u8; 4]>,
     pub smart_erase_tolerance: f32,
     pub custom_tip: Option<&'a CustomBrushTip>,
+    /// Feature #12: Seamless Tile / Wrap-Around Painting Mode!
+    pub wrap_tile: bool,
 }
 
 #[inline]
@@ -522,6 +524,30 @@ fn stroke_mask_segment(
     dirty
 }
 
+/// Paint directly onto a `Selection` mask when Quick Mask Mode is active (LMB/White = select, Eraser/Black = deselect)!
+pub fn stroke_quick_mask_segment(
+    selection: &mut Selection,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    select_value: u8,
+    ctx: StrokeContext<'_>,
+) -> IntRect {
+    let w = selection.width;
+    let h = selection.height;
+    let mask = selection
+        .mask
+        .get_or_insert_with(|| vec![0u8; (w as usize) * (h as usize)]);
+    let dummy_sel = Selection::new(w, h);
+    let col = ColorRgba::from_rgb(select_value, select_value, select_value);
+    let segs = symmetry_segments(p0, p1, w as f32, h as f32, ctx.symmetry, ctx.radial_axes);
+    let mut dirty = IntRect::default();
+    for (a, b) in segs {
+        let r = stroke_mask_segment(mask, w, h, &dummy_sel, a, b, col, ctx);
+        dirty = dirty.union(r);
+    }
+    dirty
+}
+
 pub fn stroke_surface_segment(
     surface: &mut Surface,
     selection: &Selection,
@@ -562,17 +588,39 @@ pub fn stroke_surface_segment(
     let spacing = (eff_r * spacing_mult).clamp(0.65, 12.0);
     let steps = (dist / spacing).ceil().max(1.0) as usize;
 
+    let sw = surface.width as f32;
+    let sh = surface.height as f32;
+    let margin = eff_r * 2.2 + 4.0;
     let mut dirty = IntRect::default();
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
-        let cx = p0[0] + dx * t;
-        let cy = p0[1] + dy * t;
+        let mut cx = p0[0] + dx * t;
+        let mut cy = p0[1] + dy * t;
         let seed = ((cx * 13.0) as i32 as u32)
             .wrapping_mul(2654435761)
             ^ ((cy * 17.0) as i32 as u32).wrapping_mul(2246822519)
             ^ (i as u32);
-        let r = stamp_procedural_dab(surface, selection, cx, cy, eff_r, dir_angle, seed, color, ctx);
-        dirty = dirty.union(r);
+        if ctx.wrap_tile && sw > 0.0 && sh > 0.0 {
+            cx = cx.rem_euclid(sw);
+            cy = cy.rem_euclid(sh);
+            for oy in [-sh, 0.0, sh] {
+                let wy = cy + oy;
+                if wy + margin < 0.0 || wy - margin > sh {
+                    continue;
+                }
+                for ox in [-sw, 0.0, sw] {
+                    let wx = cx + ox;
+                    if wx + margin < 0.0 || wx - margin > sw {
+                        continue;
+                    }
+                    let r = stamp_procedural_dab(surface, selection, wx, wy, eff_r, dir_angle, seed, color, ctx);
+                    dirty = dirty.union(r);
+                }
+            }
+        } else {
+            let r = stamp_procedural_dab(surface, selection, cx, cy, eff_r, dir_angle, seed, color, ctx);
+            dirty = dirty.union(r);
+        }
     }
     dirty
 }
@@ -1048,6 +1096,7 @@ pub fn render_brush_preview(preset: BrushPreset, dark_mode: bool, custom_tip: Op
             },
             smart_erase_tolerance: 30.0,
             custom_tip,
+            wrap_tile: false,
         };
         stroke_surface_segment(&mut surf, &sel, prev, [x, y], col, ctx);
         prev = [x, y];

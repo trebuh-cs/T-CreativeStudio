@@ -1,14 +1,50 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use serde::{Deserialize, Serialize};
 
 use super::blend::BlendMode;
 use super::layer::{Layer, LayerKind};
 use super::selection::Selection;
 use super::styles::LayerStyle;
 use super::surface::Surface;
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistorySettings {
+    /// Maximum undo depth kept along a single branch (generous default: 120!)
+    pub max_tree_length: usize,
+    /// Maximum number of simultaneous alternate timelines/branches (default: 12)
+    pub max_branches: usize,
+    /// Maximum age in minutes for inactive alternate branches before pruning (default: 180 = 3 hrs; 0 = unlimited)
+    pub max_branch_age_mins: u32,
+    /// Number of consecutive `Ctrl+Z` steps before a new edit automatically forks an alternate timeline (default: 5)
+    pub min_undo_for_branch: usize,
+    /// Total snapshot node cap across all timelines combined to keep RAM healthy (default: 350)
+    pub max_total_nodes: usize,
+}
+
+impl Default for HistorySettings {
+    fn default() -> Self {
+        Self {
+            max_tree_length: 120,
+            max_branches: 12,
+            max_branch_age_mins: 180,
+            min_undo_for_branch: 5,
+            max_total_nodes: 350,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CompressedLayer {
@@ -38,75 +74,494 @@ pub struct DocumentSnapshot {
 }
 
 #[derive(Clone)]
-pub struct HistoryEntry {
-    pub action_name: String,
-    pub snapshot: DocumentSnapshot,
+pub struct HistoryBranch {
+    pub id: u64,
+    pub name: String,
+    pub color_rgb: [u8; 3],
+    #[allow(dead_code)]
+    pub created_at: f64,
+    pub last_touched: f64,
+    pub head_node: u64,
 }
 
-pub struct HistoryStack {
-    pub entries: Vec<HistoryEntry>,
-    pub current: usize,
-    pub max_entries: usize,
+#[derive(Clone)]
+pub struct HistoryNode {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+    pub branch_id: u64,
+    pub action_name: String,
+    #[allow(dead_code)]
+    pub created_at: f64,
+    pub snapshot: DocumentSnapshot,
+    /// Tiny preview thumbnail so the Alternate-History graph can show visual previews of every timeline!
+    pub preview_thumb: Surface,
 }
+
+/// Branching "Version Control" History Tree (Alternate History)!
+/// Supports normal linear Undo/Redo, plus automatic branching when undoing >= `min_undo_for_branch` steps
+/// and making a new edit, manual branch forking, visual timeline graph browsing, and smart pruning!
+pub struct HistoryStack {
+    pub nodes: HashMap<u64, HistoryNode>,
+    pub branches: Vec<HistoryBranch>,
+    pub root_id: u64,
+    pub current_id: u64,
+    pub next_node_id: u64,
+    pub next_branch_id: u64,
+    /// Consecutive undo steps performed since the last push/redo-to-head.
+    pub undo_streak: usize,
+    /// Cached linear path from root -> current branch tip (so the compact History panel renders in O(1)!).
+    pub active_line: Vec<u64>,
+    pub active_line_cursor: usize,
+    pub last_fork_notice: Option<String>,
+}
+
+const BRANCH_PALETTE: [[u8; 3]; 8] = [
+    [30, 238, 118],  // TPX Emerald (Main)
+    [73, 236, 193],  // TPX Mint
+    [95, 175, 255],  // Sky Cyan
+    [255, 185, 65],  // Warm Amber
+    [205, 120, 255], // Neon Violet
+    [255, 105, 130], // Coral Pink
+    [165, 245, 70],  // Acid Lime
+    [255, 145, 85],  // Sunset Orange
+];
 
 impl HistoryStack {
-    pub fn new(initial_name: impl Into<String>, snapshot: DocumentSnapshot) -> Self {
+    pub fn new(initial_name: impl Into<String>, snapshot: DocumentSnapshot, thumb: Surface) -> Self {
+        let now = now_unix_secs();
+        let root = HistoryNode {
+            id: 1,
+            parent: None,
+            children: Vec::new(),
+            branch_id: 1,
+            action_name: initial_name.into(),
+            created_at: now,
+            snapshot,
+            preview_thumb: thumb,
+        };
+        let mut nodes = HashMap::new();
+        nodes.insert(1, root);
+        let main_branch = HistoryBranch {
+            id: 1,
+            name: "Main".to_string(),
+            color_rgb: BRANCH_PALETTE[0],
+            created_at: now,
+            last_touched: now,
+            head_node: 1,
+        };
         Self {
-            entries: vec![HistoryEntry {
-                action_name: initial_name.into(),
-                snapshot,
-            }],
-            current: 0,
-            max_entries: 64,
+            nodes,
+            branches: vec![main_branch],
+            root_id: 1,
+            current_id: 1,
+            next_node_id: 2,
+            next_branch_id: 2,
+            undo_streak: 0,
+            active_line: vec![1],
+            active_line_cursor: 0,
+            last_fork_notice: None,
         }
     }
 
-    pub fn push(&mut self, action_name: impl Into<String>, snapshot: DocumentSnapshot) {
-        self.entries.truncate(self.current + 1);
-        self.entries.push(HistoryEntry {
+    pub fn current_branch_id(&self) -> u64 {
+        self.nodes
+            .get(&self.current_id)
+            .map(|n| n.branch_id)
+            .unwrap_or(1)
+    }
+
+    pub fn branch_by_id(&self, id: u64) -> Option<&HistoryBranch> {
+        self.branches.iter().find(|b| b.id == id)
+    }
+
+    pub fn branch_by_id_mut(&mut self, id: u64) -> Option<&mut HistoryBranch> {
+        self.branches.iter_mut().find(|b| b.id == id)
+    }
+
+    /// Push a new edit onto the history tree.
+    /// If the user undid `>= settings.min_undo_for_branch` steps (or `force_fork` is true) and the current
+    /// node already has children, automatically forks a new **Alternate Timeline** instead of destroying redo history!
+    pub fn push_with_settings(
+        &mut self,
+        action_name: impl Into<String>,
+        snapshot: DocumentSnapshot,
+        thumb: Surface,
+        settings: &HistorySettings,
+        force_fork: bool,
+    ) {
+        let now = now_unix_secs();
+        let cur_id = self.current_id;
+        let has_children = self
+            .nodes
+            .get(&cur_id)
+            .map(|n| !n.children.is_empty())
+            .unwrap_or(false);
+        let cur_branch_id = self.current_branch_id();
+
+        let should_fork = has_children
+            && (force_fork || self.undo_streak >= settings.min_undo_for_branch.max(1));
+
+        let target_branch_id = if should_fork {
+            // Create a brand new Alternate Timeline!
+            let bid = self.next_branch_id;
+            self.next_branch_id += 1;
+            let color = BRANCH_PALETTE[((bid - 1) as usize) % BRANCH_PALETTE.len()];
+            let name = format!("Timeline {bid}");
+            let parent_action = self
+                .nodes
+                .get(&cur_id)
+                .map(|n| n.action_name.clone())
+                .unwrap_or_default();
+            self.branches.push(HistoryBranch {
+                id: bid,
+                name: name.clone(),
+                color_rgb: color,
+                created_at: now,
+                last_touched: now,
+                head_node: cur_id,
+            });
+            self.last_fork_notice = Some(format!("Forked {name} from '{parent_action}'!"));
+            bid
+        } else {
+            // Standard linear overwrite: discard only same-branch future nodes (preserve other alternate branches!)
+            if has_children {
+                let to_prune: Vec<u64> = self
+                    .nodes
+                    .get(&cur_id)
+                    .map(|n| {
+                        n.children
+                            .iter()
+                            .copied()
+                            .filter(|cid| {
+                                self.nodes
+                                    .get(cid)
+                                    .map(|cn| cn.branch_id == cur_branch_id)
+                                    .unwrap_or(false)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for cid in to_prune {
+                    self.remove_subtree_only_branch(cid, cur_branch_id);
+                }
+                let valid_ids: HashSet<u64> = self.nodes.keys().copied().collect();
+                if let Some(cur) = self.nodes.get_mut(&cur_id) {
+                    cur.children.retain(|cid| valid_ids.contains(cid));
+                }
+            }
+            cur_branch_id
+        };
+
+        let new_id = self.next_node_id;
+        self.next_node_id += 1;
+        let node = HistoryNode {
+            id: new_id,
+            parent: Some(cur_id),
+            children: Vec::new(),
+            branch_id: target_branch_id,
             action_name: action_name.into(),
+            created_at: now,
             snapshot,
-        });
-        if self.entries.len() > self.max_entries {
-            let overflow = self.entries.len() - self.max_entries;
-            self.entries.drain(0..overflow);
+            preview_thumb: thumb,
+        };
+        self.nodes.insert(new_id, node);
+        if let Some(parent) = self.nodes.get_mut(&cur_id) {
+            parent.children.push(new_id);
         }
-        self.current = self.entries.len() - 1;
+        if let Some(br) = self.branch_by_id_mut(target_branch_id) {
+            br.head_node = new_id;
+            br.last_touched = now;
+        }
+
+        self.current_id = new_id;
+        self.undo_streak = 0;
+        self.prune_with_settings(settings);
+        self.rebuild_active_line();
+    }
+
+    /// Manually fork a named Alternate Timeline from the current node right now!
+    pub fn fork_manual_branch(&mut self, custom_name: Option<String>, settings: &HistorySettings) -> u64 {
+        let Some(cur) = self.nodes.get(&self.current_id).cloned() else {
+            return self.current_branch_id();
+        };
+        let now = now_unix_secs();
+        let bid = self.next_branch_id;
+        self.next_branch_id += 1;
+        let name = custom_name.unwrap_or_else(|| format!("Timeline {bid}"));
+        let color = BRANCH_PALETTE[((bid - 1) as usize) % BRANCH_PALETTE.len()];
+        let new_id = self.next_node_id;
+        self.next_node_id += 1;
+
+        self.branches.push(HistoryBranch {
+            id: bid,
+            name: name.clone(),
+            color_rgb: color,
+            created_at: now,
+            last_touched: now,
+            head_node: new_id,
+        });
+        let fork_node = HistoryNode {
+            id: new_id,
+            parent: Some(self.current_id),
+            children: Vec::new(),
+            branch_id: bid,
+            action_name: format!("Fork: {name}"),
+            created_at: now,
+            snapshot: cur.snapshot,
+            preview_thumb: cur.preview_thumb,
+        };
+        self.nodes.insert(new_id, fork_node);
+        if let Some(p) = self.nodes.get_mut(&self.current_id) {
+            p.children.push(new_id);
+        }
+        self.current_id = new_id;
+        self.undo_streak = 0;
+        self.prune_with_settings(settings);
+        self.rebuild_active_line();
+        bid
     }
 
     pub fn can_undo(&self) -> bool {
-        self.current > 0
+        self.nodes
+            .get(&self.current_id)
+            .and_then(|n| n.parent)
+            .is_some()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.current + 1 < self.entries.len()
+        self.active_line_cursor + 1 < self.active_line.len()
     }
 
     pub fn undo(&mut self) -> Option<&DocumentSnapshot> {
-        if self.can_undo() {
-            self.current -= 1;
-            Some(&self.entries[self.current].snapshot)
-        } else {
-            None
-        }
+        let parent_id = self.nodes.get(&self.current_id)?.parent?;
+        self.current_id = parent_id;
+        self.undo_streak += 1;
+        self.rebuild_active_line();
+        self.nodes.get(&self.current_id).map(|n| &n.snapshot)
     }
 
     pub fn redo(&mut self) -> Option<&DocumentSnapshot> {
-        if self.can_redo() {
-            self.current += 1;
-            Some(&self.entries[self.current].snapshot)
+        if self.active_line_cursor + 1 < self.active_line.len() {
+            let next_id = self.active_line[self.active_line_cursor + 1];
+            self.current_id = next_id;
+            self.undo_streak = self.undo_streak.saturating_sub(1);
+            self.rebuild_active_line();
+            self.nodes.get(&self.current_id).map(|n| &n.snapshot)
         } else {
             None
         }
     }
 
-    pub fn jump_to(&mut self, index: usize) -> Option<&DocumentSnapshot> {
-        if index < self.entries.len() && index != self.current {
-            self.current = index;
-            Some(&self.entries[self.current].snapshot)
-        } else {
-            None
+    /// Jump to ANY node in ANY timeline by its `node_id`!
+    pub fn jump_to_node(&mut self, node_id: u64) -> Option<&DocumentSnapshot> {
+        if !self.nodes.contains_key(&node_id) || node_id == self.current_id {
+            return None;
         }
+        // Compute distance if jumping backward along current lineage so undo_streak reflects it naturally
+        if let Some(pos) = self.active_line.iter().position(|&id| id == node_id) {
+            if pos < self.active_line_cursor {
+                self.undo_streak += self.active_line_cursor - pos;
+            } else {
+                self.undo_streak = 0;
+            }
+        } else {
+            self.undo_streak = 0;
+        }
+        self.current_id = node_id;
+        let bid = self.current_branch_id();
+        if let Some(br) = self.branch_by_id_mut(bid) {
+            br.last_touched = now_unix_secs();
+        }
+        self.rebuild_active_line();
+        self.nodes.get(&self.current_id).map(|n| &n.snapshot)
+    }
+
+    /// Jump by index along `active_line` (for the compact History panel).
+    pub fn jump_to(&mut self, active_line_idx: usize) -> Option<&DocumentSnapshot> {
+        let &nid = self.active_line.get(active_line_idx)?;
+        self.jump_to_node(nid)
+    }
+
+    /// Delete an entire inactive alternate branch (protects the currently active lineage).
+    pub fn delete_branch(&mut self, branch_id: u64) -> bool {
+        let active_set = self.active_lineage_set();
+        if self.current_branch_id() == branch_id || self.branches.len() <= 1 {
+            return false;
+        }
+        let ids_to_remove: Vec<u64> = self
+            .nodes
+            .values()
+            .filter(|n| n.branch_id == branch_id && !active_set.contains(&n.id) && n.id != self.root_id)
+            .map(|n| n.id)
+            .collect();
+        // Only remove nodes that do not have children belonging to other surviving branches
+        let mut removed_any = false;
+        let remove_set: HashSet<u64> = ids_to_remove.iter().copied().collect();
+        for &id in &ids_to_remove {
+            let has_external_child = self
+                .nodes
+                .get(&id)
+                .map(|n| n.children.iter().any(|c| !remove_set.contains(c)))
+                .unwrap_or(false);
+            if !has_external_child {
+                self.nodes.remove(&id);
+                removed_any = true;
+            }
+        }
+        let valid_ids: HashSet<u64> = self.nodes.keys().copied().collect();
+        for n in self.nodes.values_mut() {
+            n.children.retain(|c| valid_ids.contains(c));
+        }
+        self.branches.retain(|b| b.id != branch_id);
+        self.rebuild_active_line();
+        removed_any
+    }
+
+    pub fn prune_with_settings(&mut self, settings: &HistorySettings) {
+        let now = now_unix_secs();
+        let active_bid = self.current_branch_id();
+
+        // 1. Prune inactive branches older than max_branch_age_mins (if > 0)
+        if settings.max_branch_age_mins > 0 {
+            let max_age_secs = settings.max_branch_age_mins as f64 * 60.0;
+            let expired: Vec<u64> = self
+                .branches
+                .iter()
+                .filter(|b| b.id != active_bid && b.id != 1 && (now - b.last_touched) > max_age_secs)
+                .map(|b| b.id)
+                .collect();
+            for bid in expired {
+                self.delete_branch(bid);
+            }
+        }
+
+        // 2. Enforce max_branches by dropping least-recently-touched inactive branches
+        while self.branches.len() > settings.max_branches.max(1) {
+            let victim = self
+                .branches
+                .iter()
+                .filter(|b| b.id != active_bid)
+                .min_by(|a, b| a.last_touched.partial_cmp(&b.last_touched).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|b| b.id);
+            if let Some(vid) = victim {
+                if !self.delete_branch(vid) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // 3. Enforce max_tree_length along active lineage (advance root if single linear prefix exceeds cap)
+        let max_len = settings.max_tree_length.max(10);
+        let mut depth_chain = self.ancestors_to_root(self.current_id);
+        while depth_chain.len() > max_len {
+            let old_root = self.root_id;
+            if let Some(rnode) = self.nodes.get(&old_root) {
+                if rnode.children.len() == 1 {
+                    let next_root = rnode.children[0];
+                    self.nodes.remove(&old_root);
+                    if let Some(nr) = self.nodes.get_mut(&next_root) {
+                        nr.parent = None;
+                    }
+                    self.root_id = next_root;
+                    depth_chain = self.ancestors_to_root(self.current_id);
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // 4. Enforce max_total_nodes cap across all branches
+        let cap = settings.max_total_nodes.max(30);
+        while self.nodes.len() > cap {
+            let victim = self
+                .branches
+                .iter()
+                .filter(|b| b.id != active_bid)
+                .min_by(|a, b| a.last_touched.partial_cmp(&b.last_touched).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|b| b.id);
+            if let Some(vid) = victim {
+                if self.delete_branch(vid) {
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn remove_subtree_only_branch(&mut self, node_id: u64, branch_id: u64) {
+        let Some(node) = self.nodes.get(&node_id).cloned() else {
+            return;
+        };
+        if node.branch_id != branch_id {
+            return;
+        }
+        for c in &node.children {
+            self.remove_subtree_only_branch(*c, branch_id);
+        }
+        let still_has_children = self
+            .nodes
+            .get(&node_id)
+            .map(|n| n.children.iter().any(|c| self.nodes.contains_key(c)))
+            .unwrap_or(false);
+        if !still_has_children {
+            self.nodes.remove(&node_id);
+        }
+    }
+
+    fn ancestors_to_root(&self, start_id: u64) -> Vec<u64> {
+        let mut chain = Vec::new();
+        let mut cur = Some(start_id);
+        let mut guard = 0;
+        while let Some(id) = cur {
+            if guard > 2000 {
+                break;
+            }
+            guard += 1;
+            chain.push(id);
+            cur = self.nodes.get(&id).and_then(|n| n.parent);
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn active_lineage_set(&self) -> HashSet<u64> {
+        self.ancestors_to_root(self.current_id).into_iter().collect()
+    }
+
+    fn rebuild_active_line(&mut self) {
+        let mut line = self.ancestors_to_root(self.current_id);
+        let cursor = line.len().saturating_sub(1);
+        let active_bid = self.current_branch_id();
+
+        // Extend forward along the same branch (or first child) for Redo support
+        let mut tail = self.current_id;
+        let mut guard = 0;
+        while guard < 1000 {
+            guard += 1;
+            let next = self.nodes.get(&tail).and_then(|n| {
+                n.children
+                    .iter()
+                    .copied()
+                    .find(|cid| {
+                        self.nodes
+                            .get(cid)
+                            .map(|cn| cn.branch_id == active_bid)
+                            .unwrap_or(false)
+                    })
+                    .or_else(|| n.children.first().copied())
+            });
+            if let Some(nid) = next {
+                line.push(nid);
+                tail = nid;
+            } else {
+                break;
+            }
+        }
+        self.active_line = line;
+        self.active_line_cursor = cursor;
     }
 }
 

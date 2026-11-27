@@ -1,8 +1,8 @@
 use egui::{vec2, Align, Color32, ComboBox, Layout, RichText, Stroke, Ui};
 
 use crate::app::{AppAction, PaintItApp};
-use crate::effects::{CurveChannel, EffectConfig};
-use crate::engine::{AlignKind, SelectionCombineMode};
+use crate::effects::{CurveChannel, DitherMode, EffectConfig};
+use crate::engine::{AlignKind, ColorRgba, SelectionCombineMode};
 use crate::tools::{
     text::system_fonts, BrushPreset, DashStyle, FloodMode, GradientKind, GradientMode,
     LiquifyMode, PickerSampleMode, ShapeDrawMode, ShapeKind, SymmetryMode, TextAlign, ToolId,
@@ -77,6 +77,24 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::OpenExportDialog);
                 ui.close_menu();
             }
+            if ui.button("Timelapse Player & GIF Export...").clicked() {
+                actions.push(AppAction::OpenTimelapseDialog);
+                ui.close_menu();
+            }
+            ui.menu_button("Export Animation", |ui| {
+                if ui.button("Export Animated GIF...").clicked() {
+                    actions.push(AppAction::ExportAnimationGif);
+                    ui.close_menu();
+                }
+                if ui.button("Export Game Sprite Sheet PNG...").clicked() {
+                    actions.push(AppAction::OpenSpriteSheetDialog);
+                    ui.close_menu();
+                }
+                if ui.button("Export PNG Frame Sequence...").clicked() {
+                    actions.push(AppAction::ExportAnimationPngSeq);
+                    ui.close_menu();
+                }
+            });
             ui.separator();
             if ui.button("Load Custom Brush Tip PNG...").clicked() {
                 actions.push(AppAction::LoadCustomBrushTip);
@@ -167,6 +185,18 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::OpenRefineSelectionDialog);
                 ui.close_menu();
             }
+            if ui.button("Color Range Selection...").clicked() {
+                actions.push(AppAction::OpenColorRangeDialog);
+                ui.close_menu();
+            }
+            let qmask = app.active_doc().map(|d| d.quick_mask_mode).unwrap_or(false);
+            if ui
+                .button(if qmask { "Exit Quick Mask Mode   (Shift+Q)" } else { "Quick Mask Selection Paint   (Shift+Q)" })
+                .clicked()
+            {
+                actions.push(AppAction::ToggleQuickMask);
+                ui.close_menu();
+            }
         });
 
         // VIEW
@@ -197,6 +227,8 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             if let Some(doc) = app.active_doc_mut() {
                 ui.checkbox(&mut doc.show_guides, "Show Guides");
                 ui.checkbox(&mut doc.snap_to_guides, "Snap to Guides & Center");
+                ui.separator();
+                ui.checkbox(&mut doc.seamless_tile_mode, "Seamless Tile / Wrap-Around Mode (3x3)");
             }
             if ui.button("Clear All Guides").clicked() {
                 actions.push(AppAction::ClearGuides);
@@ -226,6 +258,10 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             }
             if ui.button("Perspective / 4-Corner Transform   (V)").clicked() {
                 actions.push(AppAction::StartPerspectiveTransform);
+                ui.close_menu();
+            }
+            if ui.button("Mesh Warp (3x3 / 4x4 Grid)   (D)").clicked() {
+                actions.push(AppAction::StartMeshWarp);
                 ui.close_menu();
             }
             ui.separator();
@@ -281,6 +317,67 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::AddGroup);
                 ui.close_menu();
             }
+            ui.menu_button("Add Adjustment Layer (Non-Destructive)", |ui| {
+                if ui.button("Brightness / Contrast").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::BrightnessContrast { brightness: 10.0, contrast: 15.0 }));
+                    ui.close_menu();
+                }
+                if ui.button("Hue / Saturation").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::HueSaturation { hue: 0.0, saturation: 120.0, lightness: 0.0 }));
+                    ui.close_menu();
+                }
+                if ui.button("Curves").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::Curves {
+                        points: vec![[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]],
+                        channel: CurveChannel::Rgb,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Levels").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::Levels {
+                        in_black: 10, in_white: 245, gamma: 1.0, out_black: 0, out_white: 255,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Color Balance").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::ColorBalance {
+                        shadows: [0.0; 3], midtones: [8.0, 0.0, -8.0], highlights: [0.0; 3],
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Shadows / Highlights").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::ShadowsHighlights {
+                        shadows_lift: 25.0, highlights_recover: 20.0,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Selective Color").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::SelectiveColor {
+                        target_hue: 0.0, hue_shift: 15.0, sat_shift: 20.0, light_shift: 0.0,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Gradient Map").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::GradientMap {
+                        dark: ColorRgba::from_rgb(16, 18, 42),
+                        mid: ColorRgba::TPX_EMERALD,
+                        light: ColorRgba::from_rgb(245, 250, 232),
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Black & White").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::BlackAndWhite));
+                    ui.close_menu();
+                }
+                if ui.button("Invert Colors").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::InvertColors));
+                    ui.close_menu();
+                }
+                if ui.button("Sepia").clicked() {
+                    actions.push(AppAction::AddAdjustmentLayer(EffectConfig::Sepia));
+                    ui.close_menu();
+                }
+            });
             if ui.button("Delete Layer   (Ctrl+Shift+Del)").clicked() {
                 actions.push(AppAction::DeleteLayer);
                 ui.close_menu();
@@ -437,6 +534,43 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 }));
                 ui.close_menu();
             }
+            if ui.button("Color Balance (Shadows / Mid / Highlights)...").clicked() {
+                actions.push(AppAction::OpenEffect(EffectConfig::ColorBalance {
+                    shadows: [0.0; 3],
+                    midtones: [0.0; 3],
+                    highlights: [0.0; 3],
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Shadows / Highlights Recovery...").clicked() {
+                actions.push(AppAction::OpenEffect(EffectConfig::ShadowsHighlights {
+                    shadows_lift: 25.0,
+                    highlights_recover: 20.0,
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Selective Color (Per-Hue)...").clicked() {
+                actions.push(AppAction::OpenEffect(EffectConfig::SelectiveColor {
+                    target_hue: 0.0,
+                    hue_shift: 0.0,
+                    sat_shift: 20.0,
+                    light_shift: 0.0,
+                }));
+                ui.close_menu();
+            }
+            if ui.button("Gradient Map...").clicked() {
+                actions.push(AppAction::OpenEffect(EffectConfig::GradientMap {
+                    dark: ColorRgba::from_rgb(16, 18, 42),
+                    mid: ColorRgba::TPX_EMERALD,
+                    light: ColorRgba::from_rgb(245, 250, 232),
+                }));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Extract Dominant Palette from Image").clicked() {
+                actions.push(AppAction::ExtractImagePalette);
+                ui.close_menu();
+            }
         });
 
         // EFFECTS
@@ -509,8 +643,100 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     actions.push(AppAction::OpenEffect(EffectConfig::Vignette { radius: 0.75, density: 0.65 }));
                     ui.close_menu();
                 }
+                if ui.button("Cinematic Bloom & Anamorphic Streaks...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::CinematicBloom {
+                        threshold: 175.0,
+                        intensity: 0.85,
+                        anamorphic_streak: 24.0,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Vintage 35mm Film Look...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::VintageFilm {
+                        grain: 24.0,
+                        fade: 0.22,
+                        warmth: 0.3,
+                        seed: 1994,
+                    }));
+                    ui.close_menu();
+                }
             });
-            ui.menu_button("Stylize", |ui| {
+            ui.menu_button("Stylize & Retro", |ui| {
+                if ui.button("Chromatic Aberration (RGB Split)...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::ChromaticAberration {
+                        strength: 8.0,
+                        radial: true,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Glitch / VHS RGB Split...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::GlitchVhs {
+                        intensity: 0.55,
+                        slice_count: 14,
+                        rgb_shift: 7.0,
+                        seed: 2077,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Comic Halftone Screen...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::ComicHalftone {
+                        dot_size: 7.0,
+                        angle: 30.0,
+                        color_mode: true,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("CRT Monitor / Retro Scanlines...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::CrtScanlines {
+                        line_spacing: 3,
+                        darkness: 0.45,
+                        curvature: 0.18,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Retro Dithering (Bayer 4x4 / Floyd-Steinberg)...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::RetroDither {
+                        levels: 4,
+                        mode: DitherMode::Bayer4x4,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Duotone Colorizer...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::Duotone {
+                        shadow: ColorRgba::from_rgb(20, 24, 58),
+                        highlight: ColorRgba::TPX_EMERALD,
+                        contrast: 1.15,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Pixel Sort Glitch...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::PixelSort {
+                        low_thresh: 0.25,
+                        high_thresh: 0.85,
+                        vertical: false,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Kuwahara Painterly...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::Kuwahara { radius: 4 }));
+                    ui.close_menu();
+                }
+                if ui.button("Stained Glass (Voronoi Mosaic)...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::StainedGlass {
+                        cell_size: 28,
+                        border_width: 1.6,
+                        seed: 42,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("ASCII / Matrix Block Art...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::AsciiMatrix {
+                        cell_size: 8,
+                        green_matrix: true,
+                    }));
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Edge Detect...").clicked() {
                     actions.push(AppAction::OpenEffect(EffectConfig::EdgeDetect { angle: 45.0 }));
                     ui.close_menu();
@@ -525,6 +751,22 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 }
             });
             ui.menu_button("Distort", |ui| {
+                if ui.button("Kaleidoscope Mirror...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::Kaleidoscope {
+                        segments: 8,
+                        rotation: 0.0,
+                    }));
+                    ui.close_menu();
+                }
+                if ui.button("Wave / Water Ripple...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::WaveRipple {
+                        amplitude: 10.0,
+                        wavelength: 48.0,
+                        phase: 0.0,
+                    }));
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Pixelate...").clicked() {
                     actions.push(AppAction::OpenEffect(EffectConfig::Pixelate { cell_size: 8 }));
                     ui.close_menu();
@@ -575,6 +817,17 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             ui.checkbox(&mut app.show_layers_panel, "Layers   (F7)");
             ui.checkbox(&mut app.show_colors_panel, "Colors   (F8)");
             ui.checkbox(&mut app.show_brushes_panel, "Brushes Library (26+ Presets)   (F9)");
+            ui.separator();
+            ui.checkbox(&mut app.show_navigator_panel, "Navigator & Reference Window   (F10)");
+            ui.checkbox(&mut app.show_timeline_panel, "Animation Timeline Studio   (F11)");
+            if ui.button("Alternate History Timelines Tree...").clicked() {
+                actions.push(AppAction::OpenHistoryGraph);
+                ui.close_menu();
+            }
+            if ui.button("Timelapse Player & Export...").clicked() {
+                actions.push(AppAction::OpenTimelapseDialog);
+                ui.close_menu();
+            }
         });
 
         // HELP
@@ -586,6 +839,11 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
         });
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let tl_open = app.show_timeline_panel;
+            ui.toggle_value(&mut app.show_timeline_panel, RichText::new("Anim").color(if tl_open { TPX_EMERALD } else { ui.visuals().text_color() }))
+                .on_hover_text("Toggle Animation Timeline Studio (F11)");
+            ui.toggle_value(&mut app.show_navigator_panel, "Ref/Nav")
+                .on_hover_text("Toggle Navigator Minimap & Reference Window (F10)");
             ui.toggle_value(&mut app.show_brushes_panel, "Brushes")
                 .on_hover_text("Toggle 26+ Brush & Pen Library (F9)");
             ui.toggle_value(&mut app.show_colors_panel, "Colors")
@@ -596,6 +854,15 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 .on_hover_text("Toggle History panel (F6)");
             ui.toggle_value(&mut app.show_tools_panel, "Tools")
                 .on_hover_text("Toggle Tools panel (F5)");
+            if let Some(doc) = app.active_doc_mut() {
+                ui.separator();
+                ui.toggle_value(&mut doc.seamless_tile_mode, "Tile")
+                    .on_hover_text("Seamless 3x3 Wrap-Around Tile Painting Mode");
+                let mut qm = doc.quick_mask_mode;
+                if ui.toggle_value(&mut qm, "QMask").on_hover_text("Quick Mask Selection Paint (Shift+Q)").changed() {
+                    actions.push(AppAction::ToggleQuickMask);
+                }
+            }
         });
     });
 }
@@ -712,9 +979,15 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 .strong()
                 .color(if app.config.dark_mode { TPX_MINT } else { Color32::from_rgb(15, 115, 95) }),
         );
-        // If actively painting a layer mask, show a crisp badge!
+        // Active mode badges (Mask Mode, Quick Mask, Seamless Tile)
         if app.active_doc().map(|d| d.active_layer_ref().editing_mask).unwrap_or(false) {
             ui.label(RichText::new("[MASK MODE]").strong().color(Color32::from_rgb(255, 200, 75)));
+        }
+        if app.active_doc().map(|d| d.quick_mask_mode).unwrap_or(false) {
+            ui.label(RichText::new("[QUICK MASK]").strong().color(Color32::from_rgb(255, 90, 115)));
+        }
+        if app.active_doc().map(|d| d.seamless_tile_mode).unwrap_or(false) {
+            ui.label(RichText::new("[SEAMLESS 3x3]").strong().color(TPX_MINT));
         }
         ui.separator();
 
@@ -932,6 +1205,12 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 ui.checkbox(&mut app.tool_settings.create_smart_layers, "Editable Layer");
             }
             ToolId::LineCurve => {
+                if ui.selectable_value(&mut app.tool_settings.curve_spline_mode, true, "Spline (Smooth)").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.curve_spline_mode, false, "Cubic Bezier").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
                 if ui.add(egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=100.0).text("Width")).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
@@ -949,6 +1228,57 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 }
                 if ui.checkbox(&mut app.tool_settings.arrow_end, "End Arrow").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+            }
+            ToolId::VectorPen => {
+                let n_nodes = app.vector_path.nodes.len();
+                ui.label(RichText::new(format!("Nodes: {n_nodes}")).monospace());
+                if ui
+                    .add_enabled(n_nodes >= 2, egui::Button::new(RichText::new("Stroke w/ Brush").color(TPX_EMERALD)))
+                    .on_hover_text("Stroke this Bezier path using your active Brush/Pen preset!")
+                    .clicked()
+                {
+                    actions.push(AppAction::VectorPenStroke);
+                }
+                if ui
+                    .add_enabled(n_nodes >= 3, egui::Button::new("Fill Path"))
+                    .clicked()
+                {
+                    actions.push(AppAction::VectorPenFill);
+                }
+                if ui
+                    .add_enabled(n_nodes >= 3, egui::Button::new("To Selection"))
+                    .clicked()
+                {
+                    actions.push(AppAction::VectorPenToSelection);
+                }
+                if ui.toggle_value(&mut app.vector_path.closed, "Closed").clicked() {}
+                if ui.add_enabled(n_nodes > 0, egui::Button::new("Clear")).clicked() {
+                    app.vector_path.clear();
+                }
+            }
+            ToolId::MeshWarp => {
+                ui.label("Grid:");
+                if ui.selectable_label(app.tool_settings.mesh_warp_grid == 3, "3x3").clicked() {
+                    app.tool_settings.mesh_warp_grid = 3;
+                    if let Some(mw) = &mut app.mesh_warp {
+                        mw.reset_grid(3);
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+                if ui.selectable_label(app.tool_settings.mesh_warp_grid == 4, "4x4").clicked() {
+                    app.tool_settings.mesh_warp_grid = 4;
+                    if let Some(mw) = &mut app.mesh_warp {
+                        mw.reset_grid(4);
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+                if ui.button("Reset Grid").clicked() {
+                    if let Some(mw) = &mut app.mesh_warp {
+                        let g = app.tool_settings.mesh_warp_grid;
+                        mw.reset_grid(g);
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
                 }
             }
             ToolId::Text => {

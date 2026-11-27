@@ -10,9 +10,9 @@ use crate::engine::{ColorRgba, FloatingOverlay, Guide, GuideAxis, IntRect, Surfa
 use crate::tools::{
     brushes::{self, StrokeContext},
     fill, raster, retouch,
-    shapes::eval_cubic_bezier,
+    shapes::{eval_cubic_bezier, spline4_to_bezier},
     BrushPreset, FloatingPixels, InteractiveCurve, InteractiveGradient, InteractiveShape,
-    InteractiveText, PickerSampleMode, SymmetryMode, ToolId,
+    InteractiveText, PenNode, PickerSampleMode, SymmetryMode, ToolId,
 };
 
 use super::{draw_checkerboard_tiled, TPX_EMERALD, TPX_MINT};
@@ -105,11 +105,20 @@ fn render_viewport(
     }
 
     let response = ui.allocate_rect(view_rect, Sense::click_and_drag());
+    app.last_viewport_size = [view_rect.width().max(1.0), view_rect.height().max(1.0)];
     let painter = ui.painter_at(view_rect);
 
-    let (doc_id, doc_w, doc_h, zoom, pan) = {
+    let (doc_id, doc_w, doc_h, zoom, pan, seamless_tile, quick_mask) = {
         let doc = app.active_doc().unwrap();
-        (doc.id, doc.width, doc.height, doc.viewport.zoom, doc.viewport.pan)
+        (
+            doc.id,
+            doc.width,
+            doc.height,
+            doc.viewport.zoom,
+            doc.viewport.pan,
+            doc.seamless_tile_mode,
+            doc.quick_mask_mode,
+        )
     };
 
     let canvas_w = doc_w as f32 * zoom;
@@ -141,6 +150,26 @@ fn render_viewport(
     }
 
     if let Some(tex) = app.canvas_textures.get(&doc_id) {
+        // Feature #12: Seamless 3x3 Wrap-Around Tile Mode surrounding preview!
+        if seamless_tile {
+            let tile_tint = Color32::from_rgba_unmultiplied(255, 255, 255, 175);
+            for ty in -1..=1 {
+                for tx in -1..=1 {
+                    if tx == 0 && ty == 0 {
+                        continue;
+                    }
+                    let tr = canvas_rect.translate(vec2(tx as f32 * canvas_w, ty as f32 * canvas_h));
+                    if tr.intersects(view_rect) {
+                        painter.image(
+                            tex.id(),
+                            tr,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            tile_tint,
+                        );
+                    }
+                }
+            }
+        }
         painter.image(
             tex.id(),
             canvas_rect,
@@ -149,10 +178,25 @@ fn render_viewport(
         );
     }
 
+    // Feature #10: Quick Mask ruby-red overlay!
+    if quick_mask {
+        if let Some(qtex) = &app.quick_mask_tex {
+            painter.image(
+                qtex.id(),
+                canvas_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+
     painter.rect_stroke(
         canvas_rect,
         0.0,
-        Stroke::new(1.0, Color32::from_gray(95)),
+        Stroke::new(
+            if seamless_tile { 1.6 } else { 1.0 },
+            if seamless_tile { TPX_MINT } else { Color32::from_gray(95) },
+        ),
         egui::StrokeKind::Outside,
     );
 
@@ -663,6 +707,7 @@ fn handle_tool_input(
                 pressure: f32,
                 target: Option<[u8; 4]>,
                 tip: Option<&'a crate::tools::CustomBrushTip>,
+                wrap_tile: bool,
             ) -> StrokeContext<'a> {
                 StrokeContext {
                     preset,
@@ -678,8 +723,12 @@ fn handle_tool_input(
                     smart_erase_target: target,
                     smart_erase_tolerance: ts.tolerance,
                     custom_tip: tip,
+                    wrap_tile,
                 }
             }
+
+            let wrap_tile = app.active_doc().map(|d| d.seamless_tile_mode).unwrap_or(false);
+            let quick_mask = app.active_doc().map(|d| d.quick_mask_mode).unwrap_or(false);
 
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
@@ -695,13 +744,19 @@ fn handle_tool_input(
                             .and_then(|d| d.active_layer_ref().surface.get_pixel_checked(c[0].floor() as i32, c[1].floor() as i32));
                     }
                     let col = if secondary_pressed { app.secondary_color } else { app.primary_color };
-                    let sctx = make_ctx(&app.tool_settings, preset, app.stroke_pressure, app.smart_erase_target, app.custom_brush_tip.as_ref());
+                    let sctx = make_ctx(&app.tool_settings, preset, app.stroke_pressure, app.smart_erase_target, app.custom_brush_tip.as_ref(), wrap_tile);
                     if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
-                        let sel = doc.selection.clone();
-                        doc.active_layer_mut().rasterize();
-                        let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, c, c, col, sctx);
-                        doc.active_layer_mut().mark_modified();
-                        doc.mark_dirty_rect(dirty);
+                        if quick_mask {
+                            let val = if preset.is_eraser() || secondary_pressed { 0u8 } else { 255u8 };
+                            brushes::stroke_quick_mask_segment(&mut doc.selection, c, c, val, sctx);
+                            app.quick_mask_dirty = true;
+                        } else {
+                            let sel = doc.selection.clone();
+                            doc.active_layer_mut().rasterize();
+                            let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, c, c, col, sctx);
+                            doc.active_layer_mut().mark_modified();
+                            doc.mark_dirty_rect(dirty);
+                        }
                     }
                 }
             } else if app.stroke_active && (primary_down || secondary_down) {
@@ -728,12 +783,18 @@ fn handle_tool_input(
                             app.stroke_pressure = 1.0;
                         }
                         let col = if app.stroke_secondary { app.secondary_color } else { app.primary_color };
-                        let sctx = make_ctx(&app.tool_settings, preset, app.stroke_pressure, app.smart_erase_target, app.custom_brush_tip.as_ref());
+                        let sctx = make_ctx(&app.tool_settings, preset, app.stroke_pressure, app.smart_erase_target, app.custom_brush_tip.as_ref(), wrap_tile);
                         if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
-                            let sel = doc.selection.clone();
-                            let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, prev, c, col, sctx);
-                            doc.active_layer_mut().mark_modified();
-                            doc.mark_dirty_rect(dirty);
+                            if quick_mask {
+                                let val = if preset.is_eraser() || app.stroke_secondary { 0u8 } else { 255u8 };
+                                brushes::stroke_quick_mask_segment(&mut doc.selection, prev, c, val, sctx);
+                                app.quick_mask_dirty = true;
+                            } else {
+                                let sel = doc.selection.clone();
+                                let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, prev, c, col, sctx);
+                                doc.active_layer_mut().mark_modified();
+                                doc.mark_dirty_rect(dirty);
+                            }
                         }
                     }
                 }
@@ -742,8 +803,14 @@ fn handle_tool_input(
                 app.stroke_last_pos = None;
                 app.stabilized_pos = None;
                 app.smart_erase_target = None;
-                if let Some(doc) = app.active_doc_mut() {
-                    doc.push_history(preset.name());
+                if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                    if quick_mask {
+                        doc.selection.recompute_cache();
+                        app.quick_mask_dirty = true;
+                        doc.push_history("Quick Mask Paint");
+                    } else {
+                        doc.push_history(preset.name());
+                    }
                 }
             }
         }
@@ -1221,6 +1288,12 @@ fn handle_tool_input(
         ToolId::Text => {
             handle_text_tool(ctx, app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
         }
+        ToolId::VectorPen => {
+            handle_vector_pen_tool(app, pointer, primary_pressed, secondary_pressed, primary_down, s2c, c2s);
+        }
+        ToolId::MeshWarp => {
+            handle_mesh_warp_tool(app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
+        }
     }
 }
 
@@ -1545,8 +1618,9 @@ fn handle_curve_tool(
         let Some(p) = pointer else { return };
         let c = s2c(p);
         if let Some(cv) = &app.interactive_curve {
+            // Generous 16px hit radius so grabbing any of the 4 curve nubs feels effortless!
             for (i, pt) in cv.pts.iter().enumerate() {
-                if p.distance(c2s(*pt)) <= 12.0 {
+                if p.distance(c2s(*pt)) <= 16.0 {
                     app.active_handle = Some(DragHandle::Point(i));
                     return;
                 }
@@ -1561,6 +1635,7 @@ fn handle_curve_tool(
             arrow_start: app.tool_settings.arrow_start,
             arrow_end: app.tool_settings.arrow_end,
             antialiasing: app.tool_settings.antialiasing,
+            spline_mode: app.tool_settings.curve_spline_mode,
         });
         app.active_handle = Some(DragHandle::Point(99));
         actions.push(AppAction::RefreshInteractiveOverlay);
@@ -1581,6 +1656,150 @@ fn handle_curve_tool(
         }
     } else {
         app.active_handle = None;
+    }
+}
+
+/// Feature #4: Interactive Multi-Node Cubic Bézier Vector Pen Tool!
+#[allow(clippy::too_many_arguments)]
+fn handle_vector_pen_tool(
+    app: &mut PaintItApp,
+    pointer: Option<Pos2>,
+    primary_pressed: bool,
+    secondary_pressed: bool,
+    primary_down: bool,
+    s2c: impl Fn(Pos2) -> [f32; 2],
+    c2s: impl Fn([f32; 2]) -> Pos2,
+) {
+    if secondary_pressed {
+        if let Some(p) = pointer {
+            // Right-click near a node deletes it; otherwise pops last node
+            let hit = app
+                .vector_path
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| p.distance(c2s(n.pos)) <= 12.0)
+                .map(|(i, _)| i);
+            if let Some(i) = hit {
+                app.vector_path.nodes.remove(i);
+                if app.vector_path.nodes.len() < 3 {
+                    app.vector_path.closed = false;
+                }
+            } else {
+                app.vector_path.nodes.pop();
+            }
+        }
+        return;
+    }
+
+    if primary_pressed {
+        let Some(p) = pointer else { return };
+        let c = s2c(p);
+
+        // 1. Hit-test existing Bezier tangent handles first (encoded as 1000+i for handle_in, 2000+i for handle_out)
+        for (i, n) in app.vector_path.nodes.iter().enumerate() {
+            if n.handle_out[0].abs() > 1.0 || n.handle_out[1].abs() > 1.0 {
+                if p.distance(c2s(n.abs_out())) <= 11.0 {
+                    app.active_handle = Some(DragHandle::Point(2000 + i));
+                    app.vector_path.selected_node = Some(i);
+                    return;
+                }
+            }
+            if n.handle_in[0].abs() > 1.0 || n.handle_in[1].abs() > 1.0 {
+                if p.distance(c2s(n.abs_in())) <= 11.0 {
+                    app.active_handle = Some(DragHandle::Point(1000 + i));
+                    app.vector_path.selected_node = Some(i);
+                    return;
+                }
+            }
+        }
+
+        // 2. Hit-test existing anchor nodes (clicking node 0 with >=3 nodes closes the path!)
+        for (i, n) in app.vector_path.nodes.iter().enumerate() {
+            if p.distance(c2s(n.pos)) <= 12.0 {
+                if i == 0 && !app.vector_path.closed && app.vector_path.nodes.len() >= 3 {
+                    app.vector_path.closed = true;
+                    app.vector_path.selected_node = Some(0);
+                    return;
+                }
+                app.active_handle = Some(DragHandle::Point(i));
+                app.vector_path.selected_node = Some(i);
+                return;
+            }
+        }
+
+        // 3. Place new node and immediately allow dragging symmetric tangent handles (encoded as 3000+idx)
+        let idx = app.vector_path.nodes.len();
+        app.vector_path.nodes.push(PenNode::corner(c));
+        app.vector_path.selected_node = Some(idx);
+        app.active_handle = Some(DragHandle::Point(3000 + idx));
+    } else if primary_down {
+        if let (Some(p), Some(DragHandle::Point(code))) = (pointer, app.active_handle) {
+            let c = s2c(p);
+            if code >= 3000 {
+                let idx = code - 3000;
+                if let Some(n) = app.vector_path.nodes.get_mut(idx) {
+                    let dx = c[0] - n.pos[0];
+                    let dy = c[1] - n.pos[1];
+                    n.handle_out = [dx, dy];
+                    n.handle_in = [-dx, -dy];
+                }
+            } else if code >= 2000 {
+                let idx = code - 2000;
+                if let Some(n) = app.vector_path.nodes.get_mut(idx) {
+                    n.handle_out = [c[0] - n.pos[0], c[1] - n.pos[1]];
+                }
+            } else if code >= 1000 {
+                let idx = code - 1000;
+                if let Some(n) = app.vector_path.nodes.get_mut(idx) {
+                    n.handle_in = [c[0] - n.pos[0], c[1] - n.pos[1]];
+                }
+            } else if let Some(n) = app.vector_path.nodes.get_mut(code) {
+                n.pos = c;
+            }
+        }
+    } else {
+        app.active_handle = None;
+    }
+}
+
+/// Feature #9: Interactive 3x3 / 4x4 Mesh Warp lattice handle dragging!
+#[allow(clippy::too_many_arguments)]
+fn handle_mesh_warp_tool(
+    app: &mut PaintItApp,
+    actions: &mut Vec<AppAction>,
+    pointer: Option<Pos2>,
+    primary_pressed: bool,
+    primary_down: bool,
+    s2c: impl Fn(Pos2) -> [f32; 2],
+    c2s: impl Fn([f32; 2]) -> Pos2,
+) {
+    if primary_pressed {
+        let Some(p) = pointer else { return };
+        if let Some(mw) = &mut app.mesh_warp {
+            for (i, pt) in mw.pts.iter().enumerate() {
+                if p.distance(c2s(*pt)) <= 14.0 {
+                    mw.dragging_handle = Some(i);
+                    return;
+                }
+            }
+        } else {
+            actions.push(AppAction::StartMeshWarp);
+        }
+    } else if primary_down {
+        if let Some(p) = pointer {
+            let c = s2c(p);
+            if let Some(mw) = &mut app.mesh_warp {
+                if let Some(idx) = mw.dragging_handle {
+                    if let Some(pt) = mw.pts.get_mut(idx) {
+                        *pt = c;
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+            }
+        }
+    } else if let Some(mw) = &mut app.mesh_warp {
+        mw.dragging_handle = None;
     }
 }
 
@@ -1791,12 +2010,67 @@ fn draw_tool_overlays(
         let p1 = c2s(cv.pts[1]);
         let p2 = c2s(cv.pts[2]);
         let p3 = c2s(cv.pts[3]);
-        painter.line_segment([p0, p1], Stroke::new(1.0, Color32::from_rgba_unmultiplied(73, 236, 193, 150)));
-        painter.line_segment([p3, p2], Stroke::new(1.0, Color32::from_rgba_unmultiplied(73, 236, 193, 150)));
-        let guide: Vec<Pos2> = (0..=24).map(|i| c2s(eval_cubic_bezier(cv.pts, i as f32 / 24.0))).collect();
-        painter.add(Shape::line(guide, Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 238, 118, 130))));
+        if !cv.spline_mode {
+            painter.line_segment([p0, p1], Stroke::new(1.0, Color32::from_rgba_unmultiplied(73, 236, 193, 150)));
+            painter.line_segment([p3, p2], Stroke::new(1.0, Color32::from_rgba_unmultiplied(73, 236, 193, 150)));
+        }
+        let bez_pts = if cv.spline_mode { spline4_to_bezier(cv.pts) } else { cv.pts };
+        let guide: Vec<Pos2> = (0..=28).map(|i| c2s(eval_cubic_bezier(bez_pts, i as f32 / 28.0))).collect();
+        painter.add(Shape::line(guide, Stroke::new(1.1, Color32::from_rgba_unmultiplied(30, 238, 118, 155))));
         for (i, sp) in [p0, p1, p2, p3].into_iter().enumerate() {
+            let hovered = pointer_pos.map(|mp| mp.distance(sp) <= 15.0).unwrap_or(false);
+            if hovered {
+                painter.circle_stroke(sp, 9.0, Stroke::new(1.6, TPX_EMERALD));
+            }
             draw_nub(painter, sp, if i == 0 || i == 3 { TPX_EMERALD } else { TPX_MINT });
+        }
+    }
+
+    // Feature #4: Vector Pen Path & Bezier Tangent Handles overlay!
+    if !app.vector_path.is_empty() && (app.active_tool == ToolId::VectorPen || !app.vector_path.nodes.is_empty()) {
+        let poly = app.vector_path.tessellate(24);
+        if poly.len() >= 2 {
+            let spts: Vec<Pos2> = poly.iter().map(|&p| c2s(p)).collect();
+            painter.add(Shape::line(spts.clone(), Stroke::new(2.2, Color32::BLACK)));
+            painter.add(Shape::line(spts, Stroke::new(1.4, TPX_EMERALD)));
+        }
+        for (i, n) in app.vector_path.nodes.iter().enumerate() {
+            let sp = c2s(n.pos);
+            let is_sel = app.vector_path.selected_node == Some(i);
+            if n.handle_in[0].abs() > 1.0 || n.handle_in[1].abs() > 1.0 {
+                let hi = c2s(n.abs_in());
+                painter.line_segment([sp, hi], Stroke::new(1.1, TPX_MINT));
+                painter.circle_filled(hi, 3.8, TPX_MINT);
+                painter.circle_stroke(hi, 3.8, Stroke::new(1.0, Color32::BLACK));
+            }
+            if n.handle_out[0].abs() > 1.0 || n.handle_out[1].abs() > 1.0 {
+                let ho = c2s(n.abs_out());
+                painter.line_segment([sp, ho], Stroke::new(1.1, TPX_MINT));
+                painter.circle_filled(ho, 3.8, TPX_MINT);
+                painter.circle_stroke(ho, 3.8, Stroke::new(1.0, Color32::BLACK));
+            }
+            draw_nub(painter, sp, if is_sel { Color32::from_rgb(255, 200, 65) } else if i == 0 { TPX_EMERALD } else { TPX_MINT });
+        }
+    }
+
+    // Feature #9: Curved 3x3 / 4x4 Mesh Warp Lattice Overlay!
+    if let Some(mw) = &app.mesh_warp {
+        let n = mw.grid_n;
+        let line_st = Stroke::new(1.2, Color32::from_rgba_unmultiplied(73, 236, 193, 185));
+        for gy in 0..n {
+            let v = gy as f32 / (n - 1) as f32;
+            let row: Vec<Pos2> = (0..=24).map(|k| c2s(mw.eval(k as f32 / 24.0, v))).collect();
+            painter.add(Shape::line(row, line_st));
+        }
+        for gx in 0..n {
+            let u = gx as f32 / (n - 1) as f32;
+            let col: Vec<Pos2> = (0..=24).map(|k| c2s(mw.eval(u, k as f32 / 24.0))).collect();
+            painter.add(Shape::line(col, line_st));
+        }
+        for (i, pt) in mw.pts.iter().enumerate() {
+            let sp = c2s(*pt);
+            let is_drag = mw.dragging_handle == Some(i);
+            draw_nub(painter, sp, if is_drag { Color32::from_rgb(255, 200, 65) } else { TPX_EMERALD });
         }
     }
 
@@ -1827,53 +2101,57 @@ fn render_status_bar(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Ve
         .exact_height(26.0)
         .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 3)))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(app.active_tool.status_hint()).weak().size(11.5));
-
-                let cursor_canvas = app.cursor_canvas_pos;
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(doc) = app.active_doc_mut() {
-                        if ui.small_button("Fit").on_hover_text("Fit to Window (Ctrl+B)").clicked() {
-                            actions.push(AppAction::ZoomFit);
-                        }
-                        if ui.small_button("100%").on_hover_text("Actual Size (Ctrl+0)").clicked() {
-                            actions.push(AppAction::Zoom100);
-                        }
-                        let mut zoom_pct = (doc.viewport.zoom * 100.0).round();
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut zoom_pct, 5.0..=3200.0)
-                                    .logarithmic(true)
-                                    .show_value(false),
-                            )
-                            .changed()
-                        {
-                            doc.viewport.target_zoom = None;
-                            doc.viewport.zoom = zoom_pct / 100.0;
-                        }
-                        ui.label(RichText::new(format!("{:.0}%", doc.viewport.zoom * 100.0)).monospace().size(11.5));
-                        ui.separator();
-                        ui.label(RichText::new(format!("{} × {} px", doc.width, doc.height)).monospace().size(11.5));
-                        ui.separator();
-
-                        if let Some(b) = doc.selection.bounds {
-                            ui.label(RichText::new(format!("Sel: {} × {}", b.w, b.h)).monospace().color(TPX_MINT).size(11.5));
-                            ui.separator();
-                        }
-
-                        if let Some([cx, cy]) = cursor_canvas {
-                            let ix = cx.floor() as i32;
-                            let iy = cy.floor() as i32;
-                            if let Some(px) = doc.composite.get_pixel_checked(ix, iy) {
-                                let c = ColorRgba::from_array(px);
-                                ui.label(RichText::new(format!("#{}", c.to_hex())).monospace().size(11.0));
-                                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                                ui.painter().rect_filled(r, 2.0, c.to_egui_opaque());
-                                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Inside);
-                            }
-                            ui.label(RichText::new(format!("{ix}, {iy}")).monospace().size(11.5));
-                        }
+            let cursor_canvas = app.cursor_canvas_pos;
+            let hint_text = app.active_tool.status_hint();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(doc) = app.active_doc_mut() {
+                    if ui.small_button("Fit").on_hover_text("Fit to Window (Ctrl+B)").clicked() {
+                        actions.push(AppAction::ZoomFit);
                     }
+                    if ui.small_button("100%").on_hover_text("Actual Size (Ctrl+0)").clicked() {
+                        actions.push(AppAction::Zoom100);
+                    }
+                    let mut zoom_pct = (doc.viewport.zoom * 100.0).round();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut zoom_pct, 5.0..=3200.0)
+                                .logarithmic(true)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        doc.viewport.target_zoom = None;
+                        doc.viewport.zoom = zoom_pct / 100.0;
+                    }
+                    ui.label(RichText::new(format!("{:.0}%", doc.viewport.zoom * 100.0)).monospace().size(11.5));
+                    ui.separator();
+                    ui.label(RichText::new(format!("{} × {} px", doc.width, doc.height)).monospace().size(11.5));
+                    ui.separator();
+
+                    if let Some(b) = doc.selection.bounds {
+                        ui.label(RichText::new(format!("Sel: {} × {}", b.w, b.h)).monospace().color(TPX_MINT).size(11.5));
+                        ui.separator();
+                    }
+
+                    if let Some([cx, cy]) = cursor_canvas {
+                        let ix = cx.floor() as i32;
+                        let iy = cy.floor() as i32;
+                        if let Some(px) = doc.composite.get_pixel_checked(ix, iy) {
+                            let c = ColorRgba::from_array(px);
+                            ui.label(RichText::new(format!("#{}", c.to_hex())).monospace().size(11.0));
+                            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            ui.painter().rect_filled(r, 2.0, c.to_egui_opaque());
+                            ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Inside);
+                        }
+                        ui.label(RichText::new(format!("{ix}, {iy}")).monospace().size(11.5));
+                        ui.separator();
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(hint_text).weak().size(11.5))
+                            .truncate(),
+                    );
                 });
             });
         });
@@ -1897,6 +2175,17 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
         }
         return Some(FloatingOverlay {
             target_layer_index: target,
+            replace_layer: false,
+            surface: surf,
+            split_x: None,
+        });
+    }
+
+    if let Some(mw) = &app.mesh_warp {
+        let mut surf = Surface::new(doc.width, doc.height);
+        mw.render_into(&mut surf);
+        return Some(FloatingOverlay {
+            target_layer_index: mw.layer_index,
             replace_layer: false,
             surface: surf,
             split_x: None,

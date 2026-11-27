@@ -350,6 +350,33 @@ pub fn pick_brush_tip_png() -> Option<PathBuf> {
         .pick_file()
 }
 
+pub fn pick_reference_image() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Load Reference Image — PaintIt")
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
+        .pick_file()
+}
+
+pub fn pick_save_gif(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export Animated GIF — PaintIt")
+        .set_file_name(default_name)
+        .add_filter("Animated GIF (*.gif)", &["gif"])
+        .save_file()
+}
+
+pub fn pick_save_png(default_name: &str, title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(default_name)
+        .add_filter("PNG (*.png)", &["png"])
+        .save_file()
+}
+
+pub fn pick_export_folder(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub dark_mode: bool,
@@ -357,6 +384,8 @@ pub struct AppConfig {
     pub show_rulers: bool,
     pub recent_files: Vec<PathBuf>,
     pub palette: Vec<ColorRgba>,
+    #[serde(default)]
+    pub history_settings: crate::engine::HistorySettings,
 }
 
 impl Default for AppConfig {
@@ -367,6 +396,7 @@ impl Default for AppConfig {
             show_rulers: true,
             recent_files: Vec::new(),
             palette: crate::engine::color::default_palette(),
+            history_settings: crate::engine::HistorySettings::default(),
         }
     }
 }
