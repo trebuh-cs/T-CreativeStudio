@@ -2,7 +2,8 @@ use egui::{pos2, vec2, Color32, ComboBox, Pos2, RichText, Sense, Shape, Stroke, 
 
 use crate::app::{AppAction, PaintItApp};
 use crate::effects::{adjustments, CurveChannel, EffectConfig};
-use crate::engine::{BlendMode, ColorRgba, FloatingOverlay, ResampleMethod, Surface};
+use crate::engine::{BlendMode, ColorRgba, Compositor, FloatingOverlay, LayerStyle, ResampleMethod, Selection, Surface};
+use crate::io::{self, ExportFormat};
 
 use super::{TPX_EMERALD, TPX_MINT};
 
@@ -38,8 +39,8 @@ pub struct ResizeDialog {
 pub struct CanvasSizeDialog {
     pub width: u32,
     pub height: u32,
-    pub anchor_x: i32, // -1, 0, 1
-    pub anchor_y: i32, // -1, 0, 1
+    pub anchor_x: i32,
+    pub anchor_y: i32,
     pub bg_mode: NewBgMode,
 }
 
@@ -56,6 +57,35 @@ pub struct LayerPropsDialog {
     pub orig_opacity: u8,
 }
 
+/// Feature #2: Non-Destructive Layer Styles Dialog (Drop Shadow, Outer Glow, Stroke, Bevel)
+#[derive(Clone)]
+pub struct LayerStylesDialog {
+    pub layer_index: usize,
+    pub style: LayerStyle,
+    pub orig_style: LayerStyle,
+}
+
+/// Feature #5: Refine Selection Dialog (Feather, Expand/Contract, Smooth, Border)
+#[derive(Clone)]
+pub struct RefineSelectionDialog {
+    pub feather: f32,
+    pub expand_contract: i32,
+    pub smooth: u32,
+    pub border_width: u32,
+    pub orig_selection: Selection,
+}
+
+/// Feature #13: Smart Export Dialog with Live File-Size Estimation & Scale Multiplier
+#[derive(Clone)]
+pub struct ExportDialog {
+    pub format: ExportFormat,
+    pub quality: u8,
+    pub scale: f32,
+    pub estimated_bytes: Option<usize>,
+    pub dirty_estimate: bool,
+}
+
+/// Feature #12: Live-Preview Adjustments & Effects Dialog with Split-Screen Before/After!
 #[derive(Clone)]
 pub struct EffectDialogState {
     pub config: EffectConfig,
@@ -63,6 +93,8 @@ pub struct EffectDialogState {
     pub source_surface: Surface,
     pub target_layer_index: usize,
     pub histogram: [f32; 256],
+    pub split_preview: bool,
+    pub split_ratio: f32,
     pub dirty_preview: bool,
 }
 
@@ -77,6 +109,9 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut V
     render_resize_dialog(ctx, app);
     render_canvas_size_dialog(ctx, app);
     render_layer_props_dialog(ctx, app);
+    render_layer_styles_dialog(ctx, app);
+    render_refine_selection_dialog(ctx, app);
+    render_export_dialog(ctx, app);
     render_effect_dialog(ctx, app);
     render_jpeg_dialog(ctx, app);
     render_about_dialog(ctx, app);
@@ -90,6 +125,21 @@ fn bg_mode_color(mode: NewBgMode, primary: ColorRgba, secondary: ColorRgba) -> C
         NewBgMode::Primary => primary,
         NewBgMode::Secondary => secondary,
     }
+}
+
+fn color_rgb_picker(ui: &mut Ui, label: &str, col: &mut ColorRgba) -> bool {
+    let mut c32 = Color32::from_rgb(col.r, col.g, col.b);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui.color_edit_button_srgba(&mut c32).changed() {
+            col.r = c32.r();
+            col.g = c32.g();
+            col.b = c32.b();
+            changed = true;
+        }
+    });
+    changed
 }
 
 fn render_new_image_dialog(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
@@ -267,11 +317,7 @@ fn render_canvas_size_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
             ui.add_space(6.0);
             ui.label("Anchor:");
             egui::Grid::new("anchor_grid").spacing(vec2(3.0, 3.0)).show(ui, |ui| {
-                let labels = [
-                    ["TL", "T", "TR"],
-                    ["L", "C", "R"],
-                    ["BL", "B", "BR"],
-                ];
+                let labels = [["TL", "T", "TR"], ["L", "C", "R"], ["BL", "B", "BR"]];
                 for (ry, ay) in [-1, 0, 1].into_iter().enumerate() {
                     for (rx, ax) in [-1, 0, 1].into_iter().enumerate() {
                         let sel = dlg.anchor_x == ax && dlg.anchor_y == ay;
@@ -402,6 +448,332 @@ fn render_layer_props_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
     }
 }
 
+/// Feature #2: Non-Destructive Layer Styles Dialog with real-time live preview!
+fn render_layer_styles_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.layer_styles_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut ok = false;
+    let mut cancel = false;
+    let mut changed = false;
+
+    Window::new("Layer Styles (Non-Destructive fx)")
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(pos2(310.0, 110.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(310.0);
+
+            // Drop Shadow
+            changed |= ui
+                .checkbox(&mut dlg.style.drop_shadow.enabled, RichText::new("Drop Shadow").strong())
+                .changed();
+            if dlg.style.drop_shadow.enabled {
+                ui.indent("ds_ind", |ui| {
+                    changed |= color_rgb_picker(ui, "Color:", &mut dlg.style.drop_shadow.color);
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.drop_shadow.offset_x, -60..=60).text("Offset X")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.drop_shadow.offset_y, -60..=60).text("Offset Y")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.drop_shadow.blur_radius, 0.0..=50.0).text("Blur")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.drop_shadow.opacity, 0..=255).text("Opacity")).changed();
+                });
+            }
+            ui.separator();
+
+            // Outer Glow
+            changed |= ui
+                .checkbox(&mut dlg.style.outer_glow.enabled, RichText::new("Outer Glow").strong())
+                .changed();
+            if dlg.style.outer_glow.enabled {
+                ui.indent("og_ind", |ui| {
+                    changed |= color_rgb_picker(ui, "Color:", &mut dlg.style.outer_glow.color);
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.outer_glow.blur_radius, 1.0..=50.0).text("Radius")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.outer_glow.spread, 0.0..=1.0).text("Spread")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.outer_glow.opacity, 0..=255).text("Opacity")).changed();
+                });
+            }
+            ui.separator();
+
+            // Outer Stroke
+            changed |= ui
+                .checkbox(&mut dlg.style.stroke.enabled, RichText::new("Stroke / Outline").strong())
+                .changed();
+            if dlg.style.stroke.enabled {
+                ui.indent("st_ind", |ui| {
+                    changed |= color_rgb_picker(ui, "Color:", &mut dlg.style.stroke.color);
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.stroke.size, 1..=32).text("Size px")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.stroke.opacity, 0..=255).text("Opacity")).changed();
+                });
+            }
+            ui.separator();
+
+            // Bevel & Emboss
+            changed |= ui
+                .checkbox(&mut dlg.style.bevel.enabled, RichText::new("Bevel & Emboss").strong())
+                .changed();
+            if dlg.style.bevel.enabled {
+                ui.indent("bv_ind", |ui| {
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.bevel.depth, 1..=20).text("Depth")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.bevel.angle, 0.0..=360.0).suffix("°").text("Light Angle")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.bevel.highlight_opacity, 0..=255).text("Highlight")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut dlg.style.bevel.shadow_opacity, 0..=255).text("Shadow")).changed();
+                });
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("OK").strong().color(TPX_EMERALD)).clicked() {
+                    ok = true;
+                }
+                if ui.button("Clear All").clicked() {
+                    dlg.style = LayerStyle::default();
+                    changed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if changed {
+        if let Some(doc) = app.active_doc_mut() {
+            if let Some(l) = doc.layers.get_mut(dlg.layer_index) {
+                l.style = dlg.style.clone();
+                l.mark_style_modified();
+                doc.mark_dirty_all();
+            }
+        }
+    }
+
+    if ok {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.push_history("Layer Styles");
+        }
+        app.layer_styles_dialog = None;
+    } else if cancel || !open {
+        if let Some(doc) = app.active_doc_mut() {
+            if let Some(l) = doc.layers.get_mut(dlg.layer_index) {
+                l.style = dlg.orig_style;
+                l.mark_style_modified();
+                doc.mark_dirty_all();
+            }
+        }
+        app.layer_styles_dialog = None;
+    } else {
+        app.layer_styles_dialog = Some(dlg);
+    }
+}
+
+/// Feature #5: Refine Selection Dialog (Feather, Expand/Contract, Smooth, Border)
+fn render_refine_selection_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.refine_sel_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut ok = false;
+    let mut cancel = false;
+    let mut changed = false;
+
+    Window::new("Refine Selection")
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(pos2(320.0, 140.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            changed |= ui.add(egui::Slider::new(&mut dlg.expand_contract, -50..=50).suffix(" px").text("Expand / Contract")).changed();
+            changed |= ui.add(egui::Slider::new(&mut dlg.smooth, 0..=20).text("Smooth")).changed();
+            changed |= ui.add(egui::Slider::new(&mut dlg.border_width, 0..=40).suffix(" px").text("Border Ring")).changed();
+            changed |= ui.add(egui::Slider::new(&mut dlg.feather, 0.0..=60.0).suffix(" px").text("Feather (Soft Edge)")).changed();
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Apply").strong().color(TPX_EMERALD)).clicked() {
+                    ok = true;
+                }
+                if ui.button("Reset").clicked() {
+                    dlg.feather = 0.0;
+                    dlg.expand_contract = 0;
+                    dlg.smooth = 0;
+                    dlg.border_width = 0;
+                    changed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if changed {
+        let mut next = dlg.orig_selection.clone();
+        if dlg.expand_contract != 0 {
+            next.expand_or_contract(dlg.expand_contract);
+        }
+        if dlg.smooth > 0 {
+            next.smooth(dlg.smooth);
+        }
+        if dlg.border_width > 0 {
+            next.border(dlg.border_width);
+        }
+        if dlg.feather > 0.2 {
+            next.feather(dlg.feather);
+        }
+        if let Some(doc) = app.active_doc_mut() {
+            doc.selection = next;
+        }
+    }
+
+    if ok {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.push_history("Refine Selection");
+        }
+        app.refine_sel_dialog = None;
+    } else if cancel || !open {
+        if let Some(doc) = app.active_doc_mut() {
+            doc.selection = dlg.orig_selection;
+        }
+        app.refine_sel_dialog = None;
+    } else {
+        app.refine_sel_dialog = Some(dlg);
+    }
+}
+
+/// Feature #13: Smart Export Dialog with Live File-Size Preview & Scale Multiplier!
+fn render_export_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some(mut dlg) = app.export_dialog.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut do_export = false;
+    let mut cancel = false;
+
+    let (doc_w, doc_h, doc_title) = match app.active_doc() {
+        Some(d) => (d.width, d.height, d.title.clone()),
+        None => {
+            app.export_dialog = None;
+            return;
+        }
+    };
+
+    // Recompute live file-size estimate whenever format/quality/scale changes
+    if dlg.dirty_estimate {
+        if let Some(doc) = app.active_doc() {
+            if dlg.format == ExportFormat::Pit {
+                let raw_est = (doc.width as usize * doc.height as usize * 4 * doc.layers.len()) / 4;
+                dlg.estimated_bytes = Some(raw_est);
+            } else {
+                let mut flat = Compositor::flatten(&doc.layers, doc.width, doc.height);
+                if (dlg.scale - 1.0).abs() > 0.01 {
+                    let nw = ((flat.width as f32 * dlg.scale).round() as u32).clamp(1, 8192);
+                    let nh = ((flat.height as f32 * dlg.scale).round() as u32).clamp(1, 8192);
+                    flat = flat.resize(nw, nh, ResampleMethod::Bilinear);
+                }
+                dlg.estimated_bytes = io::encode_surface_to_bytes(&flat, dlg.format, dlg.quality)
+                    .ok()
+                    .map(|b| b.len());
+            }
+        }
+        dlg.dirty_estimate = false;
+    }
+
+    Window::new("Smart Export — PaintIt")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.horizontal(|ui| {
+                ui.label("Format:");
+                ComboBox::from_id_salt("export_fmt_combo")
+                    .width(220.0)
+                    .selected_text(dlg.format.name())
+                    .show_ui(ui, |ui| {
+                        for f in ExportFormat::ALL {
+                            if ui.selectable_value(&mut dlg.format, f, f.name()).changed() {
+                                dlg.dirty_estimate = true;
+                            }
+                        }
+                    });
+            });
+
+            if dlg.format == ExportFormat::Jpeg {
+                if ui.add(egui::Slider::new(&mut dlg.quality, 10..=100).text("JPEG Quality")).changed() {
+                    dlg.dirty_estimate = true;
+                }
+            }
+
+            if dlg.format != ExportFormat::Pit {
+                ui.horizontal(|ui| {
+                    ui.label("Scale:");
+                    for (lbl, s) in [("0.5x", 0.5f32), ("1x", 1.0), ("2x", 2.0), ("3x", 3.0)] {
+                        if ui.selectable_label((dlg.scale - s).abs() < 0.05, lbl).clicked() {
+                            dlg.scale = s;
+                            dlg.dirty_estimate = true;
+                        }
+                    }
+                });
+            }
+
+            let out_w = ((doc_w as f32 * dlg.scale).round() as u32).max(1);
+            let out_h = ((doc_h as f32 * dlg.scale).round() as u32).max(1);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Output: {} × {} px", out_w, out_h)).monospace());
+                ui.separator();
+                if let Some(bytes) = dlg.estimated_bytes {
+                    let size_str = if bytes >= 1024 * 1024 {
+                        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+                    } else {
+                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                    };
+                    ui.label(RichText::new(format!("Est. Size: {size_str}")).strong().color(TPX_EMERALD));
+                }
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Export...").strong().color(TPX_EMERALD)).clicked() {
+                    do_export = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if do_export {
+        let stem = doc_title.split('.').next().unwrap_or("Export");
+        let default_name = format!("{}.{}", stem, dlg.format.ext());
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Image — PaintIt")
+            .set_file_name(&default_name)
+            .add_filter(dlg.format.name(), &[dlg.format.ext()])
+            .save_file()
+        {
+            let res = app
+                .active_doc()
+                .map(|d| io::export_document(d, &path, dlg.format, dlg.quality, dlg.scale));
+            match res {
+                Some(Ok(bytes)) => {
+                    app.set_toast(format!(
+                        "Exported {} ({:.1} KB)",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                        bytes as f64 / 1024.0
+                    ));
+                }
+                Some(Err(e)) => app.set_toast(format!("Export failed: {e}")),
+                None => {}
+            }
+        }
+        app.export_dialog = None;
+    } else if !open || cancel {
+        app.export_dialog = None;
+    } else {
+        app.export_dialog = Some(dlg);
+    }
+}
+
 fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
     let Some(mut dlg) = app.effect_dialog.clone() else {
         return;
@@ -418,8 +790,29 @@ fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         .default_pos(pos2(300.0, 120.0))
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.set_min_width(300.0);
+            ui.set_min_width(310.0);
             param_changed |= render_effect_controls(ui, &mut dlg.config, &dlg.histogram);
+            ui.separator();
+
+            // Feature #12: Live Split-Screen Before/After Preview Controls!
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut dlg.split_preview, RichText::new("Split-Screen Before / After").color(TPX_MINT)).changed() {
+                    param_changed = true;
+                }
+            });
+            if dlg.split_preview {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut dlg.split_ratio, 0.0..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("Divider (or drag on canvas)"),
+                    )
+                    .changed()
+                {
+                    param_changed = true;
+                }
+            }
+
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("OK").strong().color(TPX_EMERALD)).clicked() {
@@ -439,16 +832,21 @@ fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         dlg.dirty_preview = true;
     }
 
-    // Recompute live preview overlay when parameters change!
     if dlg.dirty_preview {
         let pri = app.primary_color;
         let sec = app.secondary_color;
         if let Some(doc) = app.active_doc_mut() {
             let preview = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
+            let split_x = if dlg.split_preview {
+                Some(doc.width as f32 * dlg.split_ratio)
+            } else {
+                None
+            };
             doc.set_overlay(Some(FloatingOverlay {
                 target_layer_index: dlg.target_layer_index,
                 replace_layer: true,
                 surface: preview,
+                split_x,
             }));
         }
         dlg.dirty_preview = false;
@@ -463,6 +861,7 @@ fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
             let final_surf = dlg.config.apply(&dlg.source_surface, &doc.selection, pri, sec);
             if let Some(layer) = doc.layers.get_mut(dlg.target_layer_index) {
                 layer.surface = final_surf;
+                layer.rasterize();
                 layer.mark_modified();
             }
             doc.set_overlay(None);
@@ -492,7 +891,6 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
             c |= ui.add(egui::Slider::new(lightness, -100.0..=100.0).text("Lightness")).changed();
         }
         EffectConfig::Levels { in_black, in_white, gamma, out_black, out_white } => {
-            // Render real live luminance histogram!
             let (rect, _) = ui.allocate_exact_size(vec2(280.0, 82.0), Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, 3.0, Color32::from_rgb(18, 21, 25));
@@ -504,7 +902,6 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
                     Stroke::new(1.2, Color32::from_rgba_unmultiplied(73, 236, 193, 190)),
                 );
             }
-            // Input black / white vertical indicators
             let bx = rect.min.x + (*in_black as f32 / 255.0) * rect.width();
             let wx = rect.min.x + (*in_white as f32 / 255.0) * rect.width();
             p.line_segment([pos2(bx, rect.min.y), pos2(bx, rect.max.y)], Stroke::new(1.5, TPX_EMERALD));
@@ -538,13 +935,12 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
                     c = true;
                 }
             });
-            ui.label(RichText::new("Drag points or click to add · Right-click point to remove").weak().size(10.5));
+            ui.label(RichText::new("Drag points or click to add · Right-click to remove").weak().size(10.5));
 
             let (rect, resp) = ui.allocate_exact_size(vec2(260.0, 220.0), Sense::click_and_drag());
             let p = ui.painter();
             p.rect_filled(rect, 4.0, Color32::from_rgb(18, 21, 25));
 
-            // 4x4 grid + histogram backdrop
             for i in 1..4 {
                 let t = i as f32 / 4.0;
                 let gx = rect.min.x + rect.width() * t;
@@ -554,7 +950,6 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
             }
             p.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.min.y)], Stroke::new(0.8, Color32::from_gray(58)));
 
-            // Handle mouse interaction on curve graph
             if let Some(mp) = resp.interact_pointer_pos() {
                 let nx = ((mp.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                 let ny = (1.0 - (mp.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
@@ -578,9 +973,7 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
                 } else if resp.dragged() || resp.clicked() {
                     if let Some((idx, d)) = nearest {
                         if d < 0.09 || resp.dragged() {
-                            if idx == 0 {
-                                points[idx][1] = ny;
-                            } else if idx == points.len() - 1 {
+                            if idx == 0 || idx == points.len() - 1 {
                                 points[idx][1] = ny;
                             } else {
                                 points[idx] = [nx.clamp(0.02, 0.98), ny];
@@ -595,7 +988,6 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
                 }
             }
 
-            // Draw evaluated smooth LUT curve
             let lut = adjustments::build_curve_lut(points);
             let curve_col = match channel {
                 CurveChannel::Rgb => TPX_EMERALD,
@@ -613,7 +1005,6 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
                 .collect();
             p.add(Shape::line(curve_pts, Stroke::new(2.0, curve_col)));
 
-            // Control points
             for pt in points.iter() {
                 let sp = pos2(rect.min.x + pt[0] * rect.width(), rect.max.y - pt[1] * rect.height());
                 p.circle_filled(sp, 5.0, Color32::WHITE);
@@ -713,6 +1104,10 @@ fn render_effect_controls(ui: &mut Ui, cfg: &mut EffectConfig, histogram: &[f32;
             c |= ui.add(egui::Slider::new(cell_size, 4..=128).text("Cell Size")).changed();
             c |= ui.add(egui::Slider::new(line_width, 1..=12).text("Line Width")).changed();
         }
+        EffectConfig::RemoveBackground { tolerance, edge_softness } => {
+            c |= ui.add(egui::Slider::new(tolerance, 2.0..=75.0).text("Tolerance %")).changed();
+            c |= ui.add(egui::Slider::new(edge_softness, 0.0..=6.0).text("Edge Softness")).changed();
+        }
     }
     c
 }
@@ -783,22 +1178,22 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 if let Some(tex) = &app.tpx_logo_tex {
-                    ui.image((tex.id(), vec2(110.0, 110.0)));
+                    ui.image((tex.id(), vec2(106.0, 106.0)));
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("PaintIt v0.1.0").size(22.0).strong().color(TPX_EMERALD));
-                ui.label(RichText::new("Powered by TPX · Built in Rust").color(TPX_MINT));
-                ui.add_space(8.0);
-                ui.label("A super-fast native Paint.NET clone with multi-threaded");
-                ui.label("layer compositing, 19 tools, 14 blend modes, live-preview");
-                ui.label("adjustments & effects, and native .pit layered project files.");
-                ui.add_space(8.0);
+                ui.label(RichText::new("PaintIt v0.2.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("Powered by TPX · Native Rust Studio Engine").color(TPX_MINT));
+                ui.add_space(6.0);
+                ui.label("26+ Sketching/Painting/Eraser Brushes · Stabilizer & Symmetry");
+                ui.label("Layer Masks, Clipping, Styles (fx), Groups & Editable Text/Shape Layers");
+                ui.label("Healing, Content-Aware Remove, Liquify, Smudge, Dodge/Burn & Perspective");
+                ui.label("PSD/SVG/PIT Support · Smart Export · Split-Screen Before/After");
+                ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("Key Shortcuts").strong());
-                ui.label("B: Brush · E: Eraser · P: Pencil · F: Bucket · G: Gradient · T: Text");
-                ui.label("S: Select Cycle · M: Move Cycle · K: Picker · L: Clone · R: Recolor · O: Shapes");
-                ui.label("X: Swap Colors · [ / ]: Brush Size · Space+Drag: Pan · Ctrl+Z/Y: Undo/Redo");
-                ui.label("F4: Layer Props · F5-F8: Panels · Ctrl+B: Fit · Ctrl+0: 100%");
+                ui.label("B: Brush · E: Eraser · P: Pixel · J: Heal/Inpaint · U: Smudge · Q: Liquify");
+                ui.label("W: Dodge/Burn · N: Blur/Sharpen · V: Perspective · S/M/O: Select/Move/Shapes");
+                ui.label("F4: Props · F5-F9: Tools/History/Layers/Colors/Brushes · [ / ]: Size");
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {
                     app.show_about_dialog = false;

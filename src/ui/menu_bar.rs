@@ -2,18 +2,14 @@ use egui::{vec2, Align, Color32, ComboBox, Layout, RichText, Stroke, Ui};
 
 use crate::app::{AppAction, PaintItApp};
 use crate::effects::{CurveChannel, EffectConfig};
-use crate::engine::SelectionCombineMode;
+use crate::engine::{AlignKind, SelectionCombineMode};
 use crate::tools::{
-    text::system_fonts, DashStyle, FloodMode, GradientKind, GradientMode, PickerSampleMode,
-    ShapeDrawMode, ShapeKind, TextAlign, ToolId,
+    text::system_fonts, BrushPreset, DashStyle, FloodMode, GradientKind, GradientMode,
+    LiquifyMode, PickerSampleMode, ShapeDrawMode, ShapeKind, SymmetryMode, TextAlign, ToolId,
 };
 
 use super::{TPX_EMERALD, TPX_MINT};
 
-/// Renders the classic Paint.NET top bar stack:
-/// 1. Main Menu Bar (with TPX Logo + PaintIt badge)
-/// 2. Document Thumbnail Strip + Quick Toolbar
-/// 3. Contextual Tool Options Bar
 pub fn render_top_bars(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     egui::TopBottomPanel::top("paintit_top_stack")
         .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 3)))
@@ -29,7 +25,6 @@ pub fn render_top_bars(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut 
 
 fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     egui::menu::bar(ui, |ui| {
-        // Brand badge with TPX Phoenix Logo!
         if let Some(tex) = &app.tpx_logo_tex {
             ui.image((tex.id(), vec2(20.0, 20.0)));
         }
@@ -51,7 +46,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::OpenNewDialog);
                 ui.close_menu();
             }
-            if ui.button("Open...   (Ctrl+O)").clicked() {
+            if ui.button("Open (PNG/JPG/WebP/PSD/SVG/PIT)...   (Ctrl+O)").clicked() {
                 actions.push(AppAction::OpenFileDialog);
                 ui.close_menu();
             }
@@ -61,10 +56,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 } else {
                     let recents = app.config.recent_files.clone();
                     for path in recents {
-                        let label = path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("File");
+                        let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
                         if ui.button(label).on_hover_text(path.display().to_string()).clicked() {
                             actions.push(AppAction::OpenFilePath(path));
                             ui.close_menu();
@@ -79,6 +71,15 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             }
             if ui.button("Save As...   (Ctrl+Shift+S)").clicked() {
                 actions.push(AppAction::SaveAs);
+                ui.close_menu();
+            }
+            if ui.button("Smart Export (Live Size Preview)...").clicked() {
+                actions.push(AppAction::OpenExportDialog);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Load Custom Brush Tip PNG...").clicked() {
+                actions.push(AppAction::LoadCustomBrushTip);
                 ui.close_menu();
             }
             ui.separator();
@@ -96,6 +97,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
         ui.menu_button("Edit", |ui| {
             let can_undo = app.active_doc().map(|d| d.history.can_undo()).unwrap_or(false);
             let can_redo = app.active_doc().map(|d| d.history.can_redo()).unwrap_or(false);
+            let has_sel = app.active_doc().map(|d| d.selection.is_active()).unwrap_or(false);
             if ui.add_enabled(can_undo, egui::Button::new("Undo   (Ctrl+Z)")).clicked() {
                 actions.push(AppAction::Undo);
                 ui.close_menu();
@@ -138,6 +140,13 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::FillSelection);
                 ui.close_menu();
             }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Content-Aware Fill Selection"))
+                .clicked()
+            {
+                actions.push(AppAction::ContentAwareFillSelection);
+                ui.close_menu();
+            }
             ui.separator();
             if ui.button("Select All   (Ctrl+A)").clicked() {
                 actions.push(AppAction::SelectAll);
@@ -149,6 +158,13 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             }
             if ui.button("Invert Selection   (Ctrl+I)").clicked() {
                 actions.push(AppAction::InvertSelection);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Refine Selection (Feather / Expand / Smooth)..."))
+                .clicked()
+            {
+                actions.push(AppAction::OpenRefineSelectionDialog);
                 ui.close_menu();
             }
         });
@@ -172,11 +188,19 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 ui.close_menu();
             }
             ui.separator();
-            if ui.checkbox(&mut app.config.show_pixel_grid, "Pixel Grid (at >= 400% zoom)").changed() {
+            if ui.checkbox(&mut app.config.show_pixel_grid, "Pixel Grid (>= 400% zoom)").changed() {
                 app.config.save();
             }
-            if ui.checkbox(&mut app.config.show_rulers, "Rulers").changed() {
+            if ui.checkbox(&mut app.config.show_rulers, "Rulers (Drag from rulers to add Guides!)").changed() {
                 app.config.save();
+            }
+            if let Some(doc) = app.active_doc_mut() {
+                ui.checkbox(&mut doc.show_guides, "Show Guides");
+                ui.checkbox(&mut doc.snap_to_guides, "Snap to Guides & Center");
+            }
+            if ui.button("Clear All Guides").clicked() {
+                actions.push(AppAction::ClearGuides);
+                ui.close_menu();
             }
             ui.separator();
             if ui.checkbox(&mut app.config.dark_mode, "Dark Theme (TPX Obsidian)").changed() {
@@ -198,6 +222,22 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             }
             if ui.button("Canvas Size...   (Ctrl+Shift+R)").clicked() {
                 actions.push(AppAction::OpenCanvasSizeDialog);
+                ui.close_menu();
+            }
+            if ui.button("Perspective / 4-Corner Transform   (V)").clicked() {
+                actions.push(AppAction::StartPerspectiveTransform);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("One-Click Remove Background").clicked() {
+                actions.push(AppAction::QuickRemoveBackground);
+                ui.close_menu();
+            }
+            if ui.button("Remove Background (Interactive Cutout)...").clicked() {
+                actions.push(AppAction::OpenEffect(EffectConfig::RemoveBackground {
+                    tolerance: 18.0,
+                    edge_softness: 1.0,
+                }));
                 ui.close_menu();
             }
             ui.separator();
@@ -231,8 +271,14 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
 
         // LAYERS
         ui.menu_button("Layers", |ui| {
+            let has_mask = app.active_doc().map(|d| d.active_layer_ref().mask.is_some()).unwrap_or(false);
+            let is_smart = app.active_doc().map(|d| d.active_layer_ref().is_smart()).unwrap_or(false);
             if ui.button("Add New Layer   (Ctrl+Shift+N)").clicked() {
                 actions.push(AppAction::AddLayer);
+                ui.close_menu();
+            }
+            if ui.button("Add Layer Group / Folder   (Ctrl+G)").clicked() {
+                actions.push(AppAction::AddGroup);
                 ui.close_menu();
             }
             if ui.button("Delete Layer   (Ctrl+Shift+Del)").clicked() {
@@ -248,11 +294,73 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 ui.close_menu();
             }
             ui.separator();
+            if ui.button("Layer Styles (Drop Shadow / Glow / Stroke / Bevel)...").clicked() {
+                actions.push(AppAction::OpenLayerStylesDialog);
+                ui.close_menu();
+            }
+            ui.menu_button("Layer Mask", |ui| {
+                if ui.button("Add Mask (Reveal All — White)").clicked() {
+                    actions.push(AppAction::AddLayerMask(true));
+                    ui.close_menu();
+                }
+                if ui.button("Add Mask (Hide All — Black)").clicked() {
+                    actions.push(AppAction::AddLayerMask(false));
+                    ui.close_menu();
+                }
+                if ui.add_enabled(has_mask, egui::Button::new("Invert Mask")).clicked() {
+                    actions.push(AppAction::InvertLayerMask);
+                    ui.close_menu();
+                }
+                if ui.add_enabled(has_mask, egui::Button::new("Apply (Bake) Mask")).clicked() {
+                    actions.push(AppAction::ApplyLayerMask);
+                    ui.close_menu();
+                }
+                if ui.add_enabled(has_mask, egui::Button::new("Delete Mask")).clicked() {
+                    actions.push(AppAction::DeleteLayerMask);
+                    ui.close_menu();
+                }
+            });
+            if ui.button("Toggle Clipping Mask (Clip to Layer Below)").clicked() {
+                actions.push(AppAction::ToggleClipMask);
+                ui.close_menu();
+            }
+            if ui.add_enabled(is_smart, egui::Button::new("Rasterize Smart Layer")).clicked() {
+                actions.push(AppAction::RasterizeLayer);
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.menu_button("Align Layer on Canvas", |ui| {
+                if ui.button("Align Left").clicked() {
+                    actions.push(AppAction::AlignLayer(AlignKind::Left));
+                    ui.close_menu();
+                }
+                if ui.button("Center Horizontally").clicked() {
+                    actions.push(AppAction::AlignLayer(AlignKind::CenterH));
+                    ui.close_menu();
+                }
+                if ui.button("Align Right").clicked() {
+                    actions.push(AppAction::AlignLayer(AlignKind::Right));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Align Top").clicked() {
+                    actions.push(AppAction::AlignLayer(AlignKind::Top));
+                    ui.close_menu();
+                }
+                if ui.button("Center Vertically").clicked() {
+                    actions.push(AppAction::AlignLayer(AlignKind::CenterV));
+                    ui.close_menu();
+                }
+                if ui.button("Align Bottom").clicked() {
+                    actions.push(AppAction::AlignLayer(AlignKind::Bottom));
+                    ui.close_menu();
+                }
+            });
+            ui.separator();
             if ui.button("Import From File...").clicked() {
                 actions.push(AppAction::ImportLayerFromFile);
                 ui.close_menu();
             }
-            ui.separator();
             if ui.button("Flip Layer Horizontal").clicked() {
                 actions.push(AppAction::FlipLayerHorizontal);
                 ui.close_menu();
@@ -261,7 +369,6 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::FlipLayerVertical);
                 ui.close_menu();
             }
-            ui.separator();
             if ui.button("Layer Properties...   (F4)").clicked() {
                 actions.push(AppAction::OpenLayerProperties);
                 ui.close_menu();
@@ -351,10 +458,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     ui.close_menu();
                 }
                 if ui.button("Motion Blur...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::MotionBlur {
-                        angle: 25.0,
-                        distance: 12,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::MotionBlur { angle: 25.0, distance: 12 }));
                     ui.close_menu();
                 }
                 if ui.button("Radial Blur...").clicked() {
@@ -377,14 +481,18 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     ui.close_menu();
                 }
                 if ui.button("Median...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::Median {
-                        radius: 2,
-                        percentile: 50.0,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::Median { radius: 2, percentile: 50.0 }));
                     ui.close_menu();
                 }
             });
             ui.menu_button("Photo", |ui| {
+                if ui.button("Remove Background (Smart Cutout)...").clicked() {
+                    actions.push(AppAction::OpenEffect(EffectConfig::RemoveBackground {
+                        tolerance: 18.0,
+                        edge_softness: 1.0,
+                    }));
+                    ui.close_menu();
+                }
                 if ui.button("Sharpen...").clicked() {
                     actions.push(AppAction::OpenEffect(EffectConfig::Sharpen { amount: 6.0 }));
                     ui.close_menu();
@@ -398,10 +506,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     ui.close_menu();
                 }
                 if ui.button("Vignette...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::Vignette {
-                        radius: 0.75,
-                        density: 0.65,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::Vignette { radius: 0.75, density: 0.65 }));
                     ui.close_menu();
                 }
             });
@@ -415,10 +520,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     ui.close_menu();
                 }
                 if ui.button("Outline...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::Outline {
-                        thickness: 3,
-                        intensity: 50.0,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::Outline { thickness: 3, intensity: 50.0 }));
                     ui.close_menu();
                 }
             });
@@ -432,33 +534,21 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     ui.close_menu();
                 }
                 if ui.button("Twist...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::Twist {
-                        amount: 60.0,
-                        size: 1.0,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::Twist { amount: 60.0, size: 1.0 }));
                     ui.close_menu();
                 }
                 if ui.button("Frosted Glass...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::FrostedGlass {
-                        scatter: 4,
-                        seed: 42,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::FrostedGlass { scatter: 4, seed: 42 }));
                     ui.close_menu();
                 }
             });
             ui.menu_button("Artistic", |ui| {
                 if ui.button("Oil Painting...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::OilPainting {
-                        brush_size: 3,
-                        coarseness: 16,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::OilPainting { brush_size: 3, coarseness: 16 }));
                     ui.close_menu();
                 }
                 if ui.button("Pencil Sketch...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::PencilSketch {
-                        tip_size: 4,
-                        range: 0.0,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::PencilSketch { tip_size: 4, range: 0.0 }));
                     ui.close_menu();
                 }
             });
@@ -472,10 +562,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                     ui.close_menu();
                 }
                 if ui.button("Grid / Checkerboard...").clicked() {
-                    actions.push(AppAction::OpenEffect(EffectConfig::GridLines {
-                        cell_size: 32,
-                        line_width: 1,
-                    }));
+                    actions.push(AppAction::OpenEffect(EffectConfig::GridLines { cell_size: 32, line_width: 1 }));
                     ui.close_menu();
                 }
             });
@@ -487,6 +574,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             ui.checkbox(&mut app.show_history_panel, "History   (F6)");
             ui.checkbox(&mut app.show_layers_panel, "Layers   (F7)");
             ui.checkbox(&mut app.show_colors_panel, "Colors   (F8)");
+            ui.checkbox(&mut app.show_brushes_panel, "Brushes Library (26+ Presets)   (F9)");
         });
 
         // HELP
@@ -497,8 +585,9 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             }
         });
 
-        // Right-aligned quick panel toggles (classic Paint.NET top-right!)
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.toggle_value(&mut app.show_brushes_panel, "Brushes")
+                .on_hover_text("Toggle 26+ Brush & Pen Library (F9)");
             ui.toggle_value(&mut app.show_colors_panel, "Colors")
                 .on_hover_text("Toggle Colors panel (F8)");
             ui.toggle_value(&mut app.show_layers_panel, "Layers")
@@ -513,15 +602,17 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
 
 fn render_document_strip(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     ui.horizontal(|ui| {
-        // Quick file/edit action buttons
         if ui.button("New").on_hover_text("New Image (Ctrl+N)").clicked() {
             actions.push(AppAction::OpenNewDialog);
         }
-        if ui.button("Open").on_hover_text("Open Image (Ctrl+O)").clicked() {
+        if ui.button("Open").on_hover_text("Open PNG/JPG/WebP/PSD/SVG/PIT (Ctrl+O)").clicked() {
             actions.push(AppAction::OpenFileDialog);
         }
         if ui.button("Save").on_hover_text("Save Image (Ctrl+S)").clicked() {
             actions.push(AppAction::Save);
+        }
+        if ui.button("Export").on_hover_text("Smart Export with Live File-Size Preview").clicked() {
+            actions.push(AppAction::OpenExportDialog);
         }
         ui.separator();
         let can_undo = app.active_doc().map(|d| d.history.can_undo()).unwrap_or(false);
@@ -534,7 +625,6 @@ fn render_document_strip(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<Ap
         }
         ui.separator();
 
-        // Scrollable Paint.NET-style open document thumbnail tabs
         egui::ScrollArea::horizontal()
             .id_salt("doc_strip_scroll")
             .show(ui, |ui| {
@@ -545,7 +635,7 @@ fn render_document_strip(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<Ap
                         let is_active = idx == app.active_doc_idx;
                         let bg = if is_active {
                             if app.config.dark_mode {
-                                Color32::from_rgb(35, 58, 46)
+                                Color32::from_rgb(24, 72, 46)
                             } else {
                                 Color32::from_rgb(212, 240, 224)
                             }
@@ -593,11 +683,7 @@ fn render_document_strip(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<Ap
                                         switch_to = Some(idx);
                                     }
 
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Close tab")
-                                        .clicked()
-                                    {
+                                    if ui.small_button("×").on_hover_text("Close tab").clicked() {
                                         close_idx = Some(idx);
                                     }
                                 });
@@ -626,6 +712,10 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 .strong()
                 .color(if app.config.dark_mode { TPX_MINT } else { Color32::from_rgb(15, 115, 95) }),
         );
+        // If actively painting a layer mask, show a crisp badge!
+        if app.active_doc().map(|d| d.active_layer_ref().editing_mask).unwrap_or(false) {
+            ui.label(RichText::new("[MASK MODE]").strong().color(Color32::from_rgb(255, 200, 75)));
+        }
         ui.separator();
 
         match app.active_tool {
@@ -638,9 +728,13 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                             ui.selectable_value(&mut app.tool_settings.selection_mode, m, m.name());
                         }
                     });
+                if app.active_doc().map(|d| d.selection.is_active()).unwrap_or(false) {
+                    if ui.small_button("Refine Selection...").clicked() {
+                        actions.push(AppAction::OpenRefineSelectionDialog);
+                    }
+                }
             }
             ToolId::MagicWand => {
-                ui.label("Mode:");
                 ComboBox::from_id_salt("wand_combine")
                     .selected_text(app.tool_settings.selection_mode.name())
                     .show_ui(ui, |ui| {
@@ -648,59 +742,150 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                             ui.selectable_value(&mut app.tool_settings.selection_mode, m, m.name());
                         }
                     });
-                ui.separator();
-                ui.label("Flood:");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Contiguous, "Contiguous");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Global, "Global");
-                ui.separator();
-                ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tolerance %"));
+                ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
             }
             ToolId::PaintBucket => {
-                ui.label("Flood:");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Contiguous, "Contiguous");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Global, "Global");
-                ui.separator();
-                ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tolerance %"));
+                ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
                 ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha Blend");
             }
-            ToolId::Paintbrush | ToolId::Eraser | ToolId::CloneStamp | ToolId::Recolor => {
+            ToolId::Paintbrush => {
+                ComboBox::from_id_salt("quick_brush_preset")
+                    .width(155.0)
+                    .selected_text(app.tool_settings.brush_preset.name())
+                    .show_ui(ui, |ui| {
+                        for p in BrushPreset::ALL_DRAW {
+                            if ui.selectable_value(&mut app.tool_settings.brush_preset, p, p.name()).changed() {
+                                app.tool_settings.brush_width = p.default_width();
+                            }
+                        }
+                        if app.custom_brush_tip.is_some() {
+                            ui.selectable_value(
+                                &mut app.tool_settings.brush_preset,
+                                BrushPreset::CustomTip,
+                                "Custom PNG Tip",
+                            );
+                        }
+                    });
                 ui.add(
                     egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=300.0)
                         .logarithmic(true)
-                        .text("Width"),
+                        .text("Size"),
                 );
                 ui.add(
-                    egui::Slider::new(&mut app.tool_settings.hardness, 0.0..=1.0)
+                    egui::Slider::new(&mut app.tool_settings.brush_opacity, 0.05..=1.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .text("Hardness"),
+                        .text("Flow"),
                 );
-                ui.checkbox(&mut app.tool_settings.antialiasing, "Anti-aliasing");
-                if app.active_tool == ToolId::Paintbrush {
-                    ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha Blend");
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.stabilizer, 0.0..=0.9)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Smooth"),
+                );
+                ui.checkbox(&mut app.tool_settings.velocity_pressure, "Taper");
+                ComboBox::from_id_salt("brush_sym")
+                    .width(115.0)
+                    .selected_text(app.tool_settings.symmetry.name())
+                    .show_ui(ui, |ui| {
+                        for s in SymmetryMode::ALL {
+                            ui.selectable_value(&mut app.tool_settings.symmetry, s, s.name());
+                        }
+                    });
+                if app.tool_settings.symmetry == SymmetryMode::Radial {
+                    ui.add(egui::DragValue::new(&mut app.tool_settings.symmetry_radial_axes).range(3..=12).suffix("x"));
                 }
+            }
+            ToolId::Eraser => {
+                ComboBox::from_id_salt("quick_eraser_preset")
+                    .width(155.0)
+                    .selected_text(app.tool_settings.eraser_preset.name())
+                    .show_ui(ui, |ui| {
+                        for p in BrushPreset::ALL_ERASERS {
+                            if ui.selectable_value(&mut app.tool_settings.eraser_preset, p, p.name()).changed() {
+                                app.tool_settings.brush_width = p.default_width();
+                            }
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=300.0)
+                        .logarithmic(true)
+                        .text("Size"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.brush_opacity, 0.05..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Strength"),
+                );
+                if app.tool_settings.eraser_preset == BrushPreset::BackgroundSmartEraser {
+                    ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 2.0..=80.0).text("Tol %"));
+                }
+            }
+            ToolId::CloneStamp | ToolId::Recolor | ToolId::HealingBrush => {
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.brush_width, 2.0..=250.0)
+                        .logarithmic(true)
+                        .text("Size"),
+                );
                 if app.active_tool == ToolId::Recolor {
-                    ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tolerance %"));
+                    ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
+                } else if let Some(anchor) = app.clone_anchor {
+                    ui.label(RichText::new(format!("Source: ({:.0}, {:.0})", anchor[0], anchor[1])).color(TPX_EMERALD));
+                } else {
+                    ui.label(RichText::new("Ctrl+Click to pick clean source point").weak());
                 }
-                if app.active_tool == ToolId::CloneStamp {
-                    if let Some(anchor) = app.clone_anchor {
-                        ui.label(RichText::new(format!("Anchor: ({:.0}, {:.0})", anchor[0], anchor[1])).color(TPX_EMERALD));
-                    } else {
-                        ui.label(RichText::new("Ctrl+Click to set Clone Anchor").weak());
-                    }
-                }
+            }
+            ToolId::ContentAwareRemove => {
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.brush_width, 4.0..=200.0)
+                        .logarithmic(true)
+                        .text("Brush Size"),
+                );
+                ui.label(RichText::new("Paint over unwanted object and release to inpaint cleanly!").weak());
+            }
+            ToolId::Smudge | ToolId::DodgeBurn | ToolId::BlurSharpen => {
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.brush_width, 4.0..=220.0)
+                        .logarithmic(true)
+                        .text("Size"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.retouch_strength, 0.05..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Strength"),
+                );
+            }
+            ToolId::Liquify => {
+                ComboBox::from_id_salt("liquify_mode")
+                    .selected_text(app.tool_settings.liquify_mode.name())
+                    .show_ui(ui, |ui| {
+                        for m in LiquifyMode::ALL {
+                            ui.selectable_value(&mut app.tool_settings.liquify_mode, m, m.name());
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.brush_width, 12.0..=300.0)
+                        .logarithmic(true)
+                        .text("Size"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.retouch_strength, 0.1..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Strength"),
+                );
             }
             ToolId::Pencil => {
                 ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha Blend");
-                ui.label(RichText::new("1px crisp pixel drawing").weak());
+                ui.label(RichText::new("1px crisp pixel-art pencil").weak());
             }
             ToolId::ColorPicker => {
-                ui.label("Sampling:");
                 ui.selectable_value(&mut app.tool_settings.picker_sample_mode, PickerSampleMode::Image, "Image (Merged)");
                 ui.selectable_value(&mut app.tool_settings.picker_sample_mode, PickerSampleMode::Layer, "Active Layer");
-                ui.checkbox(&mut app.tool_settings.picker_switch_back, "Switch to previous tool after pick");
+                ui.checkbox(&mut app.tool_settings.picker_switch_back, "Auto-return");
             }
             ToolId::Gradient => {
-                ui.label("Type:");
                 ComboBox::from_id_salt("grad_kind")
                     .selected_text(app.tool_settings.gradient_kind.name())
                     .show_ui(ui, |ui| {
@@ -710,11 +895,10 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                             }
                         }
                     });
-                ui.separator();
-                if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Color, "Color Mode").changed() {
+                if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Color, "Color").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
-                if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Transparency, "Transparency Mode").changed() {
+                if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Transparency, "Transparency").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
             }
@@ -737,29 +921,18 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                             }
                         }
                     });
-                if ui
-                    .add(egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=100.0).text("Brush"))
-                    .changed()
-                {
+                if ui.add(egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=100.0).text("Stroke")).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 if app.tool_settings.shape_kind == ShapeKind::RoundedRectangle {
-                    if ui
-                        .add(egui::Slider::new(&mut app.tool_settings.corner_radius, 0.0..=120.0).text("Radius"))
-                        .changed()
-                    {
+                    if ui.add(egui::Slider::new(&mut app.tool_settings.corner_radius, 0.0..=120.0).text("Radius")).changed() {
                         actions.push(AppAction::RefreshInteractiveOverlay);
                     }
                 }
-                if ui.checkbox(&mut app.tool_settings.antialiasing, "AA").changed() {
-                    actions.push(AppAction::RefreshInteractiveOverlay);
-                }
+                ui.checkbox(&mut app.tool_settings.create_smart_layers, "Editable Layer");
             }
             ToolId::LineCurve => {
-                if ui
-                    .add(egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=100.0).text("Width"))
-                    .changed()
-                {
+                if ui.add(egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=100.0).text("Width")).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 ComboBox::from_id_salt("curve_dash")
@@ -777,14 +950,11 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.checkbox(&mut app.tool_settings.arrow_end, "End Arrow").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
-                if ui.checkbox(&mut app.tool_settings.antialiasing, "AA").changed() {
-                    actions.push(AppAction::RefreshInteractiveOverlay);
-                }
             }
             ToolId::Text => {
                 let fonts = system_fonts();
                 ComboBox::from_id_salt("text_font_family")
-                    .width(145.0)
+                    .width(135.0)
                     .selected_text(&app.tool_settings.font_family)
                     .show_ui(ui, |ui| {
                         for fam in &fonts.families {
@@ -793,10 +963,7 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                             }
                         }
                     });
-                if ui
-                    .add(egui::DragValue::new(&mut app.tool_settings.font_size).range(8.0..=300.0).speed(1.0).suffix(" px"))
-                    .changed()
-                {
+                if ui.add(egui::DragValue::new(&mut app.tool_settings.font_size).range(8.0..=300.0).suffix(" px")).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 if ui.toggle_value(&mut app.tool_settings.font_bold, RichText::new("B").strong()).changed() {
@@ -808,7 +975,6 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.toggle_value(&mut app.tool_settings.font_underline, RichText::new("U").underline()).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
-                ui.separator();
                 if ui.selectable_value(&mut app.tool_settings.text_align, TextAlign::Left, "L").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
@@ -818,9 +984,7 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.selectable_value(&mut app.tool_settings.text_align, TextAlign::Right, "R").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
-                if ui.checkbox(&mut app.tool_settings.antialiasing, "AA").changed() {
-                    actions.push(AppAction::RefreshInteractiveOverlay);
-                }
+                ui.checkbox(&mut app.tool_settings.create_smart_layers, "Editable Layer");
             }
             ToolId::Zoom => {
                 if ui.button("Zoom In").clicked() {
@@ -829,25 +993,21 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.button("Zoom Out").clicked() {
                     actions.push(AppAction::ZoomOut);
                 }
-                if ui.button("Fit Window").clicked() {
+                if ui.button("Fit").clicked() {
                     actions.push(AppAction::ZoomFit);
                 }
                 if ui.button("100%").clicked() {
                     actions.push(AppAction::Zoom100);
                 }
             }
-            ToolId::Pan | ToolId::MoveSelectedPixels | ToolId::MoveSelection => {
+            ToolId::Pan | ToolId::MoveSelectedPixels | ToolId::MoveSelection | ToolId::PerspectiveWarp => {
                 ui.label(RichText::new(app.active_tool.status_hint()).weak());
             }
         }
 
-        // If any interactive object is active (FloatingPixels, Shape, Curve, Gradient, Text), show Finish / Cancel!
         if app.has_active_interactive() {
             ui.separator();
-            if ui
-                .button(RichText::new("Finish (Enter)").strong().color(TPX_EMERALD))
-                .clicked()
-            {
+            if ui.button(RichText::new("Finish (Enter)").strong().color(TPX_EMERALD)).clicked() {
                 actions.push(AppAction::CommitInteractive);
             }
             if ui.button("Cancel (Esc)").clicked() {

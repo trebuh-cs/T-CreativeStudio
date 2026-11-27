@@ -1,10 +1,19 @@
+pub mod brushes;
 pub mod fill;
 pub mod gradient;
 pub mod raster;
+pub mod retouch;
 pub mod shapes;
 pub mod text;
+pub mod transform;
 
-use crate::engine::{ColorRgba, IntRect, SelectionCombineMode, Surface};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{ColorRgba, IntRect, Surface};
+
+pub use brushes::{BrushCategory, BrushPreset, CustomBrushTip, SymmetryMode};
+pub use retouch::LiquifyMode;
+pub use transform::PerspectiveTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolId {
@@ -27,11 +36,18 @@ pub enum ToolId {
     Text,
     LineCurve,
     Shapes,
+    // --- Pro Retouching & Sketching Tools ---
+    HealingBrush,
+    ContentAwareRemove,
+    Smudge,
+    Liquify,
+    DodgeBurn,
+    BlurSharpen,
+    PerspectiveWarp,
 }
 
 impl ToolId {
-    /// Ordered in classic Paint.NET 2-column Tools grid layout.
-    pub const ALL: [ToolId; 19] = [
+    pub const ALL: [ToolId; 26] = [
         ToolId::RectSelect,
         ToolId::MoveSelectedPixels,
         ToolId::LassoSelect,
@@ -51,6 +67,13 @@ impl ToolId {
         ToolId::Text,
         ToolId::LineCurve,
         ToolId::Shapes,
+        ToolId::HealingBrush,
+        ToolId::ContentAwareRemove,
+        ToolId::Smudge,
+        ToolId::Liquify,
+        ToolId::DodgeBurn,
+        ToolId::BlurSharpen,
+        ToolId::PerspectiveWarp,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -65,15 +88,22 @@ impl ToolId {
             Self::Pan => "Pan",
             Self::PaintBucket => "Paint Bucket",
             Self::Gradient => "Gradient",
-            Self::Paintbrush => "Paintbrush",
+            Self::Paintbrush => "Brush / Sketch Engine",
             Self::Eraser => "Eraser",
-            Self::Pencil => "Pencil",
+            Self::Pencil => "Pixel Pencil (1px)",
             Self::ColorPicker => "Color Picker",
             Self::CloneStamp => "Clone Stamp",
             Self::Recolor => "Recolor",
-            Self::Text => "Text",
+            Self::Text => "Text (Editable Layer)",
             Self::LineCurve => "Line / Curve",
-            Self::Shapes => "Shapes",
+            Self::Shapes => "Shapes (Editable Layer)",
+            Self::HealingBrush => "Healing Brush",
+            Self::ContentAwareRemove => "Content-Aware Remove",
+            Self::Smudge => "Smudge",
+            Self::Liquify => "Liquify Warp",
+            Self::DodgeBurn => "Dodge / Burn",
+            Self::BlurSharpen => "Blur / Sharpen Brush",
+            Self::PerspectiveWarp => "Perspective Transform",
         }
     }
 
@@ -98,30 +128,44 @@ impl ToolId {
             Self::Text => "T",
             Self::LineCurve => "O",
             Self::Shapes => "O",
+            Self::HealingBrush => "J",
+            Self::ContentAwareRemove => "J",
+            Self::Smudge => "U",
+            Self::Liquify => "Q",
+            Self::DodgeBurn => "W",
+            Self::BlurSharpen => "N",
+            Self::PerspectiveWarp => "V",
         }
     }
 
     pub const fn status_hint(self) -> &'static str {
         match self {
-            Self::RectSelect => "Click and drag to select a rectangular region. Hold Shift for square.",
-            Self::MoveSelectedPixels => "Drag inside selection to move, handles to scale, outside to rotate. Enter to finish, Esc to cancel.",
-            Self::LassoSelect => "Click and drag to draw a freehand selection region.",
-            Self::MoveSelection => "Click and drag to move the selection outline.",
-            Self::EllipseSelect => "Click and drag to select an elliptical region. Hold Shift for circle.",
-            Self::Zoom => "Left-click to zoom in, right-click to zoom out.",
-            Self::MagicWand => "Click to select pixels of similar color. Adjust Tolerance in toolbar.",
-            Self::Pan => "Click and drag to pan around the image (or hold Space anytime).",
-            Self::PaintBucket => "Left-click to fill with Primary color, right-click with Secondary color.",
-            Self::Gradient => "Click and drag to draw a gradient. Drag nubs to adjust, Enter to finish.",
-            Self::Paintbrush => "Left-click draws Primary color, right-click draws Secondary color. [ / ] changes brush size.",
-            Self::Eraser => "Click and drag to erase pixels to transparent. [ / ] changes brush size.",
-            Self::Pencil => "Click and drag to draw crisp 1px pixels. Left = Primary, Right = Secondary.",
-            Self::ColorPicker => "Left-click picks Primary color, right-click picks Secondary color.",
-            Self::CloneStamp => "Ctrl+Click to set anchor source, then paint to clone pixels.",
-            Self::Recolor => "Paint to replace Secondary color with Primary color while preserving shading.",
-            Self::Text => "Click on canvas to place text, type, drag anchor handle to move, Enter/click Finish to commit.",
-            Self::LineCurve => "Drag to create a line, then drag the 4 control nubs to bend into a curve. Enter to commit.",
-            Self::Shapes => "Drag to draw a shape (Shift for 1:1). Adjust bounds, then Enter to commit.",
+            Self::RectSelect => "Drag to select a rectangle. Hold Shift for square.",
+            Self::MoveSelectedPixels => "Drag inside to move, corners to scale, outside to rotate. Enter to finish, Esc to cancel.",
+            Self::LassoSelect => "Drag to draw a freehand selection.",
+            Self::MoveSelection => "Drag to move the selection outline.",
+            Self::EllipseSelect => "Drag to select an ellipse. Hold Shift for circle.",
+            Self::Zoom => "Left-click zooms in, right-click zooms out.",
+            Self::MagicWand => "Click to select pixels of similar color.",
+            Self::Pan => "Drag to pan around the image (or hold Space anytime).",
+            Self::PaintBucket => "Left-click fills Primary color, right-click fills Secondary color.",
+            Self::Gradient => "Drag to draw a gradient. Adjust nubs, Enter to finish.",
+            Self::Paintbrush => "Pick from 26+ pens, pencils & brushes in Brush Library! LMB=Primary, RMB=Secondary, [ / ]=Size.",
+            Self::Eraser => "Pick Vinyl, Kneaded, Sketch, or Smart Background Eraser! [ / ] changes size.",
+            Self::Pencil => "Crisp 1px pixel-art pencil. Left=Primary, Right=Secondary.",
+            Self::ColorPicker => "Left-click picks Primary color, right-click picks Secondary.",
+            Self::CloneStamp => "Ctrl+Click sets source anchor, then paint to clone.",
+            Self::Recolor => "Replaces Secondary color with Primary while keeping shading.",
+            Self::Text => "Click to place live editable Text layer! Type, drag handle, Enter to finish.",
+            Self::LineCurve => "Drag to draw a line, drag 4 nubs to bend into a curve. Enter to commit.",
+            Self::Shapes => "Drag to draw a live editable Shape layer (Shift for 1:1). Enter to commit.",
+            Self::HealingBrush => "Ctrl+Click to set clean texture source, then paint to heal seams & blemishes!",
+            Self::ContentAwareRemove => "Paint over any unwanted object or watermark; release to seamlessly inpaint!",
+            Self::Smudge => "Drag across canvas to smear and blend paint organically.",
+            Self::Liquify => "Drag to push, bloat, pinch, or twirl pixels in real time!",
+            Self::DodgeBurn => "Left-drag to Dodge (lighten), Right-drag to Burn (darken).",
+            Self::BlurSharpen => "Left-drag to locally Blur, Right-drag to locally Sharpen.",
+            Self::PerspectiveWarp => "Drag any of the 4 corners independently for true perspective warp! Enter to commit.",
         }
     }
 }
@@ -167,7 +211,7 @@ pub enum GradientMode {
     Transparency,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShapeKind {
     Rectangle,
     RoundedRectangle,
@@ -208,7 +252,7 @@ impl ShapeKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShapeDrawMode {
     Outline,
     Filled,
@@ -246,7 +290,7 @@ impl DashStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
     Left,
     Center,
@@ -262,12 +306,24 @@ pub enum PickerSampleMode {
 #[derive(Debug, Clone)]
 pub struct ToolSettings {
     pub brush_width: f32,
-    pub hardness: f32, // 0.0 .. 1.0
+    pub hardness: f32,
+    pub brush_opacity: f32, // 0.05..1.0 flow/opacity multiplier for sketching!
+    pub brush_preset: BrushPreset,
+    pub eraser_preset: BrushPreset,
+    pub stabilizer: f32, // 0.0..0.92 lazy-mouse smoothing
+    pub velocity_pressure: bool,
+    pub symmetry: SymmetryMode,
+    pub symmetry_radial_axes: u32, // 3..12
+    pub brush_angle_deg: f32,      // For Calligraphy nib & flat brushes
+    pub retouch_strength: f32,     // 0.05..1.0 for Smudge/Liquify/DodgeBurn/Blur
+    pub liquify_mode: LiquifyMode,
+    pub create_smart_layers: bool, // Text & Shapes create editable vector layers by default!
+
     pub antialiasing: bool,
-    pub alpha_blending: bool, // true = Normal Over, false = Overwrite
-    pub tolerance: f32, // 0.0 .. 100.0
+    pub alpha_blending: bool,
+    pub tolerance: f32,
     pub flood_mode: FloodMode,
-    pub selection_mode: SelectionCombineMode,
+    pub selection_mode: crate::engine::SelectionCombineMode,
     pub gradient_kind: GradientKind,
     pub gradient_mode: GradientMode,
     pub shape_kind: ShapeKind,
@@ -291,11 +347,22 @@ impl Default for ToolSettings {
         Self {
             brush_width: 12.0,
             hardness: 0.75,
+            brush_opacity: 1.0,
+            brush_preset: BrushPreset::SoftAirbrush,
+            eraser_preset: BrushPreset::HardVinylEraser,
+            stabilizer: 0.25,
+            velocity_pressure: true,
+            symmetry: SymmetryMode::Off,
+            symmetry_radial_axes: 6,
+            brush_angle_deg: 40.0,
+            retouch_strength: 0.55,
+            liquify_mode: LiquifyMode::Push,
+            create_smart_layers: true,
             antialiasing: true,
             alpha_blending: true,
             tolerance: 25.0,
             flood_mode: FloodMode::Contiguous,
-            selection_mode: SelectionCombineMode::Replace,
+            selection_mode: crate::engine::SelectionCombineMode::Replace,
             gradient_kind: GradientKind::Linear,
             gradient_mode: GradientMode::Color,
             shape_kind: ShapeKind::Rectangle,
@@ -307,7 +374,7 @@ impl Default for ToolSettings {
             picker_sample_mode: PickerSampleMode::Image,
             picker_switch_back: false,
             font_family: "Segoe UI".to_string(),
-            font_size: 36.0,
+            font_size: 42.0,
             font_bold: false,
             font_italic: false,
             font_underline: false,
@@ -316,19 +383,14 @@ impl Default for ToolSettings {
     }
 }
 
-/// Interactive floating pixel transform session (used by Move Selected Pixels & Paste).
 #[derive(Clone)]
 pub struct FloatingPixels {
     pub pixels: Surface,
     #[allow(dead_code)]
     pub orig_bounds: IntRect,
-    /// Center position in canvas coords
     pub center: [f32; 2],
-    /// Current rendered width and height
     pub size: [f32; 2],
-    /// Rotation angle in radians
     pub angle: f32,
-    /// Snapshot of layer before lifting pixels (for Esc cancel)
     pub layer_backup: Surface,
     pub layer_index: usize,
     pub is_paste: bool,
@@ -344,7 +406,6 @@ impl FloatingPixels {
         let cos_a = self.angle.cos();
         let sin_a = self.angle.sin();
 
-        // Compute transformed AABB in canvas space
         let corners = [
             (-half_w, -half_h),
             (half_w, -half_h),
@@ -376,7 +437,6 @@ impl FloatingPixels {
             let dy = y as f32 + 0.5 - self.center[1];
             for x in x0..x1 {
                 let dx = x as f32 + 0.5 - self.center[0];
-                // Inverse rotation
                 let lx = dx * cos_a + dy * sin_a;
                 let ly = -dx * sin_a + dy * cos_a;
                 let sx = (lx + half_w) * inv_scale_x - 0.5;
@@ -399,7 +459,7 @@ impl FloatingPixels {
 
 #[derive(Clone)]
 pub struct InteractiveShape {
-    pub rect: [f32; 4], // x0, y0, x1, y1
+    pub rect: [f32; 4],
     pub kind: ShapeKind,
     pub draw_mode: ShapeDrawMode,
     pub stroke_color: ColorRgba,
@@ -407,11 +467,12 @@ pub struct InteractiveShape {
     pub stroke_width: f32,
     pub corner_radius: f32,
     pub antialiasing: bool,
+    /// When editing an existing Smart Shape layer, holds its layer index!
+    pub editing_layer_idx: Option<usize>,
 }
 
 #[derive(Clone)]
 pub struct InteractiveCurve {
-    /// 4 cubic Bézier control points: p0 (start), p1, p2, p3 (end)
     pub pts: [[f32; 2]; 4],
     pub color: ColorRgba,
     pub width: f32,
@@ -437,4 +498,6 @@ pub struct InteractiveText {
     pub pos: [f32; 2],
     pub text: String,
     pub color: ColorRgba,
+    /// When editing an existing Smart Text layer, holds its layer index!
+    pub editing_layer_idx: Option<usize>,
 }

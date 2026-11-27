@@ -5,8 +5,9 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
 use super::blend::BlendMode;
-use super::layer::Layer;
+use super::layer::{Layer, LayerKind};
 use super::selection::Selection;
+use super::styles::LayerStyle;
 use super::surface::Surface;
 
 #[derive(Clone)]
@@ -18,8 +19,13 @@ struct CompressedLayer {
     blend_mode: BlendMode,
     width: u32,
     height: u32,
-    /// Zlib-fast compressed RGBA data (keeps 50+ undo steps tiny in RAM!)
     compressed_rgba: Vec<u8>,
+    compressed_mask: Option<Vec<u8>>,
+    mask_enabled: bool,
+    clipped: bool,
+    style: LayerStyle,
+    kind: LayerKind,
+    group_id: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -39,7 +45,6 @@ pub struct HistoryEntry {
 
 pub struct HistoryStack {
     pub entries: Vec<HistoryEntry>,
-    /// Index of the current active state in `entries`.
     pub current: usize,
     pub max_entries: usize,
 }
@@ -57,7 +62,6 @@ impl HistoryStack {
     }
 
     pub fn push(&mut self, action_name: impl Into<String>, snapshot: DocumentSnapshot) {
-        // Discard any redo tail
         self.entries.truncate(self.current + 1);
         self.entries.push(HistoryEntry {
             action_name: action_name.into(),
@@ -141,6 +145,12 @@ impl DocumentSnapshot {
                 width: l.surface.width,
                 height: l.surface.height,
                 compressed_rgba: compress_bytes(&l.surface.data),
+                compressed_mask: l.mask.as_ref().map(|m| compress_bytes(m)),
+                mask_enabled: l.mask_enabled,
+                clipped: l.clipped,
+                style: l.style.clone(),
+                kind: l.kind.clone(),
+                group_id: l.group_id,
             })
             .collect();
 
@@ -162,6 +172,10 @@ impl DocumentSnapshot {
             .map(|cl| {
                 let len = (cl.width as usize) * (cl.height as usize) * 4;
                 let data = decompress_bytes(&cl.compressed_rgba, len);
+                let mask = cl
+                    .compressed_mask
+                    .as_ref()
+                    .map(|cm| decompress_bytes(cm, (cl.width as usize) * (cl.height as usize)));
                 Layer {
                     id: cl.id,
                     name: cl.name.clone(),
@@ -170,6 +184,15 @@ impl DocumentSnapshot {
                     blend_mode: cl.blend_mode,
                     surface: Surface::from_rgba_vec(cl.width, cl.height, data),
                     revision: 1,
+                    mask,
+                    mask_enabled: cl.mask_enabled,
+                    editing_mask: false,
+                    clipped: cl.clipped,
+                    style: cl.style.clone(),
+                    style_revision: 1,
+                    styled_cache: None,
+                    kind: cl.kind.clone(),
+                    group_id: cl.group_id,
                 }
             })
             .collect();

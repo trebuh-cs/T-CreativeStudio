@@ -4,16 +4,42 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::color::ColorRgba;
 use super::compositor::{Compositor, FloatingOverlay};
 use super::history::{DocumentSnapshot, HistoryStack};
-use super::layer::Layer;
+use super::layer::{Layer, LayerKind, ShapeLayerData, TextLayerData};
 use super::selection::Selection;
 use super::surface::{IntRect, ResampleMethod, Surface};
 
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Guide {
+    pub axis: GuideAxis,
+    /// Position in canvas pixel coordinates (Y for Horizontal, X for Vertical)
+    pub pos: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignKind {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    CenterV,
+    Bottom,
+}
+
 #[derive(Clone)]
 pub struct ViewportState {
     pub zoom: f32,
     pub pan: [f32; 2],
+    /// Smooth animated zoom/pan targets (when `Some`, eases toward target at 60-144Hz then sleeps at 0% CPU!)
+    pub target_zoom: Option<f32>,
+    pub target_pan: Option<[f32; 2]>,
     pub fit_requested: bool,
 }
 
@@ -22,8 +48,44 @@ impl Default for ViewportState {
         Self {
             zoom: 1.0,
             pan: [0.0, 0.0],
+            target_zoom: None,
+            target_pan: None,
             fit_requested: true,
         }
+    }
+}
+
+impl ViewportState {
+    pub fn animate_to(&mut self, zoom: f32, pan: [f32; 2]) {
+        self.target_zoom = Some(zoom.clamp(0.05, 32.0));
+        self.target_pan = Some(pan);
+    }
+
+    /// Step smooth viewport animation; returns true if still animating (needs repaint).
+    pub fn step_animation(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        let alpha = (1.0 - (-dt * 18.0).exp()).clamp(0.08, 1.0);
+        if let Some(tz) = self.target_zoom {
+            if (tz - self.zoom).abs() < 0.002 {
+                self.zoom = tz;
+                self.target_zoom = None;
+            } else {
+                self.zoom += (tz - self.zoom) * alpha;
+                moving = true;
+            }
+        }
+        if let Some(tp) = self.target_pan {
+            let d = (tp[0] - self.pan[0]).hypot(tp[1] - self.pan[1]);
+            if d < 0.5 {
+                self.pan = tp;
+                self.target_pan = None;
+            } else {
+                self.pan[0] += (tp[0] - self.pan[0]) * alpha;
+                self.pan[1] += (tp[1] - self.pan[1]) * alpha;
+                moving = true;
+            }
+        }
+        moving
     }
 }
 
@@ -39,17 +101,16 @@ pub struct Document {
     pub history: HistoryStack,
     pub dirty_saved: bool,
 
-    /// Cached composited RGBA buffer matching `width x height`.
     pub composite: Surface,
-    /// Bounding rect needing recomposition; `None` if composite is up to date.
     pub dirty_rect: Option<IntRect>,
-    /// Monotonic revision bumped whenever `composite` changes (triggers GPU texture upload).
     pub composite_revision: u64,
-
-    /// Optional temporary floating overlay (live preview for shapes, text, curves, gradients, filters, move).
     pub overlay: Option<FloatingOverlay>,
-
     pub viewport: ViewportState,
+
+    /// Feature #10: Draggable ruler guides & smart snapping
+    pub guides: Vec<Guide>,
+    pub show_guides: bool,
+    pub snap_to_guides: bool,
 }
 
 impl Document {
@@ -78,6 +139,9 @@ impl Document {
             composite_revision: 1,
             overlay: None,
             viewport: ViewportState::default(),
+            guides: Vec::new(),
+            show_guides: true,
+            snap_to_guides: true,
         };
         doc.update_composite();
         doc
@@ -108,6 +172,9 @@ impl Document {
             composite_revision: 1,
             overlay: None,
             viewport: ViewportState::default(),
+            guides: Vec::new(),
+            show_guides: true,
+            snap_to_guides: true,
         };
         doc.update_composite();
         doc
@@ -145,6 +212,9 @@ impl Document {
             composite_revision: 1,
             overlay: None,
             viewport: ViewportState::default(),
+            guides: Vec::new(),
+            show_guides: true,
+            snap_to_guides: true,
         };
         doc.update_composite();
         doc
@@ -181,17 +251,32 @@ impl Document {
         self.mark_dirty_all();
     }
 
-    /// Re-composite only the dirty region into `self.composite`.
     pub fn update_composite(&mut self) {
         if self.composite.width != self.width || self.composite.height != self.height {
             self.composite = Surface::new(self.width, self.height);
             self.dirty_rect = Some(IntRect::from_size(self.width, self.height));
         }
         if let Some(rect) = self.dirty_rect.take() {
+            // Ensure styled caches are warm before parallel compositing
+            let mut style_needed_full = false;
+            for l in &mut self.layers {
+                if l.visible && l.style.is_active() {
+                    let was_cached = l.styled_cache.is_some();
+                    l.ensure_styled_surface();
+                    if !was_cached {
+                        style_needed_full = true;
+                    }
+                }
+            }
+            let effective_rect = if style_needed_full {
+                IntRect::from_size(self.width, self.height)
+            } else {
+                rect
+            };
             Compositor::composite_region(
                 &self.layers,
                 &mut self.composite,
-                rect,
+                effective_rect,
                 self.overlay.as_ref(),
             );
             self.composite_revision = self.composite_revision.wrapping_add(1);
@@ -250,16 +335,58 @@ impl Document {
         }
     }
 
-    // --- Layer operations ---
+    // --- Layer operations (including Groups, Masks, Clipping, Smart Layers & Drag Reorder) ---
 
     pub fn add_layer(&mut self) {
         let count = self.layers.len() + 1;
-        let new_layer = Layer::new(format!("Layer {count}"), self.width, self.height);
+        let mut new_layer = Layer::new(format!("Layer {count}"), self.width, self.height);
+        // Inherit group if active layer is a group or inside one
+        let cur = self.active_layer_ref();
+        new_layer.group_id = if cur.is_group() {
+            Some(cur.id)
+        } else {
+            cur.group_id
+        };
         let insert_at = (self.active_layer + 1).min(self.layers.len());
         self.layers.insert(insert_at, new_layer);
         self.active_layer = insert_at;
         self.mark_dirty_all();
         self.push_history("Add New Layer");
+    }
+
+    pub fn add_group(&mut self) {
+        let grp_num = self.layers.iter().filter(|l| l.is_group()).count() + 1;
+        let grp = Layer::new_group(format!("Group {grp_num}"), self.width, self.height);
+        let insert_at = (self.active_layer + 1).min(self.layers.len());
+        self.layers.insert(insert_at, grp);
+        self.active_layer = insert_at;
+        self.mark_dirty_all();
+        self.push_history("Add Layer Group");
+    }
+
+    pub fn add_text_layer(&mut self, data: TextLayerData) {
+        let preview_name: String = data.text.lines().next().unwrap_or("Text").chars().take(18).collect();
+        let name = if preview_name.is_empty() {
+            "Text Layer".to_string()
+        } else {
+            format!("Text: {preview_name}")
+        };
+        let layer = Layer::new_text_layer(name, self.width, self.height, data);
+        let insert_at = (self.active_layer + 1).min(self.layers.len());
+        self.layers.insert(insert_at, layer);
+        self.active_layer = insert_at;
+        self.mark_dirty_all();
+        self.push_history("Add Text Layer");
+    }
+
+    pub fn add_shape_layer(&mut self, data: ShapeLayerData) {
+        let name = format!("Shape: {}", data.kind.name());
+        let layer = Layer::new_shape_layer(name, self.width, self.height, data);
+        let insert_at = (self.active_layer + 1).min(self.layers.len());
+        self.layers.insert(insert_at, layer);
+        self.active_layer = insert_at;
+        self.mark_dirty_all();
+        self.push_history("Add Shape Layer");
     }
 
     pub fn add_layer_from_surface(&mut self, name: impl Into<String>, surface: Surface) {
@@ -279,7 +406,16 @@ impl Document {
         if self.layers.len() <= 1 {
             return false;
         }
+        let removed_id = self.layers[self.active_layer].id;
+        let was_group = self.layers[self.active_layer].is_group();
         self.layers.remove(self.active_layer);
+        if was_group {
+            for l in &mut self.layers {
+                if l.group_id == Some(removed_id) {
+                    l.group_id = None;
+                }
+            }
+        }
         self.active_layer = self.active_layer.saturating_sub(1);
         self.mark_dirty_all();
         self.push_history("Delete Layer");
@@ -299,14 +435,22 @@ impl Document {
         if self.active_layer == 0 || self.layers.len() <= 1 {
             return false;
         }
-        let upper = self.layers.remove(self.active_layer);
+        if self.layers[self.active_layer].is_group() || self.layers[self.active_layer - 1].is_group() {
+            return false;
+        }
+        let mut upper = self.layers.remove(self.active_layer);
         let lower_idx = self.active_layer - 1;
         let lower = &mut self.layers[lower_idx];
+        lower.ensure_styled_surface();
+        upper.ensure_styled_surface();
         let mut merged = Surface::new(self.width, self.height);
         let pair = [lower.clone(), upper];
         Compositor::composite_region(&pair, &mut merged, IntRect::from_size(self.width, self.height), None);
         lower.surface = merged;
         lower.opacity = 255;
+        lower.kind = LayerKind::Raster;
+        lower.style = Default::default();
+        lower.mask = None;
         lower.mark_modified();
         self.active_layer = lower_idx;
         self.mark_dirty_all();
@@ -336,8 +480,21 @@ impl Document {
         true
     }
 
+    /// Drag-and-drop reorder layer from `from_idx` to `to_idx`.
+    pub fn move_layer_to(&mut self, from_idx: usize, to_idx: usize) {
+        if from_idx == to_idx || from_idx >= self.layers.len() || to_idx >= self.layers.len() {
+            return;
+        }
+        let layer = self.layers.remove(from_idx);
+        let insert_idx = to_idx.min(self.layers.len());
+        self.layers.insert(insert_idx, layer);
+        self.active_layer = insert_idx;
+        self.mark_dirty_all();
+        self.push_history("Reorder Layer");
+    }
+
     pub fn flatten(&mut self) {
-        if self.layers.len() <= 1 {
+        if self.layers.len() <= 1 && !self.layers[0].style.is_active() && self.layers[0].mask.is_none() {
             return;
         }
         let flat = Compositor::flatten(&self.layers, self.width, self.height);
@@ -345,6 +502,69 @@ impl Document {
         self.active_layer = 0;
         self.mark_dirty_all();
         self.push_history("Flatten");
+    }
+
+    /// Feature #10: Smart Align active layer content (or smart text/shape) within canvas!
+    pub fn align_active_layer(&mut self, align: AlignKind) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let layer = self.active_layer_mut();
+        if layer.is_group() {
+            return;
+        }
+        // Compute tight non-transparent bounding box of active layer
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = -1i32;
+        let mut max_y = -1i32;
+        for y in 0..layer.surface.height as i32 {
+            for x in 0..layer.surface.width as i32 {
+                if layer.surface.get_pixel(x as u32, y as u32)[3] > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if max_x < min_x || max_y < min_y {
+            return;
+        }
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let (dx, dy) = match align {
+            AlignKind::Left => (-min_x, 0),
+            AlignKind::CenterH => ((w - bw) / 2 - min_x, 0),
+            AlignKind::Right => (w - bw - min_x, 0),
+            AlignKind::Top => (0, -min_y),
+            AlignKind::CenterV => (0, (h - bh) / 2 - min_y),
+            AlignKind::Bottom => (0, h - bh - min_y),
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        match &mut layer.kind {
+            LayerKind::Text(td) => {
+                td.pos[0] += dx as f32;
+                td.pos[1] += dy as f32;
+                layer.rerender_smart();
+            }
+            LayerKind::Shape(sd) => {
+                sd.rect[0] += dx as f32;
+                sd.rect[1] += dy as f32;
+                sd.rect[2] += dx as f32;
+                sd.rect[3] += dy as f32;
+                layer.rerender_smart();
+            }
+            _ => {
+                let mut shifted = Surface::new(layer.surface.width, layer.surface.height);
+                shifted.blit_overwrite(&layer.surface, dx, dy);
+                layer.surface = shifted;
+                layer.mark_modified();
+            }
+        }
+        self.mark_dirty_all();
+        self.push_history("Align Layer");
     }
 
     // --- Image-wide geometry operations ---
@@ -359,6 +579,17 @@ impl Document {
         }
         for layer in &mut self.layers {
             layer.surface = layer.surface.copy_rect(r);
+            if let Some(m) = &layer.mask {
+                let mut nm = vec![0u8; (r.w as usize) * (r.h as usize)];
+                for dy in 0..r.h as usize {
+                    let src_start = (r.y as usize + dy) * (self.width as usize) + r.x as usize;
+                    let dst_start = dy * (r.w as usize);
+                    nm[dst_start..dst_start + r.w as usize]
+                        .copy_from_slice(&m[src_start..src_start + r.w as usize]);
+                }
+                layer.mask = Some(nm);
+            }
+            layer.rasterize();
             layer.mark_modified();
         }
         self.width = r.w as u32;
@@ -374,6 +605,15 @@ impl Document {
         let h = new_h.clamp(1, 16384);
         for layer in &mut self.layers {
             layer.surface = layer.surface.resize(w, h, method);
+            if let Some(m) = &layer.mask {
+                let mut mask_surf = Surface::new(self.width, self.height);
+                for (i, &v) in m.iter().enumerate() {
+                    mask_surf.data[i * 4 + 3] = v;
+                }
+                let resized = mask_surf.resize(w, h, method);
+                layer.mask = Some(resized.data.chunks_exact(4).map(|p| p[3]).collect());
+            }
+            layer.rasterize();
             layer.mark_modified();
         }
         self.width = w;
@@ -384,7 +624,6 @@ impl Document {
     }
 
     pub fn resize_canvas(&mut self, new_w: u32, new_h: u32, anchor_x: i32, anchor_y: i32, bg: ColorRgba) {
-        // anchor_x/y in {-1, 0, 1}
         let w = new_w.clamp(1, 16384);
         let h = new_h.clamp(1, 16384);
         let ox = match anchor_x {
@@ -400,6 +639,24 @@ impl Document {
         for (idx, layer) in self.layers.iter_mut().enumerate() {
             let fill = if idx == 0 { bg } else { ColorRgba::TRANSPARENT };
             layer.surface = layer.surface.resize_canvas(w, h, ox, oy, fill);
+            if let Some(m) = &layer.mask {
+                let mut nm = vec![255u8; (w as usize) * (h as usize)];
+                for sy in 0..self.height as i32 {
+                    let dy = sy + oy;
+                    if dy < 0 || dy >= h as i32 {
+                        continue;
+                    }
+                    for sx in 0..self.width as i32 {
+                        let dx = sx + ox;
+                        if dx >= 0 && dx < w as i32 {
+                            nm[dy as usize * w as usize + dx as usize] =
+                                m[sy as usize * self.width as usize + sx as usize];
+                        }
+                    }
+                }
+                layer.mask = Some(nm);
+            }
+            layer.rasterize();
             layer.mark_modified();
         }
         self.width = w;
@@ -412,6 +669,7 @@ impl Document {
     pub fn flip_horizontal(&mut self) {
         for layer in &mut self.layers {
             layer.surface.flip_horizontal();
+            layer.rasterize();
             layer.mark_modified();
         }
         self.selection.clear();
@@ -422,6 +680,7 @@ impl Document {
     pub fn flip_vertical(&mut self) {
         for layer in &mut self.layers {
             layer.surface.flip_vertical();
+            layer.rasterize();
             layer.mark_modified();
         }
         self.selection.clear();
@@ -432,6 +691,8 @@ impl Document {
     pub fn rotate_90_cw(&mut self) {
         for layer in &mut self.layers {
             layer.surface = layer.surface.rotate_90_cw();
+            layer.mask = None;
+            layer.rasterize();
             layer.mark_modified();
         }
         std::mem::swap(&mut self.width, &mut self.height);
@@ -443,6 +704,8 @@ impl Document {
     pub fn rotate_90_ccw(&mut self) {
         for layer in &mut self.layers {
             layer.surface = layer.surface.rotate_90_ccw();
+            layer.mask = None;
+            layer.rasterize();
             layer.mark_modified();
         }
         std::mem::swap(&mut self.width, &mut self.height);
@@ -454,6 +717,7 @@ impl Document {
     pub fn rotate_180(&mut self) {
         for layer in &mut self.layers {
             layer.surface = layer.surface.rotate_180();
+            layer.rasterize();
             layer.mark_modified();
         }
         self.selection.clear();
@@ -461,16 +725,22 @@ impl Document {
         self.push_history("Rotate 180°");
     }
 
-    /// Erase selected pixels (or entire active layer if no selection) to transparent.
+    /// Erase selected pixels (honors soft feathered selection alpha!)
     pub fn erase_selection(&mut self) {
         let sel = self.selection.clone();
         let layer = self.active_layer_mut();
+        layer.rasterize();
         if let Some(mask) = &sel.mask {
             for y in 0..layer.surface.height {
                 let row = (y as usize) * (layer.surface.width as usize);
                 for x in 0..layer.surface.width {
-                    if mask[row + x as usize] > 0 {
+                    let s = mask[row + x as usize];
+                    if s == 255 {
                         layer.surface.set_pixel(x, y, [0, 0, 0, 0]);
+                    } else if s > 0 {
+                        let mut px = layer.surface.get_pixel(x, y);
+                        px[3] = ((px[3] as u32 * (255 - s) as u32 + 127) / 255) as u8;
+                        layer.surface.set_pixel(x, y, px);
                     }
                 }
             }
@@ -482,17 +752,22 @@ impl Document {
         self.push_history("Erase Selection");
     }
 
-    /// Fill selected pixels (or entire active layer) with a solid color.
+    /// Fill selected pixels (honors soft feathered selection alpha!)
     pub fn fill_selection(&mut self, color: ColorRgba) {
         let sel = self.selection.clone();
         let px = color.to_array();
         let layer = self.active_layer_mut();
+        layer.rasterize();
         if let Some(mask) = &sel.mask {
             for y in 0..layer.surface.height {
                 let row = (y as usize) * (layer.surface.width as usize);
                 for x in 0..layer.surface.width {
-                    if mask[row + x as usize] > 0 {
+                    let s = mask[row + x as usize];
+                    if s == 255 {
                         layer.surface.set_pixel(x, y, px);
+                    } else if s > 0 {
+                        let a = ((px[3] as u32 * s as u32 + 127) / 255) as u8;
+                        layer.surface.blend_pixel(x, y, [px[0], px[1], px[2], a]);
                     }
                 }
             }
@@ -504,7 +779,6 @@ impl Document {
         self.push_history("Fill Selection");
     }
 
-    /// Extract selected pixels (or full layer/composite) into a tight Surface for clipboard copy/cut.
     pub fn extract_selected_surface(&self, merged: bool) -> (Surface, IntRect) {
         let src = if merged {
             &self.composite
@@ -524,11 +798,58 @@ impl Document {
             for dx in 0..bounds.w as u32 {
                 let sx = bounds.x as u32 + dx;
                 let sy = bounds.y as u32 + dy;
-                if self.selection.contains(sx, sy) {
-                    out.set_pixel(dx, dy, src.get_pixel(sx, sy));
+                let s = self.selection.alpha_at(sx, sy);
+                if s > 0 {
+                    let mut p = src.get_pixel(sx, sy);
+                    if s < 255 {
+                        p[3] = ((p[3] as u32 * s as u32 + 127) / 255) as u8;
+                    }
+                    out.set_pixel(dx, dy, p);
                 }
             }
         }
         (out, bounds)
+    }
+
+    /// Snap a canvas coordinate to active guides & canvas edges/center if `snap_to_guides` is enabled.
+    pub fn snap_point(&self, pt: [f32; 2], threshold_px: f32) -> ([f32; 2], Option<f32>, Option<f32>) {
+        if !self.snap_to_guides {
+            return (pt, None, None);
+        }
+        let mut out = pt;
+        let mut snapped_x: Option<f32> = None;
+        let mut snapped_y: Option<f32> = None;
+
+        // Canvas edges + center + user guides
+        let mut xs = vec![0.0, self.width as f32 * 0.5, self.width as f32];
+        let mut ys = vec![0.0, self.height as f32 * 0.5, self.height as f32];
+        if self.show_guides {
+            for g in &self.guides {
+                match g.axis {
+                    GuideAxis::Vertical => xs.push(g.pos),
+                    GuideAxis::Horizontal => ys.push(g.pos),
+                }
+            }
+        }
+
+        let mut best_dx = threshold_px;
+        for gx in xs {
+            let d = (pt[0] - gx).abs();
+            if d < best_dx {
+                best_dx = d;
+                out[0] = gx;
+                snapped_x = Some(gx);
+            }
+        }
+        let mut best_dy = threshold_px;
+        for gy in ys {
+            let d = (pt[1] - gy).abs();
+            if d < best_dy {
+                best_dy = d;
+                out[1] = gy;
+                snapped_y = Some(gy);
+            }
+        }
+        (out, snapped_x, snapped_y)
     }
 }

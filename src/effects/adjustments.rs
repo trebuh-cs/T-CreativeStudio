@@ -17,15 +17,22 @@ where
         .enumerate()
         .for_each(|(y, row)| {
             for x in 0..w {
-                if let Some(m) = sel {
-                    if m[y * w + x] == 0 {
-                        continue;
-                    }
+                let s = sel.map(|m| m[y * w + x]).unwrap_or(255);
+                if s == 0 {
+                    continue;
                 }
                 let i = x * 4;
                 let px = [row[i], row[i + 1], row[i + 2], row[i + 3]];
                 let res = f(px);
-                row[i..i + 4].copy_from_slice(&res);
+                if s == 255 {
+                    row[i..i + 4].copy_from_slice(&res);
+                } else {
+                    let t = s as f32 / 255.0;
+                    let inv = 1.0 - t;
+                    for c in 0..4 {
+                        row[i + c] = (px[c] as f32 * inv + res[c] as f32 * t).round() as u8;
+                    }
+                }
             }
         });
     out

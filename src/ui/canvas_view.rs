@@ -6,10 +6,13 @@ use egui::{
 };
 
 use crate::app::{AppAction, DragHandle, PaintItApp};
-use crate::engine::{ColorRgba, FloatingOverlay, IntRect, Surface};
+use crate::engine::{ColorRgba, FloatingOverlay, Guide, GuideAxis, IntRect, Surface};
 use crate::tools::{
-    fill, raster, shapes::eval_cubic_bezier, FloatingPixels, InteractiveCurve, InteractiveGradient,
-    InteractiveShape, InteractiveText, PickerSampleMode, ToolId,
+    brushes::{self, StrokeContext},
+    fill, raster, retouch,
+    shapes::eval_cubic_bezier,
+    BrushPreset, FloatingPixels, InteractiveCurve, InteractiveGradient, InteractiveShape,
+    InteractiveText, PickerSampleMode, SymmetryMode, ToolId,
 };
 
 use super::{draw_checkerboard_tiled, TPX_EMERALD, TPX_MINT};
@@ -21,7 +24,6 @@ pub fn render_canvas_and_status(
     app: &mut PaintItApp,
     actions: &mut Vec<AppAction>,
 ) {
-    // Bottom Status Bar first so CentralPanel gets exact remaining rect
     render_status_bar(ctx, app, actions);
 
     egui::CentralPanel::default()
@@ -50,7 +52,7 @@ fn render_welcome_empty_state(ui: &mut Ui, app: &PaintItApp, actions: &mut Vec<A
             }
             ui.add_space(12.0);
             ui.label(RichText::new("PaintIt").size(32.0).strong().color(TPX_EMERALD));
-            ui.label(RichText::new("Super-fast native image editor · Powered by TPX").weak());
+            ui.label(RichText::new("Super-fast native image & sketch studio · Powered by TPX").weak());
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 230.0).max(0.0) * 0.5);
@@ -62,7 +64,7 @@ fn render_welcome_empty_state(ui: &mut Ui, app: &PaintItApp, actions: &mut Vec<A
                 }
             });
             ui.add_space(10.0);
-            ui.label(RichText::new("Tip: Drag & drop any PNG, JPG, WebP, BMP, or .pit file onto this window!").weak().size(11.5));
+            ui.label(RichText::new("Drag & drop any PNG, JPG, WebP, PSD, SVG, or .pit file onto this window!").weak().size(11.5));
         });
     });
 }
@@ -84,14 +86,20 @@ fn render_viewport(
         full_rect
     };
 
-    // Fit viewport on request
+    // Smooth animated fit-to-window on request
+    let is_first_frames = app.frame_count <= 2;
     if let Some(doc) = app.active_doc_mut() {
         if doc.viewport.fit_requested && view_rect.width() > 40.0 && view_rect.height() > 40.0 {
             let pad = 48.0;
             let zx = (view_rect.width() - pad) / doc.width.max(1) as f32;
             let zy = (view_rect.height() - pad) / doc.height.max(1) as f32;
-            doc.viewport.zoom = zx.min(zy).clamp(0.05, 16.0);
-            doc.viewport.pan = [0.0, 0.0];
+            let target_z = zx.min(zy).clamp(0.05, 16.0);
+            if is_first_frames {
+                doc.viewport.zoom = target_z;
+                doc.viewport.pan = [0.0, 0.0];
+            } else {
+                doc.viewport.animate_to(target_z, [0.0, 0.0]);
+            }
             doc.viewport.fit_requested = false;
         }
     }
@@ -119,7 +127,7 @@ fn render_viewport(
         pos2(canvas_rect.min.x + c[0] * zoom, canvas_rect.min.y + c[1] * zoom)
     };
 
-    // Subtle canvas drop shadow + GPU-tiled checkerboard (2 triangles!) + GPU composite texture
+    // Drop shadow + GPU-tiled checkerboard (2 triangles!) + GPU composite texture
     let shadow_rect = canvas_rect.translate(vec2(4.0, 4.0));
     painter.rect_filled(shadow_rect, 2.0, Color32::from_black_alpha(90));
     let visible_canvas = canvas_rect.intersect(view_rect);
@@ -141,7 +149,6 @@ fn render_viewport(
         );
     }
 
-    // Canvas border
     painter.rect_stroke(
         canvas_rect,
         0.0,
@@ -149,9 +156,53 @@ fn render_viewport(
         egui::StrokeKind::Outside,
     );
 
-    // Optional Pixel Grid when zoomed >= 400%
+    // Optional Pixel Grid at >= 400% zoom
     if app.config.show_pixel_grid && zoom >= 4.0 {
         draw_pixel_grid(&painter, view_rect, canvas_rect, doc_w, doc_h, zoom);
+    }
+
+    // Symmetry Axis Overlay when Symmetry mode is active on Paintbrush/Eraser!
+    if matches!(app.active_tool, ToolId::Paintbrush | ToolId::Eraser)
+        && app.tool_settings.symmetry != SymmetryMode::Off
+    {
+        draw_symmetry_axes(
+            &painter,
+            doc_w as f32,
+            doc_h as f32,
+            app.tool_settings.symmetry,
+            app.tool_settings.symmetry_radial_axes,
+            &canvas_to_screen,
+        );
+    }
+
+    // Draggable User Guides (Feature #10)
+    {
+        let doc = app.active_doc().unwrap();
+        if doc.show_guides {
+            let guide_col = Color32::from_rgba_unmultiplied(73, 236, 193, 185);
+            for g in &doc.guides {
+                match g.axis {
+                    GuideAxis::Horizontal => {
+                        let sy = canvas_to_screen([0.0, g.pos]).y;
+                        painter.line_segment([pos2(view_rect.min.x, sy), pos2(view_rect.max.x, sy)], Stroke::new(1.1, guide_col));
+                    }
+                    GuideAxis::Vertical => {
+                        let sx = canvas_to_screen([g.pos, 0.0]).x;
+                        painter.line_segment([pos2(sx, view_rect.min.y), pos2(sx, view_rect.max.y)], Stroke::new(1.1, guide_col));
+                    }
+                }
+            }
+        }
+    }
+
+    // Live Smart-Snap Flash Lines!
+    if let Some(sx_c) = app.active_snap_lines.0 {
+        let sx = canvas_to_screen([sx_c, 0.0]).x;
+        painter.line_segment([pos2(sx, view_rect.min.y), pos2(sx, view_rect.max.y)], Stroke::new(1.5, TPX_EMERALD));
+    }
+    if let Some(sy_c) = app.active_snap_lines.1 {
+        let sy = canvas_to_screen([0.0, sy_c]).y;
+        painter.line_segment([pos2(view_rect.min.x, sy), pos2(view_rect.max.x, sy)], Stroke::new(1.5, TPX_EMERALD));
     }
 
     // Animated Marching Ants Selection Outline
@@ -159,7 +210,7 @@ fn render_viewport(
         let doc = app.active_doc().unwrap();
         if !doc.selection.outline_segments.is_empty() {
             let phase = (ctx.input(|i| i.time) * 14.0) as f32;
-            draw_marching_ants(&painter, &doc.selection.outline_segments, canvas_to_screen, phase);
+            draw_marching_ants(&painter, &doc.selection.outline_segments, &canvas_to_screen, phase);
             ctx.request_repaint_after(std::time::Duration::from_millis(90));
         }
     }
@@ -174,12 +225,108 @@ fn render_viewport(
         }
     }
 
-    // Scroll-wheel zoom anchored at cursor!
+    // Feature #12: Draggable Split-Screen Before/After Divider on Canvas!
+    let mut split_consumed_drag = false;
+    if let Some(ed) = &mut app.effect_dialog {
+        if ed.split_preview {
+            let split_sx = canvas_to_screen([doc_w as f32 * ed.split_ratio, 0.0]).x;
+            painter.line_segment(
+                [pos2(split_sx, canvas_rect.min.y), pos2(split_sx, canvas_rect.max.y)],
+                Stroke::new(2.0, TPX_EMERALD),
+            );
+            let handle_center = pos2(split_sx, canvas_rect.center().y.clamp(view_rect.min.y + 30.0, view_rect.max.y - 30.0));
+            painter.circle_filled(handle_center, 11.0, Color32::from_rgb(22, 74, 46));
+            painter.circle_stroke(handle_center, 11.0, Stroke::new(1.8, TPX_EMERALD));
+            painter.text(handle_center, egui::Align2::CENTER_CENTER, "<>", egui::FontId::proportional(10.0), Color32::WHITE);
+
+            // Before / After badges
+            let badge_y = (canvas_rect.min.y + 14.0).max(view_rect.min.y + 14.0);
+            painter.text(pos2(split_sx - 10.0, badge_y), egui::Align2::RIGHT_CENTER, "BEFORE", egui::FontId::proportional(10.5), Color32::WHITE);
+            painter.text(pos2(split_sx + 10.0, badge_y), egui::Align2::LEFT_CENTER, "AFTER", egui::FontId::proportional(10.5), TPX_EMERALD);
+
+            let p_down = ctx.input(|i| i.pointer.primary_down());
+            let p_pressed = ctx.input(|i| i.pointer.primary_pressed());
+            if let Some(mp) = ctx.input(|i| i.pointer.interact_pos()) {
+                if p_pressed && (mp.x - split_sx).abs() <= 14.0 && view_rect.contains(mp) {
+                    app.dragging_split_preview = true;
+                }
+                if app.dragging_split_preview && p_down {
+                    let c = screen_to_canvas(mp);
+                    ed.split_ratio = (c[0] / doc_w.max(1) as f32).clamp(0.0, 1.0);
+                    ed.dirty_preview = true;
+                    split_consumed_drag = true;
+                }
+            }
+            if !p_down {
+                app.dragging_split_preview = false;
+            }
+        }
+    }
+
+    // Feature #10: Dragging Guides out from Rulers (top -> Horizontal, left -> Vertical)
+    let mut guide_consumed = false;
+    if show_rulers {
+        let top_ruler = Rect::from_min_max(pos2(full_rect.min.x + RULER_SIZE, full_rect.min.y), pos2(full_rect.max.x, full_rect.min.y + RULER_SIZE));
+        let left_ruler = Rect::from_min_max(pos2(full_rect.min.x, full_rect.min.y + RULER_SIZE), pos2(full_rect.min.x + RULER_SIZE, full_rect.max.y));
+        let p_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let p_down = ctx.input(|i| i.pointer.primary_down());
+        if let Some(mp) = ctx.input(|i| i.pointer.interact_pos()) {
+            if p_pressed {
+                if top_ruler.contains(mp) {
+                    app.dragging_guide = Some((GuideAxis::Horizontal, None));
+                } else if left_ruler.contains(mp) {
+                    app.dragging_guide = Some((GuideAxis::Vertical, None));
+                }
+            }
+            if let Some((axis, existing_idx)) = app.dragging_guide {
+                guide_consumed = true;
+                let c = screen_to_canvas(mp);
+                if p_down {
+                    // Live preview of dragged guide
+                    match axis {
+                        GuideAxis::Horizontal => {
+                            painter.line_segment([pos2(view_rect.min.x, mp.y), pos2(view_rect.max.x, mp.y)], Stroke::new(1.6, TPX_EMERALD));
+                        }
+                        GuideAxis::Vertical => {
+                            painter.line_segment([pos2(mp.x, view_rect.min.y), pos2(mp.x, view_rect.max.y)], Stroke::new(1.6, TPX_EMERALD));
+                        }
+                    }
+                } else {
+                    // Released: commit guide if inside view_rect, else delete!
+                    let inside = view_rect.contains(mp);
+                    if let Some(doc) = app.active_doc_mut() {
+                        let pos = match axis {
+                            GuideAxis::Horizontal => c[1].round(),
+                            GuideAxis::Vertical => c[0].round(),
+                        };
+                        if inside {
+                            if let Some(i) = existing_idx {
+                                if let Some(g) = doc.guides.get_mut(i) {
+                                    g.pos = pos;
+                                }
+                            } else {
+                                doc.guides.push(Guide { axis, pos });
+                            }
+                        } else if let Some(i) = existing_idx {
+                            if i < doc.guides.len() {
+                                doc.guides.remove(i);
+                            }
+                        }
+                    }
+                    app.dragging_guide = None;
+                }
+            }
+        }
+    }
+
+    // Scroll-wheel zoom anchored at cursor
     if response.hovered() {
         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
             let factor = (1.0 + scroll * 0.0022).clamp(0.7, 1.45);
             if let Some(doc) = app.active_doc_mut() {
+                doc.viewport.target_zoom = None;
+                doc.viewport.target_pan = None;
                 let old_zoom = doc.viewport.zoom;
                 let new_zoom = (old_zoom * factor).clamp(0.05, 32.0);
                 if let Some(mouse) = pointer_pos {
@@ -193,40 +340,45 @@ fn render_viewport(
         }
     }
 
-    // Middle mouse OR Space+drag panning (works from ANY tool!)
+    // Middle mouse OR Space+drag panning
     let space_held = ctx.input(|i| i.key_down(Key::Space)) && app.interactive_text.is_none();
     let mid_drag = response.dragged_by(PointerButton::Middle);
-    if mid_drag || (space_held && response.dragged_by(PointerButton::Primary)) {
-        let delta = response.drag_delta();
-        if let Some(doc) = app.active_doc_mut() {
-            doc.viewport.pan[0] += delta.x;
-            doc.viewport.pan[1] += delta.y;
+    if !split_consumed_drag && !guide_consumed {
+        if mid_drag || (space_held && response.dragged_by(PointerButton::Primary)) {
+            let delta = response.drag_delta();
+            if let Some(doc) = app.active_doc_mut() {
+                doc.viewport.target_pan = None;
+                doc.viewport.pan[0] += delta.x;
+                doc.viewport.pan[1] += delta.y;
+            }
+        } else if !app.has_modal_dialog() && app.effect_dialog.is_none() {
+            handle_tool_input(
+                ctx,
+                &response,
+                app,
+                actions,
+                screen_to_canvas,
+                canvas_to_screen,
+                zoom,
+            );
         }
-    } else if !app.has_modal_dialog() {
-        // Dispatch active tool pointer events!
-        handle_tool_input(
-            ctx,
-            &response,
-            app,
-            actions,
-            screen_to_canvas,
-            canvas_to_screen,
-            zoom,
-        );
     }
 
-    // Draw live tool overlays, gizmos, rubberbands, handles, and brush cursor!
+    // Tool overlays, gizmos, handles, brush cursor
     draw_tool_overlays(
         ctx,
         &painter,
         app,
         pointer_pos,
         view_rect,
-        canvas_to_screen,
+        &canvas_to_screen,
         zoom,
     );
 
-    // Draw Rulers on top of edges if enabled
+    // Animated Floating Toast Pill at bottom-center of canvas!
+    draw_animated_toast(ctx, &painter, app, view_rect);
+
+    // Rulers on top of edges
     if show_rulers {
         draw_rulers(
             ui.painter(),
@@ -237,6 +389,93 @@ fn render_viewport(
             app.config.dark_mode,
         );
     }
+}
+
+fn draw_symmetry_axes(
+    painter: &Painter,
+    w: f32,
+    h: f32,
+    mode: SymmetryMode,
+    radial_axes: u32,
+    c2s: &impl Fn([f32; 2]) -> Pos2,
+) {
+    let st = Stroke::new(1.2, Color32::from_rgba_unmultiplied(73, 236, 193, 145));
+    match mode {
+        SymmetryMode::Off => {}
+        SymmetryMode::Vertical => {
+            painter.line_segment([c2s([w * 0.5, 0.0]), c2s([w * 0.5, h])], st);
+        }
+        SymmetryMode::Horizontal => {
+            painter.line_segment([c2s([0.0, h * 0.5]), c2s([w, h * 0.5])], st);
+        }
+        SymmetryMode::Quad => {
+            painter.line_segment([c2s([w * 0.5, 0.0]), c2s([w * 0.5, h])], st);
+            painter.line_segment([c2s([0.0, h * 0.5]), c2s([w, h * 0.5])], st);
+        }
+        SymmetryMode::Radial => {
+            let n = radial_axes.clamp(3, 12);
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let rad = cx.hypot(cy);
+            for i in 0..n {
+                let a = i as f32 * 2.0 * PI / n as f32;
+                painter.line_segment(
+                    [c2s([cx, cy]), c2s([cx + a.cos() * rad, cy + a.sin() * rad])],
+                    st,
+                );
+            }
+            painter.circle_filled(c2s([cx, cy]), 3.5, TPX_MINT);
+        }
+    }
+}
+
+fn draw_animated_toast(ctx: &egui::Context, painter: &Painter, app: &PaintItApp, view_rect: Rect) {
+    let Some((msg, start_t, end_t)) = &app.toast else {
+        return;
+    };
+    let now = ctx.input(|i| i.time);
+    if now >= *end_t {
+        return;
+    }
+    let fade_in = ((now - *start_t) / 0.18).clamp(0.0, 1.0) as f32;
+    let fade_out = ((*end_t - now) / 0.35).clamp(0.0, 1.0) as f32;
+    let alpha = fade_in.min(fade_out);
+    if alpha < 0.02 {
+        return;
+    }
+    // Only request repaint during active fade-in or fade-out (sleeps while steady!)
+    if fade_in < 0.99 || fade_out < 0.99 {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    let slide_y = (1.0 - fade_in) * 14.0;
+    let galley = painter.layout_no_wrap(
+        msg.clone(),
+        egui::FontId::proportional(12.0),
+        Color32::from_rgba_unmultiplied(240, 250, 245, (alpha * 255.0) as u8),
+    );
+    let pill_size = galley.size() + vec2(22.0, 10.0);
+    let pill_center = pos2(view_rect.center().x, view_rect.max.y - 24.0 + slide_y);
+    let pill_rect = Rect::from_center_size(pill_center, pill_size);
+
+    painter.rect_filled(
+        pill_rect,
+        14.0,
+        Color32::from_rgba_unmultiplied(18, 36, 28, (alpha * 230.0) as u8),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        14.0,
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(30, 238, 118, (alpha * 220.0) as u8)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pill_rect.center() - galley.size() * 0.5,
+        galley,
+        Color32::WHITE,
+    );
 }
 
 fn draw_pixel_grid(
@@ -251,16 +490,13 @@ fn draw_pixel_grid(
     if !vis.is_positive() {
         return;
     }
-    let grid_col = Color32::from_rgba_unmultiplied(128, 138, 148, 70);
-    let st = Stroke::new(1.0, grid_col);
-
+    let st = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 138, 148, 70));
     let x_start = ((vis.min.x - canvas_rect.min.x) / zoom).floor().max(0.0) as u32;
     let x_end = ((vis.max.x - canvas_rect.min.x) / zoom).ceil().min(doc_w as f32) as u32;
     for x in x_start..=x_end {
         let sx = canvas_rect.min.x + x as f32 * zoom;
         painter.line_segment([pos2(sx, vis.min.y), pos2(sx, vis.max.y)], st);
     }
-
     let y_start = ((vis.min.y - canvas_rect.min.y) / zoom).floor().max(0.0) as u32;
     let y_end = ((vis.max.y - canvas_rect.min.y) / zoom).ceil().min(doc_h as f32) as u32;
     for y in y_start..=y_end {
@@ -272,7 +508,7 @@ fn draw_pixel_grid(
 fn draw_marching_ants(
     painter: &Painter,
     segments: &[((f32, f32), (f32, f32))],
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    c2s: &impl Fn([f32; 2]) -> Pos2,
     phase: f32,
 ) {
     let dash = 5.0f32;
@@ -285,7 +521,7 @@ fn draw_marching_ants(
         painter.line_segment([a, b], black);
         let dx = b.x - a.x;
         let dy = b.y - a.y;
-        let len = (dx * dx + dy * dy).sqrt();
+        let len = dx.hypot(dy);
         if len < 1.0 {
             continue;
         }
@@ -314,16 +550,8 @@ fn draw_rulers(
     cursor: Option<[f32; 2]>,
     dark_mode: bool,
 ) {
-    let bg = if dark_mode {
-        Color32::from_rgb(28, 32, 38)
-    } else {
-        Color32::from_rgb(228, 232, 236)
-    };
-    let fg = if dark_mode {
-        Color32::from_rgb(160, 170, 182)
-    } else {
-        Color32::from_rgb(65, 72, 80)
-    };
+    let bg = if dark_mode { Color32::from_rgb(28, 32, 38) } else { Color32::from_rgb(228, 232, 236) };
+    let fg = if dark_mode { Color32::from_rgb(160, 170, 182) } else { Color32::from_rgb(65, 72, 80) };
     let border = Color32::from_rgb(60, 68, 78);
 
     let top_rect = Rect::from_min_max(
@@ -339,90 +567,50 @@ fn draw_rulers(
     painter.rect_filled(top_rect, 0.0, bg);
     painter.rect_filled(left_rect, 0.0, bg);
     painter.rect_filled(corner_rect, 0.0, bg);
-    painter.text(
-        corner_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "px",
-        egui::FontId::proportional(9.5),
-        fg,
-    );
+    painter.text(corner_rect.center(), egui::Align2::CENTER_CENTER, "px", egui::FontId::proportional(9.5), fg);
 
-    // Adaptive tick step
     let step_px = [1, 2, 5, 10, 25, 50, 100, 200, 500, 1000]
         .into_iter()
         .find(|&s| s as f32 * zoom >= 52.0)
         .unwrap_or(1000) as f32;
 
-    // Horizontal ruler ticks
     let min_cx = ((top_rect.min.x - canvas_rect.min.x) / zoom / step_px).floor() * step_px;
     let max_cx = ((top_rect.max.x - canvas_rect.min.x) / zoom / step_px).ceil() * step_px;
     let mut cx = min_cx;
     while cx <= max_cx {
         let sx = canvas_rect.min.x + cx * zoom;
         if sx >= top_rect.min.x && sx <= top_rect.max.x {
-            painter.line_segment(
-                [pos2(sx, top_rect.max.y - 8.0), pos2(sx, top_rect.max.y)],
-                Stroke::new(1.0, fg),
-            );
-            painter.text(
-                pos2(sx + 2.0, top_rect.min.y + 2.0),
-                egui::Align2::LEFT_TOP,
-                format!("{:.0}", cx),
-                egui::FontId::proportional(9.0),
-                fg,
-            );
+            painter.line_segment([pos2(sx, top_rect.max.y - 8.0), pos2(sx, top_rect.max.y)], Stroke::new(1.0, fg));
+            painter.text(pos2(sx + 2.0, top_rect.min.y + 2.0), egui::Align2::LEFT_TOP, format!("{:.0}", cx), egui::FontId::proportional(9.0), fg);
         }
         cx += step_px;
     }
 
-    // Vertical ruler ticks
     let min_cy = ((left_rect.min.y - canvas_rect.min.y) / zoom / step_px).floor() * step_px;
     let max_cy = ((left_rect.max.y - canvas_rect.min.y) / zoom / step_px).ceil() * step_px;
     let mut cy = min_cy;
     while cy <= max_cy {
         let sy = canvas_rect.min.y + cy * zoom;
         if sy >= left_rect.min.y && sy <= left_rect.max.y {
-            painter.line_segment(
-                [pos2(left_rect.max.x - 8.0, sy), pos2(left_rect.max.x, sy)],
-                Stroke::new(1.0, fg),
-            );
-            painter.text(
-                pos2(left_rect.min.x + 1.0, sy + 2.0),
-                egui::Align2::LEFT_TOP,
-                format!("{:.0}", cy),
-                egui::FontId::proportional(8.5),
-                fg,
-            );
+            painter.line_segment([pos2(left_rect.max.x - 8.0, sy), pos2(left_rect.max.x, sy)], Stroke::new(1.0, fg));
+            painter.text(pos2(left_rect.min.x + 1.0, sy + 2.0), egui::Align2::LEFT_TOP, format!("{:.0}", cy), egui::FontId::proportional(8.5), fg);
         }
         cy += step_px;
     }
 
-    // Live cursor marker on rulers
     if let Some([mx, my]) = cursor {
         let sx = canvas_rect.min.x + mx * zoom;
         let sy = canvas_rect.min.y + my * zoom;
         if sx >= top_rect.min.x && sx <= top_rect.max.x {
-            painter.line_segment(
-                [pos2(sx, top_rect.min.y), pos2(sx, top_rect.max.y)],
-                Stroke::new(1.5, TPX_EMERALD),
-            );
+            painter.line_segment([pos2(sx, top_rect.min.y), pos2(sx, top_rect.max.y)], Stroke::new(1.5, TPX_EMERALD));
         }
         if sy >= left_rect.min.y && sy <= left_rect.max.y {
-            painter.line_segment(
-                [pos2(left_rect.min.x, sy), pos2(left_rect.max.x, sy)],
-                Stroke::new(1.5, TPX_EMERALD),
-            );
+            painter.line_segment([pos2(left_rect.min.x, sy), pos2(left_rect.max.x, sy)], Stroke::new(1.5, TPX_EMERALD));
         }
     }
 
-    painter.line_segment(
-        [pos2(top_rect.min.x, top_rect.max.y), pos2(top_rect.max.x, top_rect.max.y)],
-        Stroke::new(1.0, border),
-    );
-    painter.line_segment(
-        [pos2(left_rect.max.x, left_rect.min.y), pos2(left_rect.max.x, left_rect.max.y)],
-        Stroke::new(1.0, border),
-    );
+    painter.line_segment([pos2(top_rect.min.x, top_rect.max.y), pos2(top_rect.max.x, top_rect.max.y)], Stroke::new(1.0, border));
+    painter.line_segment([pos2(left_rect.max.x, left_rect.min.y), pos2(left_rect.max.x, left_rect.max.y)], Stroke::new(1.0, border));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,38 +650,134 @@ fn handle_tool_input(
                 actions.push(AppAction::ZoomOut);
             }
         }
-        ToolId::Paintbrush | ToolId::Eraser | ToolId::Pencil | ToolId::Recolor => {
-            let is_erase = app.active_tool == ToolId::Eraser;
+        // --- 26+ Procedural Brush, Pen, Pencil & Eraser Engine with Stabilizer, Taper, Symmetry & Mask Painting! ---
+        ToolId::Paintbrush | ToolId::Eraser => {
+            let preset = if app.active_tool == ToolId::Eraser {
+                app.tool_settings.eraser_preset
+            } else {
+                app.tool_settings.brush_preset
+            };
+            fn make_ctx<'a>(
+                ts: &crate::tools::ToolSettings,
+                preset: BrushPreset,
+                pressure: f32,
+                target: Option<[u8; 4]>,
+                tip: Option<&'a crate::tools::CustomBrushTip>,
+            ) -> StrokeContext<'a> {
+                StrokeContext {
+                    preset,
+                    radius: (ts.brush_width * 0.5).max(0.5),
+                    hardness: ts.hardness,
+                    opacity: ts.brush_opacity,
+                    antialiasing: ts.antialiasing,
+                    alpha_blending: ts.alpha_blending,
+                    angle_deg: ts.brush_angle_deg,
+                    pressure,
+                    symmetry: ts.symmetry,
+                    radial_axes: ts.symmetry_radial_axes,
+                    smart_erase_target: target,
+                    smart_erase_tolerance: ts.tolerance,
+                    custom_tip: tip,
+                }
+            }
+
+            if primary_pressed || secondary_pressed {
+                if let Some(p) = pointer {
+                    let c = s2c(p);
+                    app.stroke_active = true;
+                    app.stroke_secondary = secondary_pressed;
+                    app.stroke_last_pos = Some(c);
+                    app.stabilized_pos = Some(c);
+                    app.stroke_pressure = 0.85;
+                    if preset == BrushPreset::BackgroundSmartEraser {
+                        app.smart_erase_target = app
+                            .active_doc()
+                            .and_then(|d| d.active_layer_ref().surface.get_pixel_checked(c[0].floor() as i32, c[1].floor() as i32));
+                    }
+                    let col = if secondary_pressed { app.secondary_color } else { app.primary_color };
+                    let sctx = make_ctx(&app.tool_settings, preset, app.stroke_pressure, app.smart_erase_target, app.custom_brush_tip.as_ref());
+                    if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                        let sel = doc.selection.clone();
+                        doc.active_layer_mut().rasterize();
+                        let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, c, c, col, sctx);
+                        doc.active_layer_mut().mark_modified();
+                        doc.mark_dirty_rect(dirty);
+                    }
+                }
+            } else if app.stroke_active && (primary_down || secondary_down) {
+                if let Some(p) = pointer {
+                    let raw_c = s2c(p);
+                    // Apply smooth Stroke Stabilizer (lazy-mouse EMA!)
+                    let stab = app.tool_settings.stabilizer.clamp(0.0, 0.92);
+                    let prev_stab = app.stabilized_pos.unwrap_or(raw_c);
+                    let alpha = 1.0 - stab;
+                    let c = [
+                        prev_stab[0] + (raw_c[0] - prev_stab[0]) * alpha,
+                        prev_stab[1] + (raw_c[1] - prev_stab[1]) * alpha,
+                    ];
+                    let prev = app.stroke_last_pos.unwrap_or(c);
+                    let step_dist = (c[0] - prev[0]).hypot(c[1] - prev[1]);
+                    if step_dist >= 0.2 {
+                        app.stabilized_pos = Some(c);
+                        app.stroke_last_pos = Some(c);
+                        // Velocity-to-pressure tapering (fast flick = thinner taper, slow deliberate = full pressure!)
+                        if app.tool_settings.velocity_pressure {
+                            let target_p = (1.0 - (step_dist / 42.0).min(0.75)).clamp(0.22, 1.0);
+                            app.stroke_pressure += (target_p - app.stroke_pressure) * 0.35;
+                        } else {
+                            app.stroke_pressure = 1.0;
+                        }
+                        let col = if app.stroke_secondary { app.secondary_color } else { app.primary_color };
+                        let sctx = make_ctx(&app.tool_settings, preset, app.stroke_pressure, app.smart_erase_target, app.custom_brush_tip.as_ref());
+                        if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                            let sel = doc.selection.clone();
+                            let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, prev, c, col, sctx);
+                            doc.active_layer_mut().mark_modified();
+                            doc.mark_dirty_rect(dirty);
+                        }
+                    }
+                }
+            } else if app.stroke_active && (primary_released || secondary_released || (!primary_down && !secondary_down)) {
+                app.stroke_active = false;
+                app.stroke_last_pos = None;
+                app.stabilized_pos = None;
+                app.smart_erase_target = None;
+                if let Some(doc) = app.active_doc_mut() {
+                    doc.push_history(preset.name());
+                }
+            }
+        }
+        ToolId::Pencil | ToolId::Recolor => {
             let params = raster::BrushParams {
                 radius: (app.tool_settings.brush_width * 0.5).max(0.5),
                 hardness: app.tool_settings.hardness,
                 antialiasing: app.tool_settings.antialiasing,
                 alpha_blending: app.tool_settings.alpha_blending,
             };
-
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
-                    let use_secondary = secondary_pressed;
                     app.stroke_active = true;
-                    app.stroke_secondary = use_secondary;
+                    app.stroke_secondary = secondary_pressed;
                     app.stroke_last_pos = Some(c);
-                    let col = if use_secondary { app.secondary_color } else { app.primary_color };
-                    let target_col = if use_secondary { app.primary_color } else { app.secondary_color };
+                    let col = if secondary_pressed { app.secondary_color } else { app.primary_color };
+                    let target_col = if secondary_pressed { app.primary_color } else { app.secondary_color };
                     let tol = app.tool_settings.tolerance;
                     let tool = app.active_tool;
                     if let Some(doc) = app.active_doc_mut() {
                         let sel = doc.selection.clone();
-                        let dirty = match tool {
-                            ToolId::Pencil => raster::stroke_pencil_segment(
+                        doc.active_layer_mut().rasterize();
+                        let dirty = if tool == ToolId::Pencil {
+                            raster::stroke_pencil_segment(
                                 &mut doc.active_layer_mut().surface,
                                 &sel,
                                 [c[0].floor() as i32, c[1].floor() as i32],
                                 [c[0].floor() as i32, c[1].floor() as i32],
                                 col,
                                 params.alpha_blending,
-                            ),
-                            ToolId::Recolor => raster::stroke_recolor_segment(
+                            )
+                        } else {
+                            raster::stroke_recolor_segment(
                                 &mut doc.active_layer_mut().surface,
                                 &sel,
                                 c,
@@ -502,16 +786,7 @@ fn handle_tool_input(
                                 target_col,
                                 tol,
                                 params,
-                            ),
-                            _ => raster::stamp_brush_dab(
-                                &mut doc.active_layer_mut().surface,
-                                &sel,
-                                c[0],
-                                c[1],
-                                col,
-                                params,
-                                is_erase,
-                            ),
+                            )
                         };
                         doc.active_layer_mut().mark_modified();
                         doc.mark_dirty_rect(dirty);
@@ -521,49 +796,39 @@ fn handle_tool_input(
                 if let Some(p) = pointer {
                     let c = s2c(p);
                     let prev = app.stroke_last_pos.unwrap_or(c);
-                    if ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2)) >= 0.04 {
-                        app.stroke_last_pos = Some(c);
-                        let col = if app.stroke_secondary { app.secondary_color } else { app.primary_color };
-                        let target_col = if app.stroke_secondary { app.primary_color } else { app.secondary_color };
-                        let tol = app.tool_settings.tolerance;
-                        let tool = app.active_tool;
-                        if let Some(doc) = app.active_doc_mut() {
-                            let sel = doc.selection.clone();
-                            let dirty = match tool {
-                                ToolId::Pencil => raster::stroke_pencil_segment(
-                                    &mut doc.active_layer_mut().surface,
-                                    &sel,
-                                    [prev[0].floor() as i32, prev[1].floor() as i32],
-                                    [c[0].floor() as i32, c[1].floor() as i32],
-                                    col,
-                                    params.alpha_blending,
-                                ),
-                                ToolId::Recolor => raster::stroke_recolor_segment(
-                                    &mut doc.active_layer_mut().surface,
-                                    &sel,
-                                    prev,
-                                    c,
-                                    col,
-                                    target_col,
-                                    tol,
-                                    params,
-                                ),
-                                _ => raster::stroke_brush_segment(
-                                    &mut doc.active_layer_mut().surface,
-                                    &sel,
-                                    prev,
-                                    c,
-                                    col,
-                                    params,
-                                    is_erase,
-                                ),
-                            };
-                            doc.active_layer_mut().mark_modified();
-                            doc.mark_dirty_rect(dirty);
-                        }
+                    app.stroke_last_pos = Some(c);
+                    let col = if app.stroke_secondary { app.secondary_color } else { app.primary_color };
+                    let target_col = if app.stroke_secondary { app.primary_color } else { app.secondary_color };
+                    let tol = app.tool_settings.tolerance;
+                    let tool = app.active_tool;
+                    if let Some(doc) = app.active_doc_mut() {
+                        let sel = doc.selection.clone();
+                        let dirty = if tool == ToolId::Pencil {
+                            raster::stroke_pencil_segment(
+                                &mut doc.active_layer_mut().surface,
+                                &sel,
+                                [prev[0].floor() as i32, prev[1].floor() as i32],
+                                [c[0].floor() as i32, c[1].floor() as i32],
+                                col,
+                                params.alpha_blending,
+                            )
+                        } else {
+                            raster::stroke_recolor_segment(
+                                &mut doc.active_layer_mut().surface,
+                                &sel,
+                                prev,
+                                c,
+                                col,
+                                target_col,
+                                tol,
+                                params,
+                            )
+                        };
+                        doc.active_layer_mut().mark_modified();
+                        doc.mark_dirty_rect(dirty);
                     }
                 }
-            } else if app.stroke_active && (primary_released || secondary_released || (!primary_down && !secondary_down)) {
+            } else if app.stroke_active && !primary_down && !secondary_down {
                 app.stroke_active = false;
                 app.stroke_last_pos = None;
                 let name = app.active_tool.name();
@@ -572,11 +837,13 @@ fn handle_tool_input(
                 }
             }
         }
-        ToolId::CloneStamp => {
+        ToolId::CloneStamp | ToolId::HealingBrush => {
+            let is_heal = app.active_tool == ToolId::HealingBrush;
+            let r = (app.tool_settings.brush_width * 0.5).max(2.0);
             let params = raster::BrushParams {
-                radius: (app.tool_settings.brush_width * 0.5).max(1.0),
+                radius: r,
                 hardness: app.tool_settings.hardness,
-                antialiasing: app.tool_settings.antialiasing,
+                antialiasing: true,
                 alpha_blending: true,
             };
             if primary_pressed {
@@ -585,7 +852,7 @@ fn handle_tool_input(
                     if ctrl {
                         app.clone_anchor = Some(c);
                         app.clone_offset = None;
-                        app.set_toast(format!("Clone Stamp anchor set at ({:.0}, {:.0})", c[0], c[1]));
+                        app.set_toast(format!("Source anchor set at ({:.0}, {:.0})", c[0], c[1]));
                     } else if let Some(anchor) = app.clone_anchor {
                         let offset = [anchor[0] - c[0], anchor[1] - c[1]];
                         app.clone_offset = Some(offset);
@@ -597,20 +864,17 @@ fn handle_tool_input(
                             app.documents.get_mut(app.active_doc_idx),
                         ) {
                             let sel = doc.selection.clone();
-                            let dirty = raster::stroke_clone_stamp_segment(
-                                &mut doc.active_layer_mut().surface,
-                                src,
-                                &sel,
-                                c,
-                                c,
-                                offset,
-                                params,
-                            );
+                            doc.active_layer_mut().rasterize();
+                            let dirty = if is_heal {
+                                retouch::healing_brush_segment(&mut doc.active_layer_mut().surface, src, &sel, c, c, offset, r)
+                            } else {
+                                raster::stroke_clone_stamp_segment(&mut doc.active_layer_mut().surface, src, &sel, c, c, offset, params)
+                            };
                             doc.active_layer_mut().mark_modified();
                             doc.mark_dirty_rect(dirty);
                         }
                     } else {
-                        app.set_toast("Ctrl+Click first to set Clone Stamp source anchor!".to_string());
+                        app.set_toast("Ctrl+Click first to set clean source anchor!".to_string());
                     }
                 }
             } else if app.stroke_active && primary_down {
@@ -623,15 +887,11 @@ fn handle_tool_input(
                         app.documents.get_mut(app.active_doc_idx),
                     ) {
                         let sel = doc.selection.clone();
-                        let dirty = raster::stroke_clone_stamp_segment(
-                            &mut doc.active_layer_mut().surface,
-                            src,
-                            &sel,
-                            prev,
-                            c,
-                            offset,
-                            params,
-                        );
+                        let dirty = if is_heal {
+                            retouch::healing_brush_segment(&mut doc.active_layer_mut().surface, src, &sel, prev, c, offset, r)
+                        } else {
+                            raster::stroke_clone_stamp_segment(&mut doc.active_layer_mut().surface, src, &sel, prev, c, offset, params)
+                        };
                         doc.active_layer_mut().mark_modified();
                         doc.mark_dirty_rect(dirty);
                     }
@@ -640,9 +900,131 @@ fn handle_tool_input(
                 app.stroke_active = false;
                 app.stroke_last_pos = None;
                 app.clone_source_snap = None;
+                let name = if is_heal { "Healing Brush" } else { "Clone Stamp" };
                 if let Some(doc) = app.active_doc_mut() {
-                    doc.push_history("Clone Stamp");
+                    doc.push_history(name);
                 }
+            }
+        }
+        ToolId::ContentAwareRemove => {
+            let r = (app.tool_settings.brush_width * 0.5).max(3.0);
+            if primary_pressed {
+                if let (Some(p), Some(doc)) = (pointer, app.active_doc()) {
+                    let c = s2c(p);
+                    let mut mask = vec![0u8; (doc.width as usize) * (doc.height as usize)];
+                    paint_inpaint_mask_dab(&mut mask, doc.width, doc.height, c, c, r);
+                    app.inpaint_mask = Some(mask);
+                    app.stroke_active = true;
+                    app.stroke_last_pos = Some(c);
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+            } else if app.stroke_active && primary_down {
+                if let Some(p) = pointer {
+                    let c = s2c(p);
+                    let prev = app.stroke_last_pos.unwrap_or(c);
+                    app.stroke_last_pos = Some(c);
+                    if let (Some(mask), Some(doc)) = (app.inpaint_mask.as_mut(), app.documents.get(app.active_doc_idx)) {
+                        paint_inpaint_mask_dab(mask, doc.width, doc.height, prev, c, r);
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+            } else if app.stroke_active && !primary_down {
+                app.stroke_active = false;
+                app.stroke_last_pos = None;
+                if let Some(mask) = app.inpaint_mask.take() {
+                    if let Some(doc) = app.active_doc_mut() {
+                        doc.set_overlay(None);
+                        doc.active_layer_mut().rasterize();
+                        let dirty = retouch::content_aware_inpaint(&mut doc.active_layer_mut().surface, &mask);
+                        if !dirty.is_empty() {
+                            doc.active_layer_mut().mark_modified();
+                            doc.mark_dirty_rect(dirty);
+                            doc.push_history("Content-Aware Remove");
+                            app.set_toast("Object seamlessly removed!".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        ToolId::Smudge | ToolId::Liquify | ToolId::DodgeBurn | ToolId::BlurSharpen => {
+            let r = (app.tool_settings.brush_width * 0.5).max(3.0);
+            let strength = app.tool_settings.retouch_strength;
+            let liq_mode = app.tool_settings.liquify_mode;
+            let tool = app.active_tool;
+
+            if primary_pressed || secondary_pressed {
+                if let Some(p) = pointer {
+                    let c = s2c(p);
+                    app.stroke_active = true;
+                    app.stroke_secondary = secondary_pressed;
+                    app.stroke_last_pos = Some(c);
+                    if let Some(doc) = app.active_doc_mut() {
+                        doc.active_layer_mut().rasterize();
+                        let sel = doc.selection.clone();
+                        let dirty = match tool {
+                            ToolId::DodgeBurn => retouch::dodge_burn_segment(&mut doc.active_layer_mut().surface, &sel, c, c, r, strength, secondary_pressed),
+                            ToolId::BlurSharpen => retouch::blur_sharpen_segment(&mut doc.active_layer_mut().surface, &sel, c, c, r, strength, secondary_pressed),
+                            ToolId::Liquify => retouch::liquify_dab(&mut doc.active_layer_mut().surface, &sel, c, c, r, strength, liq_mode),
+                            _ => IntRect::default(),
+                        };
+                        if !dirty.is_empty() {
+                            doc.active_layer_mut().mark_modified();
+                            doc.mark_dirty_rect(dirty);
+                        }
+                    }
+                }
+            } else if app.stroke_active && (primary_down || secondary_down) {
+                if let Some(p) = pointer {
+                    let c = s2c(p);
+                    let prev = app.stroke_last_pos.unwrap_or(c);
+                    if (c[0] - prev[0]).hypot(c[1] - prev[1]) >= 0.4 || tool == ToolId::Liquify {
+                        app.stroke_last_pos = Some(c);
+                        let sec = app.stroke_secondary;
+                        if let Some(doc) = app.active_doc_mut() {
+                            let sel = doc.selection.clone();
+                            let dirty = match tool {
+                                ToolId::Smudge => retouch::smudge_segment(&mut doc.active_layer_mut().surface, &sel, prev, c, r, strength),
+                                ToolId::Liquify => retouch::liquify_dab(&mut doc.active_layer_mut().surface, &sel, prev, c, r, strength, liq_mode),
+                                ToolId::DodgeBurn => retouch::dodge_burn_segment(&mut doc.active_layer_mut().surface, &sel, prev, c, r, strength, sec),
+                                ToolId::BlurSharpen => retouch::blur_sharpen_segment(&mut doc.active_layer_mut().surface, &sel, prev, c, r, strength, sec),
+                                _ => IntRect::default(),
+                            };
+                            if !dirty.is_empty() {
+                                doc.active_layer_mut().mark_modified();
+                                doc.mark_dirty_rect(dirty);
+                            }
+                        }
+                    }
+                }
+            } else if app.stroke_active && !primary_down && !secondary_down {
+                app.stroke_active = false;
+                app.stroke_last_pos = None;
+                let name = tool.name();
+                if let Some(doc) = app.active_doc_mut() {
+                    doc.push_history(name);
+                }
+            }
+        }
+        ToolId::PerspectiveWarp => {
+            if primary_pressed {
+                if let (Some(p), Some(pt)) = (pointer, &app.perspective_transform) {
+                    for (i, corner) in pt.corners.iter().enumerate() {
+                        if p.distance(c2s(*corner)) <= 14.0 {
+                            app.active_handle = Some(DragHandle::Corner(i));
+                            return;
+                        }
+                    }
+                }
+            } else if primary_down {
+                if let (Some(p), Some(DragHandle::Corner(idx))) = (pointer, app.active_handle) {
+                    let c = s2c(p);
+                    if let Some(pt) = &mut app.perspective_transform {
+                        pt.corners[idx] = c;
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+            } else {
+                app.active_handle = None;
             }
         }
         ToolId::PaintBucket => {
@@ -658,6 +1040,7 @@ fn handle_tool_input(
                     if let Some(doc) = app.active_doc_mut() {
                         if sx >= 0 && sy >= 0 && sx < doc.width as i32 && sy < doc.height as i32 {
                             let sel = doc.selection.clone();
+                            doc.active_layer_mut().rasterize();
                             let dirty = fill::paint_bucket_fill(
                                 &mut doc.active_layer_mut().surface,
                                 &sel,
@@ -748,26 +1131,19 @@ fn handle_tool_input(
             } else if app.drag_start_canvas.is_some() && !primary_down {
                 let s = app.drag_start_canvas.take().unwrap();
                 let e = app.drag_cur_canvas.take().unwrap_or(s);
-                let rect = IntRect::from_min_max(
-                    s[0].round() as i32,
-                    s[1].round() as i32,
-                    e[0].round() as i32,
-                    e[1].round() as i32,
-                );
+                let rect = IntRect::from_min_max(s[0].round() as i32, s[1].round() as i32, e[0].round() as i32, e[1].round() as i32);
                 let mode = app.tool_settings.selection_mode;
                 let tool = app.active_tool;
                 if let Some(doc) = app.active_doc_mut() {
                     if rect.w < 2 && rect.h < 2 {
                         doc.selection.clear();
                         doc.push_history("Deselect");
+                    } else if tool == ToolId::RectSelect {
+                        doc.selection.select_rect(rect, mode);
+                        doc.push_history("Rectangle Select");
                     } else {
-                        if tool == ToolId::RectSelect {
-                            doc.selection.select_rect(rect, mode);
-                            doc.push_history("Rectangle Select");
-                        } else {
-                            doc.selection.select_ellipse(rect, mode);
-                            doc.push_history("Ellipse Select");
-                        }
+                        doc.selection.select_ellipse(rect, mode);
+                        doc.push_history("Ellipse Select");
                     }
                 }
             }
@@ -837,13 +1213,40 @@ fn handle_tool_input(
             handle_gradient_tool(app, actions, pointer, primary_pressed, secondary_pressed, primary_down, secondary_down, s2c, c2s);
         }
         ToolId::Shapes => {
-            handle_shapes_tool(app, actions, pointer, primary_pressed, primary_down, shift, s2c, c2s);
+            handle_shapes_tool(app, actions, pointer, primary_pressed, primary_down, shift, s2c, c2s, zoom);
         }
         ToolId::LineCurve => {
             handle_curve_tool(app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
         }
         ToolId::Text => {
             handle_text_tool(ctx, app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
+        }
+    }
+}
+
+fn paint_inpaint_mask_dab(mask: &mut [u8], w: u32, h: u32, p0: [f32; 2], p1: [f32; 2], r: f32) {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dist = dx.hypot(dy);
+    let steps = (dist / (r * 0.3).max(1.0)).ceil().max(1.0) as usize;
+    let r2 = r * r;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let cx = p0[0] + dx * t;
+        let cy = p0[1] + dy * t;
+        let pad = r.ceil() as i32 + 1;
+        let x0 = (cx.floor() as i32 - pad).clamp(0, w as i32);
+        let y0 = (cy.floor() as i32 - pad).clamp(0, h as i32);
+        let x1 = (cx.ceil() as i32 + pad).clamp(0, w as i32);
+        let y1 = (cy.ceil() as i32 + pad).clamp(0, h as i32);
+        for y in y0..y1 {
+            let ldy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let ldx = x as f32 + 0.5 - cx;
+                if ldx * ldx + ldy * ldy <= r2 {
+                    mask[y as usize * w as usize + x as usize] = 255;
+                }
+            }
         }
     }
 }
@@ -862,13 +1265,11 @@ fn handle_move_selected_pixels(
     if primary_pressed {
         let Some(p) = pointer else { return };
         let c = s2c(p);
-        // If no floating session yet, lift selected pixels (or entire active layer) right now!
         if app.floating_pixels.is_none() {
             if let Some(doc) = app.active_doc_mut() {
                 let (surf, bounds) = doc.extract_selected_surface(false);
                 let backup = doc.active_layer_ref().surface.clone();
                 let layer_idx = doc.active_layer;
-                // Erase lifted area from base layer
                 let sel = doc.selection.clone();
                 if let Some(mask) = &sel.mask {
                     let layer = doc.active_layer_mut();
@@ -898,7 +1299,6 @@ fn handle_move_selected_pixels(
         }
 
         if let Some(fp) = &app.floating_pixels {
-            // Check corner handles first
             let corners = floating_corners_screen(fp, &c2s);
             let mut hit = None;
             for (idx, cp) in corners.iter().enumerate() {
@@ -908,7 +1308,6 @@ fn handle_move_selected_pixels(
                 }
             }
             if hit.is_none() {
-                // Inside box = Move, outside = Rotate!
                 let dx = c[0] - fp.center[0];
                 let dy = c[1] - fp.center[1];
                 let (sin_a, cos_a) = fp.angle.sin_cos();
@@ -928,13 +1327,20 @@ fn handle_move_selected_pixels(
         if let (Some(p), Some(handle), Some(start)) = (pointer, app.active_handle, app.drag_start_canvas) {
             let c = s2c(p);
             let mut changed = false;
+            let snap_thresh = (8.0 / zoom).clamp(2.0, 20.0);
+            let doc_snap = app.active_doc().map(|d| (d.snap_to_guides, d.width, d.height));
             if let Some(fp) = &mut app.floating_pixels {
                 match handle {
                     DragHandle::Move => {
-                        let dx = c[0] - start[0];
-                        let dy = c[1] - start[1];
-                        fp.center[0] += dx;
-                        fp.center[1] += dy;
+                        fp.center[0] += c[0] - start[0];
+                        fp.center[1] += c[1] - start[1];
+                        if let Some((true, _, _)) = doc_snap {
+                            if let Some(doc) = app.documents.get(app.active_doc_idx) {
+                                let (snapped, sx, sy) = doc.snap_point(fp.center, snap_thresh);
+                                fp.center = snapped;
+                                app.active_snap_lines = (sx, sy);
+                            }
+                        }
                         app.drag_start_canvas = Some(c);
                         changed = true;
                     }
@@ -947,10 +1353,8 @@ fn handle_move_selected_pixels(
                         let dx = c[0] - fp.center[0];
                         let dy = c[1] - fp.center[1];
                         let (sin_a, cos_a) = fp.angle.sin_cos();
-                        let lx = (dx * cos_a + dy * sin_a).abs() * 2.0;
-                        let ly = (-dx * sin_a + dy * cos_a).abs() * 2.0;
-                        fp.size[0] = lx.max(4.0);
-                        fp.size[1] = ly.max(4.0);
+                        fp.size[0] = ((dx * cos_a + dy * sin_a).abs() * 2.0).max(4.0);
+                        fp.size[1] = ((-dx * sin_a + dy * cos_a).abs() * 2.0).max(4.0);
                         changed = true;
                     }
                     _ => {}
@@ -960,8 +1364,9 @@ fn handle_move_selected_pixels(
                 actions.push(AppAction::RefreshInteractiveOverlay);
             }
         }
-    } else if !primary_down {
+    } else {
         app.active_handle = None;
+        app.active_snap_lines = (None, None);
     }
 }
 
@@ -980,7 +1385,6 @@ fn handle_gradient_tool(
     if primary_pressed || secondary_pressed {
         let Some(p) = pointer else { return };
         let c = s2c(p);
-        // Check if dragging an existing gradient nub
         if let Some(g) = &app.interactive_gradient {
             if p.distance(c2s(g.start)) <= 12.0 {
                 app.active_handle = Some(DragHandle::Point(0));
@@ -990,7 +1394,6 @@ fn handle_gradient_tool(
                 app.active_handle = Some(DragHandle::Point(1));
                 return;
             }
-            // Clicking elsewhere commits previous gradient and starts a new one
             app.commit_interactive();
         }
         app.interactive_gradient = Some(InteractiveGradient {
@@ -1031,6 +1434,7 @@ fn handle_shapes_tool(
     shift: bool,
     s2c: impl Fn(Pos2) -> [f32; 2],
     c2s: impl Fn([f32; 2]) -> Pos2,
+    zoom: f32,
 ) {
     if primary_pressed {
         let Some(p) = pointer else { return };
@@ -1069,6 +1473,7 @@ fn handle_shapes_tool(
             stroke_width: app.tool_settings.brush_width,
             corner_radius: app.tool_settings.corner_radius,
             antialiasing: app.tool_settings.antialiasing,
+            editing_layer_idx: None,
         });
         app.active_handle = Some(DragHandle::Corner(2));
         app.drag_start_canvas = Some(c);
@@ -1076,6 +1481,7 @@ fn handle_shapes_tool(
     } else if primary_down {
         if let (Some(p), Some(handle)) = (pointer, app.active_handle) {
             let mut c = s2c(p);
+            let snap_thresh = (8.0 / zoom).clamp(2.0, 20.0);
             if let Some(sh) = &mut app.interactive_shape {
                 match handle {
                     DragHandle::Move => {
@@ -1086,6 +1492,17 @@ fn handle_shapes_tool(
                             sh.rect[1] += dy;
                             sh.rect[2] += dx;
                             sh.rect[3] += dy;
+                            let center = [(sh.rect[0] + sh.rect[2]) * 0.5, (sh.rect[1] + sh.rect[3]) * 0.5];
+                            if let Some(doc) = app.documents.get(app.active_doc_idx) {
+                                let (sn, sx, sy) = doc.snap_point(center, snap_thresh);
+                                let sdx = sn[0] - center[0];
+                                let sdy = sn[1] - center[1];
+                                sh.rect[0] += sdx;
+                                sh.rect[2] += sdx;
+                                sh.rect[1] += sdy;
+                                sh.rect[3] += sdy;
+                                app.active_snap_lines = (sx, sy);
+                            }
                             app.drag_start_canvas = Some(c);
                         }
                     }
@@ -1097,22 +1514,10 @@ fn handle_shapes_tool(
                             c = [sh.rect[0] + side * dx.signum(), sh.rect[1] + side * dy.signum()];
                         }
                         match i {
-                            0 => {
-                                sh.rect[0] = c[0];
-                                sh.rect[1] = c[1];
-                            }
-                            1 => {
-                                sh.rect[2] = c[0];
-                                sh.rect[1] = c[1];
-                            }
-                            2 => {
-                                sh.rect[2] = c[0];
-                                sh.rect[3] = c[1];
-                            }
-                            _ => {
-                                sh.rect[0] = c[0];
-                                sh.rect[3] = c[1];
-                            }
+                            0 => { sh.rect[0] = c[0]; sh.rect[1] = c[1]; }
+                            1 => { sh.rect[2] = c[0]; sh.rect[1] = c[1]; }
+                            2 => { sh.rect[2] = c[0]; sh.rect[3] = c[1]; }
+                            _ => { sh.rect[0] = c[0]; sh.rect[3] = c[1]; }
                         }
                     }
                     _ => {}
@@ -1122,6 +1527,7 @@ fn handle_shapes_tool(
         }
     } else {
         app.active_handle = None;
+        app.active_snap_lines = (None, None);
     }
 }
 
@@ -1156,7 +1562,7 @@ fn handle_curve_tool(
             arrow_end: app.tool_settings.arrow_end,
             antialiasing: app.tool_settings.antialiasing,
         });
-        app.active_handle = Some(DragHandle::Point(99)); // Initial straight-line drag
+        app.active_handle = Some(DragHandle::Point(99));
         actions.push(AppAction::RefreshInteractiveOverlay);
     } else if primary_down {
         if let (Some(p), Some(DragHandle::Point(idx))) = (pointer, app.active_handle) {
@@ -1205,6 +1611,7 @@ fn handle_text_tool(
                 pos: c,
                 text: String::new(),
                 color: app.primary_color,
+                editing_layer_idx: None,
             });
             actions.push(AppAction::RefreshInteractiveOverlay);
         }
@@ -1222,7 +1629,6 @@ fn handle_text_tool(
         app.active_handle = None;
     }
 
-    // Capture typed characters directly when interactive text is active and no egui widget has focus
     if app.interactive_text.is_some() && !ctx.wants_keyboard_input() {
         let mut changed = false;
         ctx.input(|i| {
@@ -1234,22 +1640,13 @@ fn handle_text_tool(
                             changed = true;
                         }
                     }
-                    egui::Event::Key {
-                        key: Key::Backspace,
-                        pressed: true,
-                        ..
-                    } => {
+                    egui::Event::Key { key: Key::Backspace, pressed: true, .. } => {
                         if let Some(t) = &mut app.interactive_text {
                             t.text.pop();
                             changed = true;
                         }
                     }
-                    egui::Event::Key {
-                        key: Key::Enter,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => {
+                    egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } => {
                         if modifiers.shift {
                             if let Some(t) = &mut app.interactive_text {
                                 t.text.push('\n');
@@ -1292,25 +1689,38 @@ fn draw_tool_overlays(
     app: &PaintItApp,
     pointer_pos: Option<Pos2>,
     view_rect: Rect,
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    c2s: &impl Fn([f32; 2]) -> Pos2,
     zoom: f32,
 ) {
-    // 1. Live brush circle cursor
+    // Live brush circle cursor for all brush-based tools
     if matches!(
         app.active_tool,
-        ToolId::Paintbrush | ToolId::Eraser | ToolId::CloneStamp | ToolId::Recolor
+        ToolId::Paintbrush
+            | ToolId::Eraser
+            | ToolId::CloneStamp
+            | ToolId::Recolor
+            | ToolId::HealingBrush
+            | ToolId::ContentAwareRemove
+            | ToolId::Smudge
+            | ToolId::Liquify
+            | ToolId::DodgeBurn
+            | ToolId::BlurSharpen
     ) {
         if let Some(p) = pointer_pos {
             if view_rect.contains(p) {
                 let r = (app.tool_settings.brush_width * 0.5 * zoom).max(2.0);
-                painter.circle_stroke(p, r, Stroke::new(1.5, Color32::BLACK));
-                painter.circle_stroke(p, (r - 1.0).max(1.0), Stroke::new(1.0, Color32::WHITE));
+                let col = if app.active_tool == ToolId::ContentAwareRemove {
+                    Color32::from_rgb(255, 95, 110)
+                } else {
+                    Color32::WHITE
+                };
+                painter.circle_stroke(p, r, Stroke::new(1.6, Color32::BLACK));
+                painter.circle_stroke(p, (r - 1.0).max(1.0), Stroke::new(1.0, col));
             }
         }
     }
 
-    // Clone stamp source anchor reticle
-    if app.active_tool == ToolId::CloneStamp {
+    if matches!(app.active_tool, ToolId::CloneStamp | ToolId::HealingBrush) {
         if let Some(anchor) = app.clone_anchor {
             let sp = c2s(anchor);
             painter.circle_stroke(sp, 7.0, Stroke::new(1.5, TPX_EMERALD));
@@ -1319,7 +1729,6 @@ fn draw_tool_overlays(
         }
     }
 
-    // 2. Selection drag rubberband
     if let (Some(s), Some(e)) = (app.drag_start_canvas, app.drag_cur_canvas) {
         if app.active_tool == ToolId::RectSelect {
             let r = Rect::from_two_pos(c2s(s), c2s(e));
@@ -1344,16 +1753,26 @@ fn draw_tool_overlays(
         painter.add(Shape::line(pts, Stroke::new(1.5, TPX_EMERALD)));
     }
 
-    // 3. Floating Pixels Transform Box
+    // 4-Corner Perspective Quad & Nubs
+    if let Some(pt) = &app.perspective_transform {
+        let sc: Vec<Pos2> = pt.corners.iter().map(|&c| c2s(c)).collect();
+        painter.add(Shape::closed_line(sc.clone(), Stroke::new(1.6, TPX_EMERALD)));
+        // Diagonal perspective guide crosshair
+        painter.line_segment([sc[0], sc[2]], Stroke::new(0.9, Color32::from_rgba_unmultiplied(73, 236, 193, 120)));
+        painter.line_segment([sc[1], sc[3]], Stroke::new(0.9, Color32::from_rgba_unmultiplied(73, 236, 193, 120)));
+        for cp in sc {
+            draw_nub(painter, cp, TPX_EMERALD);
+        }
+    }
+
     if let Some(fp) = &app.floating_pixels {
-        let corners = floating_corners_screen(fp, &c2s);
+        let corners = floating_corners_screen(fp, c2s);
         painter.add(Shape::closed_line(corners.to_vec(), Stroke::new(1.5, TPX_EMERALD)));
         for cp in corners {
             draw_nub(painter, cp, TPX_EMERALD);
         }
     }
 
-    // 4. Interactive Shape Box
     if let Some(sh) = &app.interactive_shape {
         let corners = [
             c2s([sh.rect[0], sh.rect[1]]),
@@ -1367,7 +1786,6 @@ fn draw_tool_overlays(
         }
     }
 
-    // 5. Interactive Cubic Bézier Curve Nubs
     if let Some(cv) = &app.interactive_curve {
         let p0 = c2s(cv.pts[0]);
         let p1 = c2s(cv.pts[1]);
@@ -1375,7 +1793,6 @@ fn draw_tool_overlays(
         let p3 = c2s(cv.pts[3]);
         painter.line_segment([p0, p1], Stroke::new(1.0, Color32::from_rgba_unmultiplied(73, 236, 193, 150)));
         painter.line_segment([p3, p2], Stroke::new(1.0, Color32::from_rgba_unmultiplied(73, 236, 193, 150)));
-        // Light guide polyline
         let guide: Vec<Pos2> = (0..=24).map(|i| c2s(eval_cubic_bezier(cv.pts, i as f32 / 24.0))).collect();
         painter.add(Shape::line(guide, Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 238, 118, 130))));
         for (i, sp) in [p0, p1, p2, p3].into_iter().enumerate() {
@@ -1383,7 +1800,6 @@ fn draw_tool_overlays(
         }
     }
 
-    // 6. Interactive Gradient Nubs
     if let Some(g) = &app.interactive_gradient {
         let a = c2s(g.start);
         let b = c2s(g.end);
@@ -1393,7 +1809,6 @@ fn draw_tool_overlays(
         draw_nub(painter, b, TPX_MINT);
     }
 
-    // 7. Interactive Text Anchor & Blinking Caret
     if let Some(t) = &app.interactive_text {
         let nub = c2s([t.pos[0] - 10.0, t.pos[1] - 10.0]);
         draw_nub(painter, nub, TPX_EMERALD);
@@ -1413,16 +1828,7 @@ fn render_status_bar(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Ve
         .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 3)))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                // Toast or Tool Hint
-                if let Some((msg, until)) = &app.toast {
-                    if ctx.input(|i| i.time) < *until {
-                        ui.label(RichText::new(msg).strong().color(TPX_EMERALD).size(11.5));
-                    } else {
-                        ui.label(RichText::new(app.active_tool.status_hint()).weak().size(11.5));
-                    }
-                } else {
-                    ui.label(RichText::new(app.active_tool.status_hint()).weak().size(11.5));
-                }
+                ui.label(RichText::new(app.active_tool.status_hint()).weak().size(11.5));
 
                 let cursor_canvas = app.cursor_canvas_pos;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1442,50 +1848,30 @@ fn render_status_bar(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Ve
                             )
                             .changed()
                         {
+                            doc.viewport.target_zoom = None;
                             doc.viewport.zoom = zoom_pct / 100.0;
                         }
                         ui.label(RichText::new(format!("{:.0}%", doc.viewport.zoom * 100.0)).monospace().size(11.5));
                         ui.separator();
-
-                        // Canvas size
-                        ui.label(
-                            RichText::new(format!("{} × {} px", doc.width, doc.height))
-                                .monospace()
-                                .size(11.5),
-                        );
+                        ui.label(RichText::new(format!("{} × {} px", doc.width, doc.height)).monospace().size(11.5));
                         ui.separator();
 
-                        // Selection size if active
                         if let Some(b) = doc.selection.bounds {
-                            ui.label(
-                                RichText::new(format!("Sel: {} × {}", b.w, b.h))
-                                    .monospace()
-                                    .color(TPX_MINT)
-                                    .size(11.5),
-                            );
+                            ui.label(RichText::new(format!("Sel: {} × {}", b.w, b.h)).monospace().color(TPX_MINT).size(11.5));
                             ui.separator();
                         }
 
-                        // Live Cursor X, Y + pixel color under cursor
                         if let Some([cx, cy]) = cursor_canvas {
                             let ix = cx.floor() as i32;
                             let iy = cy.floor() as i32;
                             if let Some(px) = doc.composite.get_pixel_checked(ix, iy) {
                                 let c = ColorRgba::from_array(px);
-                                ui.label(
-                                    RichText::new(format!("#{}", c.to_hex()))
-                                        .monospace()
-                                        .size(11.0),
-                                );
+                                ui.label(RichText::new(format!("#{}", c.to_hex())).monospace().size(11.0));
                                 let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                                 ui.painter().rect_filled(r, 2.0, c.to_egui_opaque());
                                 ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Inside);
                             }
-                            ui.label(
-                                RichText::new(format!("{ix}, {iy}"))
-                                    .monospace()
-                                    .size(11.5),
-                            );
+                            ui.label(RichText::new(format!("{ix}, {iy}")).monospace().size(11.5));
                         }
                     }
                 });
@@ -1493,10 +1879,40 @@ fn render_status_bar(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Ve
         });
 }
 
-/// Helper to build an overlay Surface for active interactive tools.
 pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
     let doc = app.active_doc()?;
     let target = doc.active_layer;
+
+    // Live Content-Aware Remove red brush mask preview
+    if let Some(mask) = &app.inpaint_mask {
+        let mut surf = Surface::new(doc.width, doc.height);
+        for (i, &m) in mask.iter().enumerate() {
+            if m > 0 {
+                let p = i * 4;
+                surf.data[p] = 255;
+                surf.data[p + 1] = 65;
+                surf.data[p + 2] = 90;
+                surf.data[p + 3] = 135;
+            }
+        }
+        return Some(FloatingOverlay {
+            target_layer_index: target,
+            replace_layer: false,
+            surface: surf,
+            split_x: None,
+        });
+    }
+
+    if let Some(pt) = &app.perspective_transform {
+        let mut surf = Surface::new(doc.width, doc.height);
+        pt.render_into(&mut surf);
+        return Some(FloatingOverlay {
+            target_layer_index: pt.layer_index,
+            replace_layer: false,
+            surface: surf,
+            split_x: None,
+        });
+    }
 
     if let Some(fp) = &app.floating_pixels {
         let mut surf = Surface::new(doc.width, doc.height);
@@ -1505,6 +1921,7 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
             target_layer_index: fp.layer_index,
             replace_layer: false,
             surface: surf,
+            split_x: None,
         });
     }
 
@@ -1516,6 +1933,7 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
             target_layer_index: target,
             replace_layer: true,
             surface: out,
+            split_x: None,
         });
     }
 
@@ -1523,9 +1941,10 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
         let mut surf = Surface::new(doc.width, doc.height);
         crate::tools::shapes::render_shape(&mut surf, &doc.selection, sh);
         return Some(FloatingOverlay {
-            target_layer_index: target,
-            replace_layer: false,
+            target_layer_index: sh.editing_layer_idx.unwrap_or(target),
+            replace_layer: sh.editing_layer_idx.is_some(),
             surface: surf,
+            split_x: None,
         });
     }
 
@@ -1536,6 +1955,7 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
             target_layer_index: target,
             replace_layer: false,
             surface: surf,
+            split_x: None,
         });
     }
 
@@ -1556,9 +1976,10 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
             app.tool_settings.antialiasing,
         );
         return Some(FloatingOverlay {
-            target_layer_index: target,
-            replace_layer: false,
+            target_layer_index: txt.editing_layer_idx.unwrap_or(target),
+            replace_layer: txt.editing_layer_idx.is_some(),
             surface: surf,
+            split_x: None,
         });
     }
 

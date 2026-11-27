@@ -3,16 +3,20 @@ use std::path::PathBuf;
 
 use egui::{ColorImage, Context, Key, TextureHandle, TextureOptions};
 
-use crate::effects::{adjustments, EffectConfig};
-use crate::engine::{ColorRgba, Document, Surface};
-use crate::io::{self, AppConfig, LoadedDocument};
+use crate::effects::{adjustments, bg_remove, EffectConfig};
+use crate::engine::{
+    AlignKind, ColorRgba, Document, GuideAxis, IntRect, LayerKind, ShapeLayerData, Surface,
+    TextLayerData,
+};
+use crate::io::{self, AppConfig, ExportFormat, LoadedDocument};
 use crate::tools::{
-    FloatingPixels, InteractiveCurve, InteractiveGradient, InteractiveShape, InteractiveText,
-    ToolId, ToolSettings,
+    brushes, retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels,
+    InteractiveCurve, InteractiveGradient, InteractiveShape, InteractiveText,
+    PerspectiveTransform, ToolId, ToolSettings,
 };
 use crate::ui::dialogs::{
-    CanvasSizeDialog, EffectDialogState, JpegQualityDialog, LayerPropsDialog, NewBgMode,
-    NewImageDialog, ResizeDialog,
+    CanvasSizeDialog, EffectDialogState, ExportDialog, JpegQualityDialog, LayerPropsDialog,
+    LayerStylesDialog, NewBgMode, NewImageDialog, RefineSelectionDialog, ResizeDialog,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +34,7 @@ pub enum AppAction {
     OpenFilePath(PathBuf),
     Save,
     SaveAs,
+    OpenExportDialog,
     SwitchDoc(usize),
     CloseDoc(usize),
     CloseActiveDoc,
@@ -45,13 +50,16 @@ pub enum AppAction {
     PasteNewImage,
     EraseSelection,
     FillSelection,
+    ContentAwareFillSelection,
     SelectAll,
     Deselect,
     InvertSelection,
+    OpenRefineSelectionDialog,
     ZoomIn,
     ZoomOut,
     ZoomFit,
     Zoom100,
+    ClearGuides,
     CropToSelection,
     OpenResizeDialog,
     OpenCanvasSizeDialog,
@@ -62,23 +70,39 @@ pub enum AppAction {
     Rotate180,
     Flatten,
     AddLayer,
+    AddGroup,
     DeleteLayer,
     DuplicateLayer,
     MergeLayerDown,
     MoveLayerUp,
     MoveLayerDown,
+    ReorderLayer(usize, usize),
     SelectLayer(usize),
     ImportLayerFromFile,
     FlipLayerHorizontal,
     FlipLayerVertical,
     OpenLayerProperties,
+    OpenLayerStylesDialog,
+    AddLayerMask(bool),
+    DeleteLayerMask,
+    ApplyLayerMask,
+    InvertLayerMask,
+    ToggleMaskEdit(usize),
+    ToggleClipMask,
+    RasterizeLayer,
+    EditSmartLayer(usize),
+    AlignLayer(AlignKind),
+    StartPerspectiveTransform,
     QuickAutoLevel,
     QuickBlackAndWhite,
     QuickInvertColors,
     QuickSepia,
+    QuickRemoveBackground,
     OpenEffect(EffectConfig),
     RepeatLastEffect,
     SelectTool(ToolId),
+    SelectBrushPreset(BrushPreset),
+    LoadCustomBrushTip,
     RefreshInteractiveOverlay,
     CommitInteractive,
     CancelInteractive,
@@ -100,11 +124,13 @@ pub struct PaintItApp {
     pub hex_input: String,
     pub hex_input_synced: String,
 
-    // Panel visibility (F5..F8)
+    // Panel visibility (F5..F9)
     pub show_tools_panel: bool,
     pub show_history_panel: bool,
     pub show_layers_panel: bool,
     pub show_colors_panel: bool,
+    pub show_brushes_panel: bool,
+    pub brush_category_filter: BrushCategory,
 
     // GPU Texture caches
     pub tpx_logo_tex: Option<TextureHandle>,
@@ -112,16 +138,24 @@ pub struct PaintItApp {
     pub color_wheel_tex: Option<TextureHandle>,
     pub color_wheel_v_key: i32,
     pub canvas_textures: HashMap<u64, TextureHandle>,
-    pub canvas_uploaded_rev: HashMap<u64, (u64, bool)>, // (rev, nearest_filter)
+    pub canvas_uploaded_rev: HashMap<u64, (u64, bool)>,
     pub doc_thumbnails: HashMap<u64, TextureHandle>,
     pub doc_thumb_rev: HashMap<u64, u64>,
     pub layer_thumbnails: HashMap<u64, (u64, TextureHandle)>,
+    pub mask_thumbnails: HashMap<u64, (u64, TextureHandle)>,
+    pub brush_previews: HashMap<BrushPreset, TextureHandle>,
+    pub brush_previews_dark: bool,
+    pub custom_brush_tip: Option<CustomBrushTip>,
 
     // Tool runtime state
     pub cursor_canvas_pos: Option<[f32; 2]>,
     pub stroke_active: bool,
     pub stroke_secondary: bool,
     pub stroke_last_pos: Option<[f32; 2]>,
+    pub stabilized_pos: Option<[f32; 2]>,
+    pub stroke_pressure: f32,
+    pub smart_erase_target: Option<[u8; 4]>,
+    pub inpaint_mask: Option<Vec<u8>>,
     pub drag_start_canvas: Option<[f32; 2]>,
     pub drag_cur_canvas: Option<[f32; 2]>,
     pub drag_start_angle: f32,
@@ -131,9 +165,14 @@ pub struct PaintItApp {
     pub clone_anchor: Option<[f32; 2]>,
     pub clone_offset: Option<[f32; 2]>,
     pub clone_source_snap: Option<Surface>,
+    pub dragging_guide: Option<(GuideAxis, Option<usize>)>,
+    pub dragging_split_preview: bool,
+    pub active_snap_lines: (Option<f32>, Option<f32>),
+    pub drag_layer_idx: Option<usize>,
 
     // Interactive uncommitted objects
     pub floating_pixels: Option<FloatingPixels>,
+    pub perspective_transform: Option<PerspectiveTransform>,
     pub interactive_shape: Option<InteractiveShape>,
     pub interactive_curve: Option<InteractiveCurve>,
     pub interactive_gradient: Option<InteractiveGradient>,
@@ -144,11 +183,14 @@ pub struct PaintItApp {
     pub resize_dialog: Option<ResizeDialog>,
     pub canvas_size_dialog: Option<CanvasSizeDialog>,
     pub layer_props_dialog: Option<LayerPropsDialog>,
+    pub layer_styles_dialog: Option<LayerStylesDialog>,
+    pub refine_sel_dialog: Option<RefineSelectionDialog>,
+    pub export_dialog: Option<ExportDialog>,
     pub effect_dialog: Option<EffectDialogState>,
     pub jpeg_dialog: Option<JpegQualityDialog>,
     pub show_about_dialog: bool,
     pub last_effect: Option<EffectConfig>,
-    pub toast: Option<(String, f64)>,
+    pub toast: Option<(String, f64, f64)>, // (msg, start_time, end_time)
     pub last_time: f64,
     pub last_window_title: String,
     pub auto_screenshot: Option<PathBuf>,
@@ -162,7 +204,8 @@ impl PaintItApp {
         auto_screenshot: Option<PathBuf>,
     ) -> Self {
         let config = AppConfig::load();
-        crate::ui::apply_theme(&cc.egui_ctx, config.dark_mode);
+        let dark = config.dark_mode;
+        crate::ui::apply_theme(&cc.egui_ctx, dark);
         let tpx_logo_tex = crate::ui::load_tpx_logo_texture(&cc.egui_ctx);
         let checkerboard_tex = crate::ui::load_checkerboard_texture(&cc.egui_ctx);
 
@@ -184,6 +227,8 @@ impl PaintItApp {
             show_history_panel: true,
             show_layers_panel: true,
             show_colors_panel: true,
+            show_brushes_panel: true,
+            brush_category_filter: BrushCategory::Pencils,
             tpx_logo_tex,
             checkerboard_tex,
             color_wheel_tex: None,
@@ -193,10 +238,18 @@ impl PaintItApp {
             doc_thumbnails: HashMap::new(),
             doc_thumb_rev: HashMap::new(),
             layer_thumbnails: HashMap::new(),
+            mask_thumbnails: HashMap::new(),
+            brush_previews: HashMap::new(),
+            brush_previews_dark: dark,
+            custom_brush_tip: None,
             cursor_canvas_pos: None,
             stroke_active: false,
             stroke_secondary: false,
             stroke_last_pos: None,
+            stabilized_pos: None,
+            stroke_pressure: 1.0,
+            smart_erase_target: None,
+            inpaint_mask: None,
             drag_start_canvas: None,
             drag_cur_canvas: None,
             drag_start_angle: 0.0,
@@ -206,7 +259,12 @@ impl PaintItApp {
             clone_anchor: None,
             clone_offset: None,
             clone_source_snap: None,
+            dragging_guide: None,
+            dragging_split_preview: false,
+            active_snap_lines: (None, None),
+            drag_layer_idx: None,
             floating_pixels: None,
+            perspective_transform: None,
             interactive_shape: None,
             interactive_curve: None,
             interactive_gradient: None,
@@ -215,6 +273,9 @@ impl PaintItApp {
             resize_dialog: None,
             canvas_size_dialog: None,
             layer_props_dialog: None,
+            layer_styles_dialog: None,
+            refine_sel_dialog: None,
+            export_dialog: None,
             effect_dialog: None,
             jpeg_dialog: None,
             show_about_dialog: false,
@@ -226,14 +287,12 @@ impl PaintItApp {
             frame_count: 0,
         };
 
-        // Open any files passed via command-line arguments; otherwise open a fresh 1280x720 canvas (just like Paint.NET!)
         for path in startup_files {
             app.open_path(path);
         }
         if app.documents.is_empty() {
             app.create_new_doc(1280, 720, ColorRgba::WHITE);
         }
-
         app
     }
 
@@ -247,6 +306,7 @@ impl PaintItApp {
 
     pub fn has_active_interactive(&self) -> bool {
         self.floating_pixels.is_some()
+            || self.perspective_transform.is_some()
             || self.interactive_shape.is_some()
             || self.interactive_curve.is_some()
             || self.interactive_gradient.is_some()
@@ -258,13 +318,15 @@ impl PaintItApp {
             || self.resize_dialog.is_some()
             || self.canvas_size_dialog.is_some()
             || self.layer_props_dialog.is_some()
-            || self.effect_dialog.is_some()
+            || self.layer_styles_dialog.is_some()
+            || self.refine_sel_dialog.is_some()
+            || self.export_dialog.is_some()
             || self.jpeg_dialog.is_some()
             || self.show_about_dialog
     }
 
     pub fn set_toast(&mut self, msg: String) {
-        self.toast = Some((msg, self.last_time + 3.2));
+        self.toast = Some((msg, self.last_time, self.last_time + 3.0));
     }
 
     fn create_new_doc(&mut self, w: u32, h: u32, bg: ColorRgba) {
@@ -290,23 +352,23 @@ impl PaintItApp {
                 self.set_toast("Image opened".to_string());
             }
             Ok(LoadedDocument::Layered(w, h, layers)) => {
+                let count = layers.len();
                 let title = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("Project.pit")
+                    .unwrap_or("Project")
                     .to_string();
                 let doc = Document::from_layers(title, w, h, layers, Some(path.clone()));
                 self.documents.push(doc);
                 self.active_doc_idx = self.documents.len() - 1;
                 self.config.push_recent(path);
-                self.set_toast("PaintIt project loaded".to_string());
+                self.set_toast(format!("Loaded layered project ({count} layers)"));
             }
             Err(e) => self.set_toast(format!("Open failed: {e}")),
         }
     }
 
     pub fn refresh_interactive_overlay(&mut self) {
-        // Sync current toolbar settings into active interactive object
         if let Some(sh) = &mut self.interactive_shape {
             sh.kind = self.tool_settings.shape_kind;
             sh.draw_mode = self.tool_settings.shape_draw_mode;
@@ -341,10 +403,25 @@ impl PaintItApp {
     }
 
     pub fn commit_interactive(&mut self) {
+        self.active_snap_lines = (None, None);
+        if let Some(pt) = self.perspective_transform.take() {
+            if let Some(doc) = self.active_doc_mut() {
+                if let Some(layer) = doc.layers.get_mut(pt.layer_index) {
+                    pt.render_into(&mut layer.surface);
+                    layer.rasterize();
+                    layer.mark_modified();
+                }
+                doc.set_overlay(None);
+                doc.selection.clear();
+                doc.push_history("Perspective Transform");
+            }
+            return;
+        }
         if let Some(fp) = self.floating_pixels.take() {
             if let Some(doc) = self.active_doc_mut() {
                 if let Some(layer) = doc.layers.get_mut(fp.layer_index) {
                     fp.render_into(&mut layer.surface);
+                    layer.rasterize();
                     layer.mark_modified();
                 }
                 doc.set_overlay(None);
@@ -360,6 +437,7 @@ impl PaintItApp {
                 let mut out = Surface::new(doc.width, doc.height);
                 crate::tools::gradient::render_gradient(&base, &mut out, &sel, &g);
                 doc.active_layer_mut().surface = out;
+                doc.active_layer_mut().rasterize();
                 doc.active_layer_mut().mark_modified();
                 doc.set_overlay(None);
                 doc.push_history("Gradient");
@@ -367,12 +445,48 @@ impl PaintItApp {
             return;
         }
         if let Some(sh) = self.interactive_shape.take() {
+            let smart = self.tool_settings.create_smart_layers;
             if let Some(doc) = self.active_doc_mut() {
-                let sel = doc.selection.clone();
-                crate::tools::shapes::render_shape(&mut doc.active_layer_mut().surface, &sel, &sh);
-                doc.active_layer_mut().mark_modified();
-                doc.set_overlay(None);
-                doc.push_history(sh.kind.name());
+                if let Some(edit_idx) = sh.editing_layer_idx {
+                    if let Some(layer) = doc.layers.get_mut(edit_idx) {
+                        layer.kind = LayerKind::Shape(ShapeLayerData {
+                            rect: sh.rect,
+                            kind: sh.kind,
+                            draw_mode: sh.draw_mode,
+                            stroke_color: sh.stroke_color,
+                            fill_color: sh.fill_color,
+                            stroke_width: sh.stroke_width,
+                            corner_radius: sh.corner_radius,
+                            antialiasing: sh.antialiasing,
+                        });
+                        layer.rerender_smart();
+                    }
+                    doc.set_overlay(None);
+                    doc.push_history("Edit Shape Layer");
+                } else if smart && !doc.selection.is_active() {
+                    doc.set_overlay(None);
+                    doc.add_shape_layer(ShapeLayerData {
+                        rect: sh.rect,
+                        kind: sh.kind,
+                        draw_mode: sh.draw_mode,
+                        stroke_color: sh.stroke_color,
+                        fill_color: sh.fill_color,
+                        stroke_width: sh.stroke_width,
+                        corner_radius: sh.corner_radius,
+                        antialiasing: sh.antialiasing,
+                    });
+                } else {
+                    let sel = doc.selection.clone();
+                    crate::tools::shapes::render_shape(
+                        &mut doc.active_layer_mut().surface,
+                        &sel,
+                        &sh,
+                    );
+                    doc.active_layer_mut().rasterize();
+                    doc.active_layer_mut().mark_modified();
+                    doc.set_overlay(None);
+                    doc.push_history(sh.kind.name());
+                }
             }
             return;
         }
@@ -380,6 +494,7 @@ impl PaintItApp {
             if let Some(doc) = self.active_doc_mut() {
                 let sel = doc.selection.clone();
                 crate::tools::shapes::render_curve(&mut doc.active_layer_mut().surface, &sel, &cv);
+                doc.active_layer_mut().rasterize();
                 doc.active_layer_mut().mark_modified();
                 doc.set_overlay(None);
                 doc.push_history("Line / Curve");
@@ -391,24 +506,49 @@ impl PaintItApp {
                 let ts = self.tool_settings.clone();
                 let col = self.primary_color;
                 if let Some(doc) = self.active_doc_mut() {
-                    let sel = doc.selection.clone();
-                    crate::tools::text::render_text(
-                        &mut doc.active_layer_mut().surface,
-                        &sel,
-                        &txt.text,
-                        txt.pos,
-                        col,
-                        &ts.font_family,
-                        ts.font_size,
-                        ts.font_bold,
-                        ts.font_italic,
-                        ts.font_underline,
-                        ts.text_align,
-                        ts.antialiasing,
-                    );
-                    doc.active_layer_mut().mark_modified();
-                    doc.set_overlay(None);
-                    doc.push_history("Text");
+                    let td = TextLayerData {
+                        text: txt.text.clone(),
+                        pos: txt.pos,
+                        color: col,
+                        font_family: ts.font_family.clone(),
+                        font_size: ts.font_size,
+                        bold: ts.font_bold,
+                        italic: ts.font_italic,
+                        underline: ts.font_underline,
+                        align: ts.text_align,
+                        antialiasing: ts.antialiasing,
+                    };
+                    if let Some(edit_idx) = txt.editing_layer_idx {
+                        if let Some(layer) = doc.layers.get_mut(edit_idx) {
+                            layer.kind = LayerKind::Text(td);
+                            layer.rerender_smart();
+                        }
+                        doc.set_overlay(None);
+                        doc.push_history("Edit Text Layer");
+                    } else if ts.create_smart_layers && !doc.selection.is_active() {
+                        doc.set_overlay(None);
+                        doc.add_text_layer(td);
+                    } else {
+                        let sel = doc.selection.clone();
+                        crate::tools::text::render_text(
+                            &mut doc.active_layer_mut().surface,
+                            &sel,
+                            &txt.text,
+                            txt.pos,
+                            col,
+                            &ts.font_family,
+                            ts.font_size,
+                            ts.font_bold,
+                            ts.font_italic,
+                            ts.font_underline,
+                            ts.text_align,
+                            ts.antialiasing,
+                        );
+                        doc.active_layer_mut().rasterize();
+                        doc.active_layer_mut().mark_modified();
+                        doc.set_overlay(None);
+                        doc.push_history("Text");
+                    }
                 }
             } else if let Some(doc) = self.active_doc_mut() {
                 doc.set_overlay(None);
@@ -417,6 +557,16 @@ impl PaintItApp {
     }
 
     pub fn cancel_interactive(&mut self) {
+        self.active_snap_lines = (None, None);
+        if let Some(pt) = self.perspective_transform.take() {
+            if let Some(doc) = self.active_doc_mut() {
+                if let Some(layer) = doc.layers.get_mut(pt.layer_index) {
+                    layer.surface = pt.layer_backup;
+                    layer.mark_modified();
+                }
+                doc.set_overlay(None);
+            }
+        }
         if let Some(fp) = self.floating_pixels.take() {
             if let Some(doc) = self.active_doc_mut() {
                 if !fp.is_paste {
@@ -432,13 +582,47 @@ impl PaintItApp {
         self.interactive_curve = None;
         self.interactive_gradient = None;
         self.interactive_text = None;
+        self.inpaint_mask = None;
         if let Some(doc) = self.active_doc_mut() {
             doc.set_overlay(None);
         }
     }
 
+    fn ensure_brush_previews(&mut self, ctx: &Context) {
+        if self.brush_previews_dark != self.config.dark_mode {
+            self.brush_previews.clear();
+            self.brush_previews_dark = self.config.dark_mode;
+        }
+        if !self.show_brushes_panel {
+            return;
+        }
+        let dark = self.config.dark_mode;
+        let tip = self.custom_brush_tip.as_ref();
+        for &preset in BrushPreset::ALL.iter() {
+            if !self.brush_previews.contains_key(&preset) {
+                let surf = brushes::render_brush_preview(preset, dark, tip);
+                let ci = ColorImage::from_rgba_unmultiplied(
+                    [surf.width as usize, surf.height as usize],
+                    &surf.data,
+                );
+                let tex = ctx.load_texture(format!("brush_prev_{preset:?}"), ci, TextureOptions::LINEAR);
+                self.brush_previews.insert(preset, tex);
+            }
+        }
+        if tip.is_some() && !self.brush_previews.contains_key(&BrushPreset::CustomTip) {
+            let surf = brushes::render_brush_preview(BrushPreset::CustomTip, dark, tip);
+            let ci = ColorImage::from_rgba_unmultiplied(
+                [surf.width as usize, surf.height as usize],
+                &surf.data,
+            );
+            let tex = ctx.load_texture("brush_prev_CustomTip", ci, TextureOptions::LINEAR);
+            self.brush_previews.insert(BrushPreset::CustomTip, tex);
+        }
+    }
+
     fn sync_gpu_textures(&mut self, ctx: &Context) {
-        // 1. Active document full canvas texture
+        self.ensure_brush_previews(ctx);
+
         if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
             doc.update_composite();
             let nearest = doc.viewport.zoom >= 2.0;
@@ -467,14 +651,14 @@ impl PaintItApp {
                     .insert(doc.id, (doc.composite_revision, nearest));
             }
 
-            // 2. Active document layer thumbnails (lazy per-layer revision)
+            // Layer & Mask thumbnails
             for layer in &doc.layers {
                 let stale = self
                     .layer_thumbnails
                     .get(&layer.id)
                     .map(|(rev, _)| *rev != layer.revision)
                     .unwrap_or(true);
-                if stale {
+                if stale && !layer.is_group() {
                     let thumb = layer.surface.make_thumbnail(44);
                     let ci = ColorImage::from_rgba_unmultiplied(
                         [thumb.width as usize, thumb.height as usize],
@@ -483,10 +667,39 @@ impl PaintItApp {
                     let tex = ctx.load_texture(format!("layer_thumb_{}", layer.id), ci, TextureOptions::LINEAR);
                     self.layer_thumbnails.insert(layer.id, (layer.revision, tex));
                 }
+
+                if let Some(m) = &layer.mask {
+                    let m_stale = self
+                        .mask_thumbnails
+                        .get(&layer.id)
+                        .map(|(rev, _)| *rev != layer.revision)
+                        .unwrap_or(true);
+                    if m_stale {
+                        let tw = 28usize;
+                        let th = 22usize;
+                        let mut rgba = vec![255u8; tw * th * 4];
+                        let w = layer.surface.width as usize;
+                        let h = layer.surface.height as usize;
+                        for ty in 0..th {
+                            let sy = (ty * h) / th;
+                            for tx in 0..tw {
+                                let sx = (tx * w) / tw;
+                                let v = m[sy * w + sx];
+                                let i = (ty * tw + tx) * 4;
+                                rgba[i] = v;
+                                rgba[i + 1] = v;
+                                rgba[i + 2] = v;
+                                rgba[i + 3] = 255;
+                            }
+                        }
+                        let ci = ColorImage::from_rgba_unmultiplied([tw, th], &rgba);
+                        let tex = ctx.load_texture(format!("mask_thumb_{}", layer.id), ci, TextureOptions::LINEAR);
+                        self.mask_thumbnails.insert(layer.id, (layer.revision, tex));
+                    }
+                }
             }
         }
 
-        // 3. Document strip thumbnails
         for doc in &mut self.documents {
             doc.update_composite();
             let stale = self
@@ -519,7 +732,6 @@ impl PaintItApp {
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
 
-            // Interactive Enter / Escape
             if self.has_active_interactive() {
                 if i.key_pressed(Key::Enter) && !shift {
                     actions.push(AppAction::CommitInteractive);
@@ -531,7 +743,6 @@ impl PaintItApp {
                 }
             }
 
-            // Function keys F4..F8
             if i.key_pressed(Key::F4) {
                 actions.push(AppAction::OpenLayerProperties);
             }
@@ -547,6 +758,9 @@ impl PaintItApp {
             if i.key_pressed(Key::F8) {
                 self.show_colors_panel = !self.show_colors_panel;
             }
+            if i.key_pressed(Key::F9) {
+                self.show_brushes_panel = !self.show_brushes_panel;
+            }
 
             if ctrl {
                 if i.key_pressed(Key::N) && !shift {
@@ -559,6 +773,8 @@ impl PaintItApp {
                     actions.push(AppAction::SaveAs);
                 } else if i.key_pressed(Key::S) {
                     actions.push(AppAction::Save);
+                } else if i.key_pressed(Key::E) && shift && alt {
+                    actions.push(AppAction::OpenExportDialog);
                 } else if i.key_pressed(Key::W) {
                     actions.push(AppAction::CloseActiveDoc);
                 } else if i.key_pressed(Key::Z) {
@@ -616,6 +832,8 @@ impl PaintItApp {
                     }));
                 } else if i.key_pressed(Key::G) && shift {
                     actions.push(AppAction::QuickBlackAndWhite);
+                } else if i.key_pressed(Key::G) {
+                    actions.push(AppAction::AddGroup);
                 } else if i.key_pressed(Key::E) && shift {
                     actions.push(AppAction::QuickSepia);
                 } else if i.key_pressed(Key::T) && shift {
@@ -649,7 +867,6 @@ impl PaintItApp {
                 return;
             }
 
-            // Single-key Paint.NET tool & editing shortcuts!
             if i.key_pressed(Key::Delete) {
                 actions.push(AppAction::EraseSelection);
             } else if i.key_pressed(Key::Backspace) {
@@ -660,9 +877,9 @@ impl PaintItApp {
                 self.primary_color = ColorRgba::BLACK;
                 self.secondary_color = ColorRgba::WHITE;
             } else if i.key_pressed(Key::OpenBracket) {
-                self.tool_settings.brush_width = (self.tool_settings.brush_width - 2.0).max(1.0);
+                self.tool_settings.brush_width = (self.tool_settings.brush_width * 0.82).max(1.0);
             } else if i.key_pressed(Key::CloseBracket) {
-                self.tool_settings.brush_width = (self.tool_settings.brush_width + 2.0).min(300.0);
+                self.tool_settings.brush_width = (self.tool_settings.brush_width * 1.22).min(300.0);
             } else if i.key_pressed(Key::B) {
                 actions.push(AppAction::SelectTool(ToolId::Paintbrush));
             } else if i.key_pressed(Key::E) {
@@ -685,6 +902,23 @@ impl PaintItApp {
                 actions.push(AppAction::SelectTool(ToolId::Pan));
             } else if i.key_pressed(Key::Z) {
                 actions.push(AppAction::SelectTool(ToolId::Zoom));
+            } else if i.key_pressed(Key::J) {
+                let next = if self.active_tool == ToolId::HealingBrush {
+                    ToolId::ContentAwareRemove
+                } else {
+                    ToolId::HealingBrush
+                };
+                actions.push(AppAction::SelectTool(next));
+            } else if i.key_pressed(Key::U) {
+                actions.push(AppAction::SelectTool(ToolId::Smudge));
+            } else if i.key_pressed(Key::Q) {
+                actions.push(AppAction::SelectTool(ToolId::Liquify));
+            } else if i.key_pressed(Key::W) {
+                actions.push(AppAction::SelectTool(ToolId::DodgeBurn));
+            } else if i.key_pressed(Key::N) {
+                actions.push(AppAction::SelectTool(ToolId::BlurSharpen));
+            } else if i.key_pressed(Key::V) {
+                actions.push(AppAction::SelectTool(ToolId::PerspectiveWarp));
             } else if i.key_pressed(Key::S) {
                 let next = match self.active_tool {
                     ToolId::RectSelect => ToolId::LassoSelect,
@@ -752,6 +986,18 @@ impl PaintItApp {
                     self.commit_interactive();
                     self.trigger_save_as();
                 }
+                AppAction::OpenExportDialog => {
+                    self.commit_interactive();
+                    if self.active_doc().is_some() {
+                        self.export_dialog = Some(ExportDialog {
+                            format: ExportFormat::Png,
+                            quality: 90,
+                            scale: 1.0,
+                            estimated_bytes: None,
+                            dirty_estimate: true,
+                        });
+                    }
+                }
                 AppAction::SwitchDoc(i) => {
                     self.commit_interactive();
                     if i < self.documents.len() {
@@ -783,13 +1029,17 @@ impl PaintItApp {
                 AppAction::Undo => {
                     self.cancel_interactive();
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.undo();
+                        if doc.undo() {
+                            self.set_toast("Undo".to_string());
+                        }
                     }
                 }
                 AppAction::Redo => {
                     self.cancel_interactive();
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.redo();
+                        if doc.redo() {
+                            self.set_toast("Redo".to_string());
+                        }
                     }
                 }
                 AppAction::JumpHistory(idx) => {
@@ -843,7 +1093,7 @@ impl PaintItApp {
                                 let cy = doc.height as f32 * 0.5;
                                 self.floating_pixels = Some(FloatingPixels {
                                     pixels: surf,
-                                    orig_bounds: crate::engine::IntRect::new(0, 0, pw as i32, ph as i32),
+                                    orig_bounds: IntRect::new(0, 0, pw as i32, ph as i32),
                                     center: [cx, cy],
                                     size: [pw as f32, ph as f32],
                                     angle: 0.0,
@@ -853,7 +1103,7 @@ impl PaintItApp {
                                 });
                                 self.active_tool = ToolId::MoveSelectedPixels;
                                 self.refresh_interactive_overlay();
-                                self.set_toast("Pasted — drag to position, Enter to finish".to_string());
+                                self.set_toast("Pasted — drag to place, Enter to finish".to_string());
                             }
                         }
                         Err(e) => self.set_toast(e),
@@ -898,6 +1148,26 @@ impl PaintItApp {
                         doc.fill_selection(pri);
                     }
                 }
+                AppAction::ContentAwareFillSelection => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        if let Some(mask) = doc.selection.mask.clone() {
+                            let dirty = retouch::content_aware_inpaint(
+                                &mut doc.active_layer_mut().surface,
+                                &mask,
+                            );
+                            if !dirty.is_empty() {
+                                doc.active_layer_mut().rasterize();
+                                doc.active_layer_mut().mark_modified();
+                                doc.mark_dirty_rect(dirty);
+                                doc.push_history("Content-Aware Fill");
+                                self.set_toast("Content-Aware Fill applied!".to_string());
+                            }
+                        } else {
+                            self.set_toast("Make a selection first (or use the Content-Aware Remove brush)!".to_string());
+                        }
+                    }
+                }
                 AppAction::SelectAll => {
                     if let Some(doc) = self.active_doc_mut() {
                         doc.selection.select_all();
@@ -919,14 +1189,33 @@ impl PaintItApp {
                         doc.push_history("Invert Selection");
                     }
                 }
+                AppAction::OpenRefineSelectionDialog => {
+                    if let Some(doc) = self.active_doc() {
+                        if doc.selection.is_active() {
+                            self.refine_sel_dialog = Some(RefineSelectionDialog {
+                                feather: 0.0,
+                                expand_contract: 0,
+                                smooth: 0,
+                                border_width: 0,
+                                orig_selection: doc.selection.clone(),
+                            });
+                        } else {
+                            self.set_toast("Create a selection first to refine it!".to_string());
+                        }
+                    }
+                }
                 AppAction::ZoomIn => {
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.viewport.zoom = (doc.viewport.zoom * 1.25).clamp(0.05, 32.0);
+                        let base = doc.viewport.target_zoom.unwrap_or(doc.viewport.zoom);
+                        let pan = doc.viewport.target_pan.unwrap_or(doc.viewport.pan);
+                        doc.viewport.animate_to((base * 1.3).clamp(0.05, 32.0), pan);
                     }
                 }
                 AppAction::ZoomOut => {
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.viewport.zoom = (doc.viewport.zoom / 1.25).clamp(0.05, 32.0);
+                        let base = doc.viewport.target_zoom.unwrap_or(doc.viewport.zoom);
+                        let pan = doc.viewport.target_pan.unwrap_or(doc.viewport.pan);
+                        doc.viewport.animate_to((base / 1.3).clamp(0.05, 32.0), pan);
                     }
                 }
                 AppAction::ZoomFit => {
@@ -936,8 +1225,13 @@ impl PaintItApp {
                 }
                 AppAction::Zoom100 => {
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.viewport.zoom = 1.0;
-                        doc.viewport.pan = [0.0, 0.0];
+                        doc.viewport.animate_to(1.0, [0.0, 0.0]);
+                    }
+                }
+                AppAction::ClearGuides => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.guides.clear();
+                        self.set_toast("Cleared all guides".to_string());
                     }
                 }
                 AppAction::CropToSelection => {
@@ -1019,6 +1313,13 @@ impl PaintItApp {
                         doc.add_layer();
                     }
                 }
+                AppAction::AddGroup => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.add_group();
+                        self.set_toast("Added Layer Group".to_string());
+                    }
+                }
                 AppAction::DeleteLayer => {
                     self.commit_interactive();
                     if let Some(doc) = self.active_doc_mut() {
@@ -1045,6 +1346,12 @@ impl PaintItApp {
                 AppAction::MoveLayerDown => {
                     if let Some(doc) = self.active_doc_mut() {
                         doc.move_layer_down();
+                    }
+                }
+                AppAction::ReorderLayer(from, to) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.move_layer_to(from, to);
                     }
                 }
                 AppAction::SelectLayer(idx) => {
@@ -1083,6 +1390,7 @@ impl PaintItApp {
                     self.commit_interactive();
                     if let Some(doc) = self.active_doc_mut() {
                         doc.active_layer_mut().surface.flip_horizontal();
+                        doc.active_layer_mut().rasterize();
                         doc.active_layer_mut().mark_modified();
                         doc.mark_dirty_all();
                         doc.push_history("Flip Layer Horizontal");
@@ -1092,6 +1400,7 @@ impl PaintItApp {
                     self.commit_interactive();
                     if let Some(doc) = self.active_doc_mut() {
                         doc.active_layer_mut().surface.flip_vertical();
+                        doc.active_layer_mut().rasterize();
                         doc.active_layer_mut().mark_modified();
                         doc.mark_dirty_all();
                         doc.push_history("Flip Layer Vertical");
@@ -1113,6 +1422,191 @@ impl PaintItApp {
                         });
                     }
                 }
+                AppAction::OpenLayerStylesDialog => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc() {
+                        let l = doc.active_layer_ref();
+                        if l.is_group() {
+                            self.set_toast("Select a content layer to add Layer Styles".to_string());
+                        } else {
+                            self.layer_styles_dialog = Some(LayerStylesDialog {
+                                layer_index: doc.active_layer,
+                                style: l.style.clone(),
+                                orig_style: l.style.clone(),
+                            });
+                        }
+                    }
+                }
+                AppAction::AddLayerMask(reveal) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.active_layer_mut().add_mask(reveal);
+                        doc.mark_dirty_all();
+                        doc.push_history(if reveal { "Add Layer Mask (Reveal)" } else { "Add Layer Mask (Hide)" });
+                        self.set_toast("Mask added — paint Black to hide, White to reveal!".to_string());
+                    }
+                }
+                AppAction::DeleteLayerMask => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.active_layer_mut().remove_mask();
+                        doc.mark_dirty_all();
+                        doc.push_history("Delete Layer Mask");
+                    }
+                }
+                AppAction::ApplyLayerMask => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.active_layer_mut().apply_mask();
+                        doc.mark_dirty_all();
+                        doc.push_history("Apply Layer Mask");
+                    }
+                }
+                AppAction::InvertLayerMask => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.active_layer_mut().invert_mask();
+                        doc.mark_dirty_all();
+                        doc.push_history("Invert Layer Mask");
+                    }
+                }
+                AppAction::ToggleMaskEdit(idx) => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if let Some(l) = doc.layers.get_mut(idx) {
+                            if l.mask.is_some() {
+                                l.editing_mask = !l.editing_mask;
+                                doc.active_layer = idx;
+                                let editing = l.editing_mask;
+                                self.set_toast(if editing {
+                                    "Editing Layer Mask (Black=Hide, White=Reveal)".to_string()
+                                } else {
+                                    "Editing Layer Pixels".to_string()
+                                });
+                            }
+                        }
+                    }
+                }
+                AppAction::ToggleClipMask => {
+                    if let Some(doc) = self.active_doc_mut() {
+                        let clipped = {
+                            let l = doc.active_layer_mut();
+                            l.clipped = !l.clipped;
+                            l.clipped
+                        };
+                        doc.mark_dirty_all();
+                        doc.push_history("Toggle Clipping Mask");
+                        self.set_toast(if clipped {
+                            "Layer clipped to layer below".to_string()
+                        } else {
+                            "Clipping Mask released".to_string()
+                        });
+                    }
+                }
+                AppAction::RasterizeLayer => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        if doc.active_layer_ref().is_smart() {
+                            doc.active_layer_mut().rasterize();
+                            doc.push_history("Rasterize Layer");
+                            self.set_toast("Layer rasterized to pixels".to_string());
+                        }
+                    }
+                }
+                AppAction::EditSmartLayer(idx) => {
+                    self.commit_interactive();
+                    let kind_opt = self
+                        .active_doc()
+                        .and_then(|d| d.layers.get(idx))
+                        .map(|l| l.kind.clone());
+                    match kind_opt {
+                        Some(LayerKind::Text(td)) => {
+                            self.tool_settings.font_family = td.font_family;
+                            self.tool_settings.font_size = td.font_size;
+                            self.tool_settings.font_bold = td.bold;
+                            self.tool_settings.font_italic = td.italic;
+                            self.tool_settings.font_underline = td.underline;
+                            self.tool_settings.text_align = td.align;
+                            self.tool_settings.antialiasing = td.antialiasing;
+                            self.primary_color = td.color;
+                            self.active_tool = ToolId::Text;
+                            if let Some(doc) = self.active_doc_mut() {
+                                doc.active_layer = idx;
+                            }
+                            self.interactive_text = Some(InteractiveText {
+                                pos: td.pos,
+                                text: td.text,
+                                color: td.color,
+                                editing_layer_idx: Some(idx),
+                            });
+                            self.refresh_interactive_overlay();
+                            self.set_toast("Editing Text Layer — type or drag nub, Enter to apply".to_string());
+                        }
+                        Some(LayerKind::Shape(sd)) => {
+                            self.tool_settings.shape_kind = sd.kind;
+                            self.tool_settings.shape_draw_mode = sd.draw_mode;
+                            self.tool_settings.brush_width = sd.stroke_width;
+                            self.tool_settings.corner_radius = sd.corner_radius;
+                            self.tool_settings.antialiasing = sd.antialiasing;
+                            self.primary_color = sd.stroke_color;
+                            self.secondary_color = sd.fill_color;
+                            self.active_tool = ToolId::Shapes;
+                            if let Some(doc) = self.active_doc_mut() {
+                                doc.active_layer = idx;
+                            }
+                            self.interactive_shape = Some(InteractiveShape {
+                                rect: sd.rect,
+                                kind: sd.kind,
+                                draw_mode: sd.draw_mode,
+                                stroke_color: sd.stroke_color,
+                                fill_color: sd.fill_color,
+                                stroke_width: sd.stroke_width,
+                                corner_radius: sd.corner_radius,
+                                antialiasing: sd.antialiasing,
+                                editing_layer_idx: Some(idx),
+                            });
+                            self.refresh_interactive_overlay();
+                            self.set_toast("Editing Shape Layer — drag handles, Enter to apply".to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                AppAction::AlignLayer(kind) => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.align_active_layer(kind);
+                    }
+                }
+                AppAction::StartPerspectiveTransform => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        let (surf, bounds) = doc.extract_selected_surface(false);
+                        let backup = doc.active_layer_ref().surface.clone();
+                        let layer_idx = doc.active_layer;
+                        let sel = doc.selection.clone();
+                        if let Some(mask) = &sel.mask {
+                            let layer = doc.active_layer_mut();
+                            for y in 0..layer.surface.height {
+                                let row = y as usize * layer.surface.width as usize;
+                                for x in 0..layer.surface.width {
+                                    if mask[row + x as usize] > 0 {
+                                        layer.surface.set_pixel(x, y, [0, 0, 0, 0]);
+                                    }
+                                }
+                            }
+                        } else {
+                            doc.active_layer_mut().surface.clear();
+                        }
+                        self.perspective_transform = Some(PerspectiveTransform::from_rect(
+                            surf,
+                            bounds,
+                            backup,
+                            layer_idx,
+                        ));
+                        self.active_tool = ToolId::PerspectiveWarp;
+                        self.refresh_interactive_overlay();
+                        self.set_toast("Perspective Warp: drag the 4 corners, Enter to commit!".to_string());
+                    }
+                }
                 AppAction::QuickAutoLevel => self.apply_instant_adjustment("Auto-Level", adjustments::auto_level),
                 AppAction::QuickBlackAndWhite => {
                     self.apply_instant_adjustment("Black and White", adjustments::black_and_white)
@@ -1121,6 +1615,19 @@ impl PaintItApp {
                     self.apply_instant_adjustment("Invert Colors", adjustments::invert_colors)
                 }
                 AppAction::QuickSepia => self.apply_instant_adjustment("Sepia", adjustments::sepia),
+                AppAction::QuickRemoveBackground => {
+                    self.commit_interactive();
+                    if let Some(doc) = self.active_doc_mut() {
+                        let src = doc.active_layer_ref().surface.clone();
+                        let out = bg_remove::remove_background(&src, 18.0, 1.0);
+                        doc.active_layer_mut().surface = out;
+                        doc.active_layer_mut().rasterize();
+                        doc.active_layer_mut().mark_modified();
+                        doc.mark_dirty_all();
+                        doc.push_history("Remove Background");
+                        self.set_toast("Background removed! (Use Effects -> Remove Background for fine tuning)".to_string());
+                    }
+                }
                 AppAction::OpenEffect(cfg) => {
                     self.commit_interactive();
                     if let Some(doc) = self.active_doc() {
@@ -1132,6 +1639,8 @@ impl PaintItApp {
                             source_surface: src,
                             target_layer_index: doc.active_layer,
                             histogram: hist,
+                            split_preview: false,
+                            split_ratio: 0.5,
                             dirty_preview: true,
                         });
                     }
@@ -1146,6 +1655,7 @@ impl PaintItApp {
                             let sel = doc.selection.clone();
                             let out = eff.apply(&src, &sel, pri, sec);
                             doc.active_layer_mut().surface = out;
+                            doc.active_layer_mut().rasterize();
                             doc.active_layer_mut().mark_modified();
                             doc.mark_dirty_all();
                             doc.push_history(eff.name());
@@ -1157,6 +1667,38 @@ impl PaintItApp {
                         self.commit_interactive();
                         self.previous_tool = Some(self.active_tool);
                         self.active_tool = tool;
+                        if tool == ToolId::PerspectiveWarp && self.perspective_transform.is_none() {
+                            self.process_actions(ctx, vec![AppAction::StartPerspectiveTransform]);
+                        }
+                    }
+                }
+                AppAction::SelectBrushPreset(preset) => {
+                    if preset.is_eraser() {
+                        self.tool_settings.eraser_preset = preset;
+                        self.active_tool = ToolId::Eraser;
+                    } else {
+                        self.tool_settings.brush_preset = preset;
+                        self.active_tool = ToolId::Paintbrush;
+                    }
+                    self.tool_settings.brush_width = preset.default_width();
+                    self.set_toast(format!("Selected {}", preset.name()));
+                }
+                AppAction::LoadCustomBrushTip => {
+                    if let Some(path) = io::pick_brush_tip_png() {
+                        if let Ok(LoadedDocument::Flat(surf)) = io::load_file(&path) {
+                            let name = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Custom")
+                                .to_string();
+                            self.custom_brush_tip = Some(CustomBrushTip::from_surface(name.clone(), &surf));
+                            self.brush_previews.remove(&BrushPreset::CustomTip);
+                            self.tool_settings.brush_preset = BrushPreset::CustomTip;
+                            self.active_tool = ToolId::Paintbrush;
+                            self.set_toast(format!("Loaded custom brush tip: {name}"));
+                        } else {
+                            self.set_toast("Failed to load brush tip image".to_string());
+                        }
                     }
                 }
                 AppAction::RefreshInteractiveOverlay => {
@@ -1182,6 +1724,7 @@ impl PaintItApp {
             let sel = doc.selection.clone();
             let out = f(&src, &sel);
             doc.active_layer_mut().surface = out;
+            doc.active_layer_mut().rasterize();
             doc.active_layer_mut().mark_modified();
             doc.mark_dirty_all();
             doc.push_history(name);
@@ -1235,9 +1778,18 @@ impl PaintItApp {
 
 impl eframe::App for PaintItApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.last_time = ctx.input(|i| i.time);
+        let now = ctx.input(|i| i.time);
+        let dt = ((now - self.last_time) as f32).clamp(0.001, 0.05);
+        self.last_time = now;
 
-        // Handle OS file drag-and-drop onto window!
+        // Smooth viewport zoom/pan easing (sleeps at 0% CPU when settled!)
+        if let Some(doc) = self.active_doc_mut() {
+            if doc.viewport.step_animation(dt) {
+                ctx.request_repaint();
+            }
+        }
+
+        // Handle OS file drag-and-drop onto window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1249,7 +1801,7 @@ impl eframe::App for PaintItApp {
             self.open_path(path);
         }
 
-        // Sync window title with active document (only when changed!)
+        // Sync window title only when changed
         let desired_title = if let Some(doc) = self.active_doc() {
             let dirty = if doc.dirty_saved { "*" } else { "" };
             format!("{}{} — PaintIt (TPX)", doc.title, dirty)
@@ -1263,11 +1815,8 @@ impl eframe::App for PaintItApp {
 
         let mut actions = Vec::new();
         self.handle_shortcuts(ctx, &mut actions);
-
-        // Ensure GPU textures are up to date before drawing UI
         self.sync_gpu_textures(ctx);
 
-        // Render Paint.NET UI layout
         crate::ui::menu_bar::render_top_bars(ctx, self, &mut actions);
         crate::ui::panels::render_side_panels(ctx, self, &mut actions);
         crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
@@ -1278,7 +1827,7 @@ impl eframe::App for PaintItApp {
             self.sync_gpu_textures(ctx);
         }
 
-        // Optional automated screenshot capture for visual testing (`--screenshot <path>`)
+        // Optional automated screenshot capture (`--screenshot <path>`)
         if self.auto_screenshot.is_some() {
             self.frame_count += 1;
             if self.frame_count == 4 {

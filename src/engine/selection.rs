@@ -1,3 +1,4 @@
+use super::styles::{blur_alpha_channel, dilate_alpha, erode_alpha};
 use super::surface::IntRect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,15 +31,15 @@ impl SelectionCombineMode {
     }
 }
 
-/// Arbitrary-shape pixel selection mask with precomputed outline edges for fast marching-ants rendering.
+/// Arbitrary-shape soft 8-bit pixel selection mask (0..=255) supporting Feather, Expand, Contract, Smooth, and Border!
 #[derive(Clone)]
 pub struct Selection {
     pub width: u32,
     pub height: u32,
-    /// `None` means no active selection (entire canvas is editable).
-    /// `Some(mask)` has length `width * height`, where >0 means selected.
+    /// `None` means no active selection (entire canvas is editable at alpha 255).
+    /// `Some(mask)` has length `width * height`, where 0..=255 is selection opacity/feather weight.
     pub mask: Option<Vec<u8>>,
-    /// Tight bounding box of selected pixels.
+    /// Tight bounding box of selected pixels (`mask > 0`).
     pub bounds: Option<IntRect>,
     /// Precomputed horizontal/vertical boundary edge segments in canvas pixel coords `((x0,y0),(x1,y1))`.
     pub outline_segments: Vec<((f32, f32), (f32, f32))>,
@@ -60,17 +61,23 @@ impl Selection {
         self.mask.is_some()
     }
 
+    /// Soft 8-bit selection weight (255 when no selection is active).
     #[inline]
-    pub fn contains(&self, x: u32, y: u32) -> bool {
+    pub fn alpha_at(&self, x: u32, y: u32) -> u8 {
         match &self.mask {
-            None => true,
+            None => 255,
             Some(m) => {
                 if x >= self.width || y >= self.height {
-                    return false;
+                    return 0;
                 }
-                m[(y as usize) * (self.width as usize) + (x as usize)] > 0
+                m[(y as usize) * (self.width as usize) + (x as usize)]
             }
         }
+    }
+
+    #[inline]
+    pub fn contains(&self, x: u32, y: u32) -> bool {
+        self.alpha_at(x, y) > 0
     }
 
     pub fn clear(&mut self) {
@@ -95,16 +102,84 @@ impl Selection {
         let len = (self.width as usize) * (self.height as usize);
         match &mut self.mask {
             None => {
-                // Inverting "nothing" selects all (Paint.NET behavior)
                 self.mask = Some(vec![255u8; len]);
             }
             Some(m) => {
                 for v in m.iter_mut() {
-                    *v = if *v > 0 { 0 } else { 255 };
+                    *v = 255 - *v;
                 }
             }
         }
         self.recompute_cache();
+    }
+
+    /// Feature #5: Feather selection edges smoothly with Gaussian blur.
+    pub fn feather(&mut self, radius: f32) {
+        if let Some(m) = &self.mask {
+            let next = blur_alpha_channel(m, self.width as usize, self.height as usize, radius);
+            self.mask = Some(next);
+            self.recompute_cache();
+        }
+    }
+
+    /// Feature #5: Expand (delta > 0) or Contract (delta < 0) the selection by `delta` pixels.
+    pub fn expand_or_contract(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(m) = &self.mask {
+            let next = if delta > 0 {
+                dilate_alpha(m, self.width as usize, self.height as usize, delta as u32)
+            } else {
+                erode_alpha(m, self.width as usize, self.height as usize, (-delta) as u32)
+            };
+            self.mask = Some(next);
+            self.recompute_cache();
+        }
+    }
+
+    /// Feature #5: Smooth jagged selection contours.
+    pub fn smooth(&mut self, radius: u32) {
+        if radius == 0 {
+            return;
+        }
+        if let Some(m) = &self.mask {
+            let blurred = blur_alpha_channel(m, self.width as usize, self.height as usize, radius as f32 * 1.5);
+            let next: Vec<u8> = blurred
+                .into_iter()
+                .map(|v| {
+                    // S-curve contrast around 128 keeps crisp anti-aliased edge while smoothing corners
+                    let f = ((v as f32 - 128.0) * 3.0 + 128.0).clamp(0.0, 255.0);
+                    f.round() as u8
+                })
+                .collect();
+            self.mask = Some(next);
+            self.recompute_cache();
+        }
+    }
+
+    /// Feature #5: Convert selection into a border ring of `width` pixels around its edge.
+    pub fn border(&mut self, width: u32) {
+        if width == 0 {
+            return;
+        }
+        if let Some(m) = &self.mask {
+            let half_out = width.div_ceil(2);
+            let half_in = width / 2;
+            let outer = dilate_alpha(m, self.width as usize, self.height as usize, half_out);
+            let inner = if half_in > 0 {
+                erode_alpha(m, self.width as usize, self.height as usize, half_in)
+            } else {
+                m.clone()
+            };
+            let next: Vec<u8> = outer
+                .iter()
+                .zip(inner.iter())
+                .map(|(&o, &i)| o.saturating_sub(i))
+                .collect();
+            self.mask = Some(next);
+            self.recompute_cache();
+        }
     }
 
     pub fn apply_mask(&mut self, new_mask: Vec<u8>, mode: SelectionCombineMode) {
@@ -125,9 +200,7 @@ impl Selection {
             SelectionCombineMode::Subtract => {
                 if let Some(cur) = &mut self.mask {
                     for (c, n) in cur.iter_mut().zip(new_mask.iter()) {
-                        if *n > 0 {
-                            *c = 0;
-                        }
+                        *c = c.saturating_sub(*n);
                     }
                 }
             }
@@ -143,8 +216,8 @@ impl Selection {
             SelectionCombineMode::Invert => {
                 if let Some(cur) = &mut self.mask {
                     for (c, n) in cur.iter_mut().zip(new_mask.iter()) {
-                        let ca = *c > 0;
-                        let na = *n > 0;
+                        let ca = *c > 127;
+                        let na = *n > 127;
                         *c = if ca ^ na { 255 } else { 0 };
                     }
                 } else {
@@ -236,7 +309,6 @@ impl Selection {
         self.apply_mask(mask, mode);
     }
 
-    /// Translate the selection mask by (dx, dy) integer pixels (used by Move Selection tool).
     pub fn translate(&mut self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -308,20 +380,18 @@ impl Selection {
             (max_y - min_y + 1) as i32,
         ));
 
-        // Build merged horizontal & vertical outline segments for super fast marching ants!
+        // Trace crisp marching ants contour at alpha >= 64 threshold (works cleanly for both hard & feathered selections!)
+        let thresh = 64u8;
+        let is_in = |x: usize, y: usize| mask[y * w + x] >= thresh;
         let mut segments = Vec::with_capacity(256);
 
-        // Horizontal top/bottom edges (merged along runs)
         for y in min_y..=max_y {
-            let row = y * w;
-            // Top edges
             let mut x = min_x;
             while x <= max_x {
-                let is_top = mask[row + x] > 0 && (y == 0 || mask[(y - 1) * w + x] == 0);
+                let is_top = is_in(x, y) && (y == 0 || !is_in(x, y - 1));
                 if is_top {
                     let start = x;
-                    while x <= max_x && mask[row + x] > 0 && (y == 0 || mask[(y - 1) * w + x] == 0)
-                    {
+                    while x <= max_x && is_in(x, y) && (y == 0 || !is_in(x, y - 1)) {
                         x += 1;
                     }
                     segments.push(((start as f32, y as f32), (x as f32, y as f32)));
@@ -329,16 +399,12 @@ impl Selection {
                     x += 1;
                 }
             }
-            // Bottom edges
             let mut x = min_x;
             while x <= max_x {
-                let is_bot = mask[row + x] > 0 && (y + 1 == h || mask[(y + 1) * w + x] == 0);
+                let is_bot = is_in(x, y) && (y + 1 == h || !is_in(x, y + 1));
                 if is_bot {
                     let start = x;
-                    while x <= max_x
-                        && mask[row + x] > 0
-                        && (y + 1 == h || mask[(y + 1) * w + x] == 0)
-                    {
+                    while x <= max_x && is_in(x, y) && (y + 1 == h || !is_in(x, y + 1)) {
                         x += 1;
                     }
                     segments.push(((start as f32, (y + 1) as f32), (x as f32, (y + 1) as f32)));
@@ -348,16 +414,13 @@ impl Selection {
             }
         }
 
-        // Vertical left/right edges (merged along runs)
         for x in min_x..=max_x {
-            // Left edges
             let mut y = min_y;
             while y <= max_y {
-                let is_left = mask[y * w + x] > 0 && (x == 0 || mask[y * w + (x - 1)] == 0);
+                let is_left = is_in(x, y) && (x == 0 || !is_in(x - 1, y));
                 if is_left {
                     let start = y;
-                    while y <= max_y && mask[y * w + x] > 0 && (x == 0 || mask[y * w + (x - 1)] == 0)
-                    {
+                    while y <= max_y && is_in(x, y) && (x == 0 || !is_in(x - 1, y)) {
                         y += 1;
                     }
                     segments.push(((x as f32, start as f32), (x as f32, y as f32)));
@@ -365,16 +428,12 @@ impl Selection {
                     y += 1;
                 }
             }
-            // Right edges
             let mut y = min_y;
             while y <= max_y {
-                let is_right = mask[y * w + x] > 0 && (x + 1 == w || mask[y * w + (x + 1)] == 0);
+                let is_right = is_in(x, y) && (x + 1 == w || !is_in(x + 1, y));
                 if is_right {
                     let start = y;
-                    while y <= max_y
-                        && mask[y * w + x] > 0
-                        && (x + 1 == w || mask[y * w + (x + 1)] == 0)
-                    {
+                    while y <= max_y && is_in(x, y) && (x + 1 == w || !is_in(x + 1, y)) {
                         y += 1;
                     }
                     segments.push((((x + 1) as f32, start as f32), ((x + 1) as f32, y as f32)));

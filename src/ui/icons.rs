@@ -212,6 +212,73 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, tool: ToolId, active: bool
             painter.rect_stroke(sq, 1.5, st, egui::StrokeKind::Middle);
             painter.circle_stroke(pos2(c.x + s * 0.28, c.y + s * 0.28), s * 0.52, st_acc);
         }
+        ToolId::HealingBrush => {
+            // Band-aid cross
+            let r1 = Rect::from_center_size(c, vec2(s * 1.8, s * 0.72));
+            painter.rect_stroke(r1, 3.0, st, egui::StrokeKind::Middle);
+            let inner = Rect::from_center_size(c, vec2(s * 0.65, s * 0.55));
+            painter.rect_filled(inner, 1.0, accent);
+        }
+        ToolId::ContentAwareRemove => {
+            // Sparkle vanish wand/circle
+            painter.circle_stroke(pos2(c.x - s * 0.15, c.y + s * 0.15), s * 0.58, st);
+            let sp = pos2(c.x + s * 0.48, c.y - s * 0.45);
+            painter.line_segment([pos2(sp.x - s * 0.35, sp.y), pos2(sp.x + s * 0.35, sp.y)], st_acc);
+            painter.line_segment([pos2(sp.x, sp.y - s * 0.35), pos2(sp.x, sp.y + s * 0.35)], st_acc);
+        }
+        ToolId::Smudge => {
+            // Wavy smear strokes
+            for off in [-0.38f32, 0.0, 0.38] {
+                let y = c.y + off * s;
+                let pts = vec![
+                    pos2(c.x - s * 0.75, y + s * 0.18),
+                    pos2(c.x - s * 0.2, y - s * 0.22),
+                    pos2(c.x + s * 0.25, y + s * 0.2),
+                    pos2(c.x + s * 0.75, y - s * 0.14),
+                ];
+                painter.add(Shape::line(pts, if off == 0.0 { st_acc } else { st_thin }));
+            }
+        }
+        ToolId::Liquify => {
+            // Spiral warp icon
+            let pts: Vec<Pos2> = (0..18)
+                .map(|i| {
+                    let t = i as f32 / 17.0;
+                    let a = t * 3.4 * PI;
+                    let rr = t * s * 0.85;
+                    pos2(c.x + a.cos() * rr, c.y + a.sin() * rr)
+                })
+                .collect();
+            painter.add(Shape::line(pts, st_acc));
+        }
+        ToolId::DodgeBurn => {
+            // Half-lit contrast sun/moon
+            painter.circle_stroke(c, s * 0.62, st);
+            painter.circle_filled(pos2(c.x - s * 0.18, c.y), s * 0.32, accent);
+        }
+        ToolId::BlurSharpen => {
+            // Teardrop water/blur droplet
+            let pts = vec![
+                pos2(c.x, c.y - s * 0.8),
+                pos2(c.x + s * 0.55, c.y + s * 0.15),
+                pos2(c.x, c.y + s * 0.78),
+                pos2(c.x - s * 0.55, c.y + s * 0.15),
+            ];
+            painter.add(Shape::closed_line(pts, st_acc));
+        }
+        ToolId::PerspectiveWarp => {
+            // 4-corner perspective trapezoid with corner dots
+            let pts = vec![
+                pos2(c.x - s * 0.5, c.y - s * 0.65),
+                pos2(c.x + s * 0.72, c.y - s * 0.4),
+                pos2(c.x + s * 0.82, c.y + s * 0.68),
+                pos2(c.x - s * 0.82, c.y + s * 0.5),
+            ];
+            painter.add(Shape::closed_line(pts.clone(), st));
+            for p in pts {
+                painter.circle_filled(p, 2.2, accent);
+            }
+        }
     }
 }
 

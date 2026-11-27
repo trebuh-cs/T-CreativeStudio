@@ -1,4 +1,5 @@
 pub mod adjustments;
+pub mod bg_remove;
 pub mod filters;
 
 use crate::engine::{ColorRgba, Selection, Surface};
@@ -130,6 +131,10 @@ pub enum EffectConfig {
         cell_size: u32,
         line_width: u32,
     },
+    RemoveBackground {
+        tolerance: f32,     // 2..75
+        edge_softness: f32, // 0..6
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +187,7 @@ impl EffectConfig {
             Self::PencilSketch { .. } => "Pencil Sketch",
             Self::Clouds { .. } => "Clouds",
             Self::GridLines { .. } => "Grid / Checkerboard",
+            Self::RemoveBackground { .. } => "Remove Background (Smart Cutout)",
         }
     }
 
@@ -272,6 +278,10 @@ impl EffectConfig {
                 cell_size,
                 line_width,
             } => filters::grid_lines(src, selection, primary, *cell_size, *line_width),
+            Self::RemoveBackground {
+                tolerance,
+                edge_softness,
+            } => bg_remove::remove_background(src, *tolerance, *edge_softness),
         }
     }
 }

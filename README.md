@@ -1,35 +1,35 @@
-# PaintIt (TPX)
+# PaintIt v0.2.0 (TPX)
 
-A **super-fast, native Windows Paint.NET clone** written in Rust, featuring the **TPX** phoenix logo, multi-threaded pixel processing, GPU-accelerated canvas rendering, and a clean modular architecture built for adding extra features later.
+A **super-fast, native Windows Paint.NET clone & sketching studio** written in Rust, branded with the **TPX** phoenix logo, featuring multi-threaded pixel processing, GPU-accelerated canvas rendering, smooth micro-animations, and 26+ sketching/painting/erasing brushes.
 
 ## Highlights
 
-- **Blazing Fast Native Performance**: Compiled Rust binary with `rayon` multi-threaded compositing and filters, dirty-rectangle partial recompositing for lag-free brush strokes, and GPU-accelerated viewport rendering.
-- **Classic Paint.NET Workspace & UX**:
-  - Multi-document **thumbnail tab strip**
-  - Dockable/toggleable **Tools (F5)**, **History (F6)**, **Layers (F7)**, and **Colors (F8)** panels
-  - Interactive **HSV Color Wheel** with expandable **More >>** RGB/Hex editor and 32-color Paint.NET + TPX palette
-  - Pixel Grid (at ≥ 400% zoom), Rulers with live cursor tracking, animated Marching Ants selection outlines, and TPX Obsidian Dark / Light themes
-- **Complete Toolset (19 Tools)**:
-  - Rectangle Select, Lasso Select, Ellipse Select, Magic Wand (Contiguous & Global, Tolerance, Replace/Add/Subtract/Intersect/XOR)
-  - Move Selected Pixels (move, scale handles, rotate), Move Selection
-  - Paintbrush, Eraser, Pencil (1px), Clone Stamp, Recolor, Paint Bucket, Color Picker
-  - Gradient (Linear, Reflected, Diamond, Radial, Conical; Color & Transparency modes)
-  - Shapes (Rectangle, Rounded Rect, Ellipse, Triangle, Diamond, Pentagon, Hexagon, 5-Point Star, Arrow)
-  - Line / Cubic Bézier Curve (4 interactive nubs, dash styles, start/end arrows)
-  - Text Tool with real installed **Windows system fonts**, Bold/Italic/Underline, alignment
-  - Zoom & Pan (`Space + Drag` or Middle-Mouse anywhere)
-- **Full Layer System**:
-  - All **14 Paint.NET Blend Modes** (Normal, Multiply, Additive, Color Burn, Color Dodge, Reflect, Glow, Overlay, Difference, Negation, Lighten, Darken, Screen, XOR)
-  - Per-layer opacity, visibility, live thumbnails, Add / Delete / Duplicate / Merge Down / Reorder / Flatten / Import Layer
-- **Live-Preview Adjustments & Effects**:
-  - **Adjustments**: Auto-Level, Black & White, Brightness/Contrast, Curves (interactive spline graph), Hue/Saturation/Lightness, Invert Colors, Levels (with live luminance histogram), Posterize, Sepia, Temperature/Tint
-  - **Effects**: Blurs (Gaussian, Box, Motion, Radial, Zoom), Noise (Add Noise, Median), Photo (Sharpen, Glow, Vignette), Stylize (Edge Detect, Emboss, Outline), Distort (Pixelate, Bulge/Pinch, Twist, Frosted Glass), Artistic (Oil Painting, Pencil Sketch), Render (Clouds, Grid)
-- **Native File I/O & System Clipboard**:
-  - Open & Save **PNG, JPEG (with quality dialog), WebP, BMP, TIFF, GIF, TGA, ICO**
-  - Native **`.pit` (PaintIt)** zlib-compressed multi-layer project format preserving all layers, names, opacities, and blend modes
-  - Native Windows Clipboard Copy / Copy Merged / Cut / Paste / Paste into New Layer / Paste into New Image
-  - Drag-and-drop image opening & command-line file opening (`PaintIt.exe image.png`)
+- **Blazing Fast Native Performance**: Compiled Rust binary with `rayon` multi-threaded compositing and filters, dirty-rectangle partial recompositing, 2-triangle GPU-tiled checkerboard, and smooth animated zoom/pan that sleeps at 0% CPU when idle.
+- **26+ Unique Pens, Pencils, Brushes & Erasers (`F9` Brush Library)**:
+  - **Pencils (5)**: HB Graphite, 2B Sketch, 6B Charcoal Stick, Mechanical 0.5mm, Colored Wax Pencil
+  - **Pens & Ink (6)**: Fineliner, Fountain Pen, Calligraphy Chisel Nib (adjustable angle), Manga G-Pen, Felt-Tip Marker, Highlighter
+  - **Brushes & Painting (9)**: Soft Airbrush, Hard Round, Flat Oil Bristle, Watercolor Wet Wash, Gouache Matte, Dry Bristle Brush, Spray Paint / Stipple, Artistic Splatter, Pastel Chalk
+  - **Special (2 + Custom)**: Neon Glow Pen, Pixel Dither Brush, plus **Custom PNG Brush Tip Loader**
+  - **Erasers (4)**: Hard Vinyl, Soft Kneaded, Sketch Grain, and **Smart Background Eraser**
+  - **Sketching Ergonomics**: Live Stroke Stabilizer (smoothing), Velocity Taper / Pressure Dynamics, and **Mirror / Quad / Radial Mandala Symmetry** (3–12 axes)
+- **Pro Layer System (`F7`)**:
+  - Prominent **Layer Opacity Slider (0%–100%)** + **35% Trace Reference Dim** toggle for tracing/sketching over reference layers
+  - **Non-Destructive Layer Masks** (paint Black to hide, White to reveal) & **Clipping Masks**
+  - **Non-Destructive Layer Styles (`fx`)**: Drop Shadow, Outer Glow, Stroke, Bevel & Emboss with live preview
+  - **Editable Smart Text & Shape Layers** (double-click to edit font/wording/shape anytime, or Rasterize)
+  - **Layer Groups / Folders** & **Drag-and-Drop Layer Reordering**
+  - All **14 Paint.NET Blend Modes**
+- **Pro Retouching, Selection & Transform Tools (26 Total Tools)**:
+  - **Healing Brush** & **Content-Aware Object Removal / Inpainting**
+  - **Smudge**, **Liquify** (Push / Bloat / Pinch / Twirl), **Dodge & Burn**, **Local Blur / Sharpen Brush**
+  - **4-Corner Perspective / Free-Distort Homography Transform** (`V`)
+  - **Selection Refinement**: Soft 8-bit Feather, Expand/Contract, Smooth, and Border Ring
+  - **One-Click Smart Background Removal** (plus interactive tolerance/softness cutout dialog)
+  - **Draggable Ruler Guides**, Smart Snapping to Center/Edges/Guides, and 6-way Layer Alignment
+- **Live Split-Screen Before/After Preview** in every Adjustment & Effect dialog (drag the divider directly on the canvas!)
+- **Modern Formats & Smart Export**:
+  - Open **PNG, JPEG, WebP, BMP, TIFF, GIF, TGA, ICO, SVG (vector rasterization), PSD (Photoshop multi-layer), and `.pit` (PaintIt native multi-layer v2 preserving masks, styles, groups, and smart layers)**
+  - **Smart Export Dialog** with live file-size estimate (`KB`/`MB`), scale multiplier (`0.5x–3x`), and format comparison
 
 ## Building & Running
 
@@ -40,10 +40,6 @@ cargo run --release
 # Or launch the compiled standalone executable directly
 .\target\release\PaintIt.exe
 
-# Run all unit tests + 1080p performance benchmark
+# Run all automated unit, integration, and 1080p benchmark tests
 cargo test --release -- --nocapture
 ```
-
-## Architecture & Extending PaintIt
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for a guide on adding new tools, effects, blend modes, and future plugins cleanly.

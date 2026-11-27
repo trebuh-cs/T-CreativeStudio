@@ -2,18 +2,69 @@ pub mod pit_format;
 
 use std::borrow::Cow;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{ColorRgba, Document, Surface};
+use crate::engine::{BlendMode, ColorRgba, Compositor, Document, Layer, ResampleMethod, Surface};
 
 pub enum LoadedDocument {
     Flat(Surface),
-    Layered(u32, u32, Vec<crate::engine::Layer>),
+    Layered(u32, u32, Vec<Layer>),
 }
 
-/// Load any supported image format (PNG, JPEG, WebP, BMP, TIFF, GIF, TGA, ICO) or native `.pit` layered project.
+/// Feature #13: Export format options for the Smart Export dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Png,
+    Jpeg,
+    WebP,
+    Bmp,
+    Tiff,
+    Ico,
+    Pit,
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 7] = [
+        Self::Png,
+        Self::Jpeg,
+        Self::WebP,
+        Self::Bmp,
+        Self::Tiff,
+        Self::Ico,
+        Self::Pit,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG (Lossless, Transparency)",
+            Self::Jpeg => "JPEG (Small Photos)",
+            Self::WebP => "WebP (Modern Web)",
+            Self::Bmp => "BMP (Uncompressed)",
+            Self::Tiff => "TIFF (Print / Archive)",
+            Self::Ico => "ICO (Windows Icon)",
+            Self::Pit => "PaintIt Project (.pit, All Layers)",
+        }
+    }
+
+    pub const fn ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::WebP => "webp",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
+            Self::Ico => "ico",
+            Self::Pit => "pit",
+        }
+    }
+}
+
+/// Load any supported image format (PNG, JPEG, WebP, BMP, TIFF, GIF, TGA, ICO),
+/// vector **SVG** (rendered crisp at native or target size via `resvg`),
+/// Photoshop **PSD** (all layers preserved via `psd` crate!), or native **`.pit`** layered project.
 pub fn load_file(path: &Path) -> Result<LoadedDocument, String> {
     let ext = path
         .extension()
@@ -21,14 +72,188 @@ pub fn load_file(path: &Path) -> Result<LoadedDocument, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if ext == "pit" {
-        let (w, h, layers) = pit_format::load_pit(path)?;
-        return Ok(LoadedDocument::Layered(w, h, layers));
+    match ext.as_str() {
+        "pit" => {
+            let (w, h, layers) = pit_format::load_pit(path)?;
+            Ok(LoadedDocument::Layered(w, h, layers))
+        }
+        "svg" => load_svg(path, None),
+        "psd" => load_psd(path),
+        _ => {
+            let img = image::open(path).map_err(|e| format!("Failed to open image: {e}"))?;
+            Ok(LoadedDocument::Flat(Surface::from_rgba_image(img.to_rgba8())))
+        }
+    }
+}
+
+/// Feature #13: Crisp SVG vector rasterization via `resvg` (with optional target max dimension).
+pub fn load_svg(path: &Path, target_max_dim: Option<u32>) -> Result<LoadedDocument, String> {
+    let data = fs::read(path).map_err(|e| format!("Failed to read SVG: {e}"))?;
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(&data, &opt)
+        .map_err(|e| format!("Failed to parse SVG: {e}"))?;
+    let sz = tree.size();
+    let base_w = sz.width().max(1.0);
+    let base_h = sz.height().max(1.0);
+    let scale = if let Some(max_d) = target_max_dim {
+        max_d as f32 / base_w.max(base_h)
+    } else {
+        // Default to crisp at least 1024px if tiny SVG, or native if already large
+        let max_side = base_w.max(base_h);
+        if max_side < 512.0 {
+            1024.0 / max_side
+        } else {
+            1.0
+        }
+    };
+    let w = (base_w * scale).round().clamp(1.0, 8192.0) as u32;
+    let h = (base_h * scale).round().clamp(1.0, 8192.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)
+        .ok_or_else(|| "Failed to allocate SVG pixmap".to_string())?;
+    let transform = resvg::tiny_skia::Transform::from_scale(
+        w as f32 / base_w,
+        h as f32 / base_h,
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // tiny_skia stores premultiplied RGBA — unpremultiply cleanly into straight RGBA8
+    let mut raw = pixmap.take();
+    for px in raw.chunks_exact_mut(4) {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = a as f32 / 255.0;
+            px[0] = (px[0] as f32 / af).round().clamp(0.0, 255.0) as u8;
+            px[1] = (px[1] as f32 / af).round().clamp(0.0, 255.0) as u8;
+            px[2] = (px[2] as f32 / af).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(LoadedDocument::Flat(Surface::from_rgba_vec(w, h, raw)))
+}
+
+/// Feature #13: Multi-layer Photoshop `.psd` import preserving layers, names, opacity, and visibility!
+pub fn load_psd(path: &Path) -> Result<LoadedDocument, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read PSD: {e}"))?;
+    let psd = psd::Psd::from_bytes(&bytes).map_err(|e| format!("Failed to parse PSD: {e:?}"))?;
+    let w = psd.width();
+    let h = psd.height();
+
+    if psd.layers().is_empty() {
+        let rgba = psd.rgba();
+        return Ok(LoadedDocument::Flat(Surface::from_rgba_vec(w, h, rgba)));
     }
 
-    let img = image::open(path).map_err(|e| format!("Failed to open image: {e}"))?;
-    let rgba = img.to_rgba8();
-    Ok(LoadedDocument::Flat(Surface::from_rgba_image(rgba)))
+    let mut layers = Vec::with_capacity(psd.layers().len());
+    for pl in psd.layers() {
+        let rgba = pl.rgba();
+        if rgba.len() == (w as usize) * (h as usize) * 4 {
+            let mut layer = Layer::from_surface(pl.name(), Surface::from_rgba_vec(w, h, rgba));
+            layer.visible = pl.visible();
+            layer.opacity = pl.opacity();
+            layer.blend_mode = match format!("{:?}", pl.blend_mode()).as_str() {
+                "Multiply" => BlendMode::Multiply,
+                "Screen" => BlendMode::Screen,
+                "Overlay" => BlendMode::Overlay,
+                "Darken" => BlendMode::Darken,
+                "Lighten" => BlendMode::Lighten,
+                "ColorDodge" => BlendMode::ColorDodge,
+                "ColorBurn" => BlendMode::ColorBurn,
+                "Difference" => BlendMode::Difference,
+                "LinearDodge" => BlendMode::Additive,
+                _ => BlendMode::Normal,
+            };
+            layers.push(layer);
+        }
+    }
+
+    if layers.is_empty() {
+        let rgba = psd.rgba();
+        Ok(LoadedDocument::Flat(Surface::from_rgba_vec(w, h, rgba)))
+    } else {
+        Ok(LoadedDocument::Layered(w, h, layers))
+    }
+}
+
+/// Encode a flattened surface to bytes in memory (used for both Smart Export file-size preview & saving!).
+pub fn encode_surface_to_bytes(
+    surf: &Surface,
+    format: ExportFormat,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>, String> {
+    let rgba = surf.to_rgba_image();
+    let mut buf = Cursor::new(Vec::new());
+    match format {
+        ExportFormat::Png => {
+            rgba.write_to(&mut buf, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+        }
+        ExportFormat::Jpeg => {
+            let mut rgb = image::RgbImage::new(surf.width, surf.height);
+            for (x, y, px) in rgba.enumerate_pixels() {
+                let a = px[3] as u32;
+                let inv = 255 - a;
+                let r = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+                let g = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+                let b = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut buf,
+                jpeg_quality.clamp(10, 100),
+            );
+            enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+        }
+        ExportFormat::WebP => {
+            rgba.write_to(&mut buf, image::ImageFormat::WebP)
+                .map_err(|e| e.to_string())?;
+        }
+        ExportFormat::Bmp => {
+            rgba.write_to(&mut buf, image::ImageFormat::Bmp)
+                .map_err(|e| e.to_string())?;
+        }
+        ExportFormat::Tiff => {
+            rgba.write_to(&mut buf, image::ImageFormat::Tiff)
+                .map_err(|e| e.to_string())?;
+        }
+        ExportFormat::Ico => {
+            let resized = if surf.width > 256 || surf.height > 256 {
+                image::imageops::resize(&rgba, 256, 256, image::imageops::FilterType::Lanczos3)
+            } else {
+                rgba
+            };
+            resized
+                .write_to(&mut buf, image::ImageFormat::Ico)
+                .map_err(|e| e.to_string())?;
+        }
+        ExportFormat::Pit => {
+            return Err("Use save_pit for .pit format".to_string());
+        }
+    }
+    Ok(buf.into_inner())
+}
+
+/// Export a document with optional scale multiplier (`0.5x`, `1x`, `2x`, etc.) and format.
+pub fn export_document(
+    doc: &Document,
+    path: &Path,
+    format: ExportFormat,
+    jpeg_quality: u8,
+    scale: f32,
+) -> Result<usize, String> {
+    if format == ExportFormat::Pit {
+        pit_format::save_pit(path, doc.width, doc.height, &doc.layers)?;
+        let len = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+        return Ok(len);
+    }
+    let mut flat = Compositor::flatten(&doc.layers, doc.width, doc.height);
+    if (scale - 1.0).abs() > 0.01 {
+        let nw = ((flat.width as f32 * scale).round() as u32).clamp(1, 16384);
+        let nh = ((flat.height as f32 * scale).round() as u32).clamp(1, 16384);
+        flat = flat.resize(nw, nh, ResampleMethod::Lanczos3);
+    }
+    let bytes = encode_surface_to_bytes(&flat, format, jpeg_quality)?;
+    fs::write(path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.len())
 }
 
 /// Save a document to `.pit` (multi-layer) or standard flattened image formats.
@@ -43,41 +268,21 @@ pub fn save_document(doc: &Document, path: &Path, jpeg_quality: u8) -> Result<()
         return pit_format::save_pit(path, doc.width, doc.height, &doc.layers);
     }
 
-    let flat = crate::engine::Compositor::flatten(&doc.layers, doc.width, doc.height);
-    let rgba = flat.to_rgba_image();
-
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            // Composite transparent pixels over white for JPEG
-            let mut rgb = image::RgbImage::new(doc.width, doc.height);
-            for (x, y, px) in rgba.enumerate_pixels() {
-                let a = px[3] as u32;
-                let inv = 255 - a;
-                let r = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
-                let g = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
-                let b = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
-                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
-            }
-            let file = fs::File::create(path).map_err(|e| e.to_string())?;
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                file,
-                jpeg_quality.clamp(10, 100),
-            );
-            enc.encode_image(&rgb).map_err(|e| e.to_string())
+    let format = match ext.as_str() {
+        "jpg" | "jpeg" => ExportFormat::Jpeg,
+        "webp" => ExportFormat::WebP,
+        "bmp" => ExportFormat::Bmp,
+        "tif" | "tiff" => ExportFormat::Tiff,
+        "ico" => ExportFormat::Ico,
+        "png" => ExportFormat::Png,
+        _ => {
+            let flat = Compositor::flatten(&doc.layers, doc.width, doc.height);
+            return flat.to_rgba_image().save(path).map_err(|e| e.to_string());
         }
-        "ico" => {
-            let resized = if doc.width > 256 || doc.height > 256 {
-                image::imageops::resize(&rgba, 256, 256, image::imageops::FilterType::Lanczos3)
-            } else {
-                rgba
-            };
-            resized.save(path).map_err(|e| e.to_string())
-        }
-        _ => rgba.save(path).map_err(|e| e.to_string()),
-    }
+    };
+    export_document(doc, path, format, jpeg_quality, 1.0).map(|_| ())
 }
 
-/// Copy a Surface to the native OS clipboard (Windows CF_DIB / image clipboard).
 pub fn copy_surface_to_clipboard(surface: &Surface) -> Result<(), String> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
@@ -91,7 +296,6 @@ pub fn copy_surface_to_clipboard(surface: &Surface) -> Result<(), String> {
         .map_err(|e| format!("Failed to copy image to clipboard: {e}"))
 }
 
-/// Paste an image from the native OS clipboard into a Surface.
 pub fn paste_surface_from_clipboard() -> Result<Surface, String> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
@@ -105,36 +309,45 @@ pub fn paste_surface_from_clipboard() -> Result<Surface, String> {
     ))
 }
 
-/// Native Windows Open File dialog.
 pub fn pick_open_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Open Image — PaintIt")
+        .set_title("Open Image / Project — PaintIt")
         .add_filter(
-            "All Supported Images",
-            &["pit", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "tga", "ico"],
+            "All Supported Formats",
+            &[
+                "pit", "psd", "svg", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif",
+                "tga", "ico",
+            ],
         )
         .add_filter("PaintIt Project (*.pit)", &["pit"])
+        .add_filter("Photoshop (*.psd)", &["psd"])
+        .add_filter("SVG Vector (*.svg)", &["svg"])
         .add_filter("PNG (*.png)", &["png"])
         .add_filter("JPEG (*.jpg;*.jpeg)", &["jpg", "jpeg"])
         .add_filter("WebP (*.webp)", &["webp"])
-        .add_filter("BMP (*.bmp)", &["bmp"])
         .pick_file()
 }
 
-/// Native Windows Save File dialog.
 pub fn pick_save_file(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Save Image As — PaintIt")
         .set_file_name(default_name)
         .add_filter("PNG (*.png)", &["png"])
         .add_filter("PaintIt Layered Project (*.pit)", &["pit"])
-        .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])
+        .add_filter("JPEG (*.jpg;*.jpeg)", &["jpg", "jpeg"])
         .add_filter("WebP (*.webp)", &["webp"])
         .add_filter("BMP (*.bmp)", &["bmp"])
-        .add_filter("TIFF (*.tiff)", &["tiff", "tif"])
+        .add_filter("TIFF (*.tiff;*.tif)", &["tiff", "tif"])
         .add_filter("TGA (*.tga)", &["tga"])
         .add_filter("ICO (*.ico)", &["ico"])
         .save_file()
+}
+
+pub fn pick_brush_tip_png() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Load Custom Brush Tip Image — PaintIt")
+        .add_filter("Images (*.png;*.jpg;*.bmp)", &["png", "jpg", "jpeg", "bmp"])
+        .pick_file()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

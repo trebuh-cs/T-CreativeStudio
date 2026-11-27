@@ -4,11 +4,13 @@ use crate::engine::{ColorRgba, IntRect, Selection, Surface};
 pub struct BrushParams {
     pub radius: f32,
     pub hardness: f32, // 0.0 .. 1.0
+    #[allow(dead_code)]
     pub antialiasing: bool,
     pub alpha_blending: bool,
 }
 
 /// Stamp a single circular brush dab into `surface` honoring `selection`, returning the dirty rect.
+#[allow(dead_code)]
 pub fn stamp_brush_dab(
     surface: &mut Surface,
     selection: &Selection,
@@ -95,6 +97,7 @@ pub fn stamp_brush_dab(
 }
 
 /// Interpolated continuous brush/eraser stroke from `p0` to `p1` (prevents gaps during fast drags).
+#[allow(dead_code)]
 pub fn stroke_brush_segment(
     surface: &mut Surface,
     selection: &Selection,

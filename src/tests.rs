@@ -185,6 +185,7 @@ fn test_tools_brush_fill_gradient_shapes_curve_text() {
                 stroke_width: 3.0,
                 corner_radius: 10.0,
                 antialiasing: true,
+                editing_layer_idx: None,
             },
         );
         assert!(s.data.iter().skip(3).step_by(4).any(|&a| a > 0), "Shape {:?} rendered empty", kind);
@@ -381,4 +382,185 @@ fn test_1080p_multilayer_performance_benchmark() {
         "[PaintIt 1080p Benchmark] 3-Layer Composite: {:.2} ms | Brush+DirtyComp: {:.2} ms | GaussianBlur(r=8): {:.2} ms",
         full_comp_ms, brush_ms, blur_ms
     );
+}
+
+#[test]
+fn test_all_26_brushes_symmetry_and_custom_tip() {
+    use crate::tools::brushes::{self, BrushPreset, CustomBrushTip, StrokeContext, SymmetryMode};
+
+    let sel = Selection::new(128, 128);
+    let tip_surf = Surface::filled(16, 16, ColorRgba::BLACK);
+    let custom_tip = CustomBrushTip::from_surface("Square".to_string(), &tip_surf);
+
+    for &preset in BrushPreset::ALL.iter().chain(std::iter::once(&BrushPreset::CustomTip)) {
+        let mut layer = if preset.is_eraser() {
+            crate::engine::Layer::new_filled("Bg", 128, 128, ColorRgba::from_rgb(40, 180, 120))
+        } else {
+            crate::engine::Layer::new("Draw", 128, 128)
+        };
+        let sctx = StrokeContext {
+            preset,
+            radius: 8.0,
+            hardness: 0.7,
+            opacity: 1.0,
+            antialiasing: true,
+            alpha_blending: true,
+            angle_deg: 45.0,
+            pressure: 0.85,
+            symmetry: SymmetryMode::Quad,
+            radial_axes: 6,
+            smart_erase_target: Some([40, 180, 120, 255]),
+            smart_erase_tolerance: 25.0,
+            custom_tip: Some(&custom_tip),
+        };
+        let dirty = brushes::stroke_layer_segment(
+            &mut layer,
+            &sel,
+            [20.0, 20.0],
+            [50.0, 45.0],
+            ColorRgba::TPX_EMERALD,
+            sctx,
+        );
+        assert!(!dirty.is_empty(), "Brush {:?} produced empty dirty rect", preset);
+        let prev = brushes::render_brush_preview(preset, true, Some(&custom_tip));
+        assert_eq!((prev.width, prev.height), (96, 24));
+    }
+}
+
+#[test]
+fn test_masks_clipping_styles_groups_smart_layers_and_pit_v2() {
+    use crate::engine::{AlignKind, FloatingOverlay, LayerStyle, ShapeLayerData, TextLayerData};
+
+    let mut doc = Document::new_blank("StudioTest", 160, 120, ColorRgba::WHITE);
+    doc.add_group();
+    doc.add_text_layer(TextLayerData {
+        text: "TPX".to_string(),
+        pos: [20.0, 20.0],
+        color: ColorRgba::TPX_EMERALD,
+        font_family: "Segoe UI".to_string(),
+        font_size: 36.0,
+        bold: true,
+        italic: false,
+        underline: false,
+        align: TextAlign::Left,
+        antialiasing: true,
+    });
+    doc.add_shape_layer(ShapeLayerData {
+        rect: [40.0, 30.0, 120.0, 90.0],
+        kind: ShapeKind::Star5,
+        draw_mode: ShapeDrawMode::FilledWithOutline,
+        stroke_color: ColorRgba::BLACK,
+        fill_color: ColorRgba::TPX_MINT,
+        stroke_width: 3.0,
+        corner_radius: 8.0,
+        antialiasing: true,
+    });
+
+    let mut style = LayerStyle::default();
+    style.drop_shadow.enabled = true;
+    style.outer_glow.enabled = true;
+    style.stroke.enabled = true;
+    style.bevel.enabled = true;
+    doc.active_layer_mut().style = style;
+    doc.active_layer_mut().mark_style_modified();
+    doc.active_layer_mut().add_mask(true);
+    doc.active_layer_mut().clipped = true;
+    doc.align_active_layer(AlignKind::CenterH);
+    doc.mark_dirty_all();
+    doc.update_composite();
+
+    let inv = adjustments::invert_colors(&doc.active_layer_ref().surface, &Selection::new(160, 120));
+    doc.set_overlay(Some(FloatingOverlay {
+        target_layer_index: doc.active_layer,
+        replace_layer: true,
+        surface: inv,
+        split_x: Some(80.0),
+    }));
+    doc.update_composite();
+    doc.set_overlay(None);
+
+    let pit_path = std::env::temp_dir().join("paintit_v2_test.pit");
+    io::save_document(&doc, &pit_path, 92).expect("save v2 pit");
+    match io::load_file(&pit_path).expect("load v2 pit") {
+        LoadedDocument::Layered(w, h, layers) => {
+            assert_eq!((w, h), (160, 120));
+            assert_eq!(layers.len(), doc.layers.len());
+            assert!(layers.last().unwrap().style.is_active());
+            assert!(layers.last().unwrap().mask.is_some());
+            assert!(layers.last().unwrap().clipped);
+        }
+        _ => panic!("Expected layered .pit v2"),
+    }
+    let _ = std::fs::remove_file(&pit_path);
+}
+
+#[test]
+fn test_retouch_inpaint_perspective_bg_remove_selection_refine_and_svg() {
+    use crate::effects::bg_remove;
+    use crate::tools::{retouch, transform::PerspectiveTransform, LiquifyMode};
+
+    let mut sel = Selection::new(100, 100);
+    sel.select_rect(IntRect::new(25, 25, 50, 50), SelectionCombineMode::Replace);
+    sel.expand_or_contract(4);
+    sel.expand_or_contract(-2);
+    sel.smooth(2);
+    sel.border(6);
+    sel.feather(3.0);
+    assert!(sel.is_active());
+
+    let mut surf = Surface::filled(96, 96, ColorRgba::from_rgb(120, 160, 200));
+    for y in 40..56 {
+        for x in 40..56 {
+            surf.set_pixel(x, y, [255, 20, 20, 255]);
+        }
+    }
+    let full = Selection::new(96, 96);
+    let _ = retouch::smudge_segment(&mut surf, &full, [10.0, 10.0], [30.0, 30.0], 8.0, 0.6);
+    let _ = retouch::liquify_dab(&mut surf, &full, [20.0, 20.0], [28.0, 24.0], 14.0, 0.7, LiquifyMode::Push);
+    let _ = retouch::liquify_dab(&mut surf, &full, [20.0, 20.0], [20.0, 20.0], 14.0, 0.7, LiquifyMode::Bloat);
+    let _ = retouch::dodge_burn_segment(&mut surf, &full, [10.0, 80.0], [30.0, 80.0], 8.0, 0.6, false);
+    let _ = retouch::blur_sharpen_segment(&mut surf, &full, [10.0, 70.0], [30.0, 70.0], 8.0, 0.6, false);
+    let snap = surf.clone();
+    let _ = retouch::healing_brush_segment(&mut surf, &snap, &full, [44.0, 44.0], [50.0, 50.0], [-25.0, -25.0], 8.0);
+
+    let mut mask = vec![0u8; 96 * 96];
+    for y in 40..56 {
+        for x in 40..56 {
+            mask[y * 96 + x] = 255;
+        }
+    }
+    let dirty = retouch::content_aware_inpaint(&mut surf, &mask);
+    assert!(!dirty.is_empty());
+    assert!(surf.get_pixel(48, 48)[2] > 140);
+
+    let src_box = Surface::filled(40, 40, ColorRgba::TPX_EMERALD);
+    let mut pt = PerspectiveTransform::from_rect(src_box, IntRect::new(20, 20, 40, 40), surf.clone(), 0);
+    pt.corners[0] = [28.0, 15.0];
+    pt.corners[1] = [65.0, 22.0];
+    let mut dst = Surface::new(96, 96);
+    pt.render_into(&mut dst);
+    assert!(dst.data.iter().skip(3).step_by(4).any(|&a| a > 0));
+
+    let mut fg_test = Surface::filled(80, 80, ColorRgba::WHITE);
+    for y in 20..60 {
+        for x in 20..60 {
+            fg_test.set_pixel(x, y, [10, 220, 90, 255]);
+        }
+    }
+    let cutout = bg_remove::remove_background(&fg_test, 15.0, 1.0);
+    assert_eq!(cutout.get_pixel(2, 2)[3], 0);
+    assert_eq!(cutout.get_pixel(40, 40)[3], 255);
+
+    let svg_path = std::path::Path::new("TPX Logo/NoBGSVG.svg");
+    if svg_path.exists() {
+        match io::load_file(svg_path).expect("load TPX SVG") {
+            LoadedDocument::Flat(s) => {
+                assert!(s.width >= 512 && s.height >= 512);
+                let png_bytes = io::encode_surface_to_bytes(&s, io::ExportFormat::Png, 90).unwrap();
+                let jpg_bytes = io::encode_surface_to_bytes(&s, io::ExportFormat::Jpeg, 85).unwrap();
+                assert!(!png_bytes.is_empty() && !jpg_bytes.is_empty());
+            }
+            _ => panic!("Expected flat rasterized SVG"),
+        }
+    }
 }

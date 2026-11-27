@@ -1,6 +1,6 @@
 [package]
 name = "paintit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "PaintIt — A super-fast native Paint.NET clone powered by TPX"
 authors = ["Tristan (TPX)"]
@@ -25,6 +25,8 @@ flate2 = "1.0"
 directories = "5.0"
 log = "0.4"
 env_logger = "0.11"
+psd = "0.3"
+resvg = "0.44"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

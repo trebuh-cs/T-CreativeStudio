@@ -17,9 +17,17 @@ fn blend_with_selection(orig: &Surface, filtered: Surface, selection: &Selection
             let f_row = &filtered.data[y * w * 4..(y + 1) * w * 4];
             let m_row = &mask[y * w..(y + 1) * w];
             for x in 0..w {
-                if m_row[x] > 0 {
+                let s = m_row[x];
+                if s == 255 {
                     let i = x * 4;
                     row[i..i + 4].copy_from_slice(&f_row[i..i + 4]);
+                } else if s > 0 {
+                    let i = x * 4;
+                    let t = s as f32 / 255.0;
+                    let inv = 1.0 - t;
+                    for c in 0..4 {
+                        row[i + c] = (row[i + c] as f32 * inv + f_row[i + c] as f32 * t).round() as u8;
+                    }
                 }
             }
         });
