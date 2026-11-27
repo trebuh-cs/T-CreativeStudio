@@ -115,9 +115,9 @@ pub fn load_pit(path: &Path) -> Result<(u32, u32, Vec<Layer>), String> {
 
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)
-        .map_err(|_| "Not a valid PaintIt (.pit) file".to_string())?;
+        .map_err(|_| "Not a valid T-CreativeStudio (.tcs / .pit) file".to_string())?;
     if &magic != PIT_MAGIC {
-        return Err("Unrecognized PaintIt file magic header".to_string());
+        return Err("Unrecognized T-CreativeStudio project file header".to_string());
     }
 
     let mut len_buf = [0u8; 4];

@@ -4,8 +4,9 @@ use crate::app::{AppAction, PaintItApp};
 use crate::effects::{CurveChannel, DitherMode, EffectConfig};
 use crate::engine::{AlignKind, ColorRgba, SelectionCombineMode};
 use crate::tools::{
-    text::system_fonts, BrushPreset, DashStyle, FloodMode, GradientKind, GradientMode,
-    LiquifyMode, PickerSampleMode, ShapeDrawMode, ShapeKind, SymmetryMode, TextAlign, ToolId,
+    text::system_fonts, BooleanOp, BrushPreset, DashStyle, FloodMode, GradientKind, GradientMode,
+    LiquifyMode, LogoShapeKind, PickerSampleMode, ShapeDrawMode, ShapeKind, SymmetryMode,
+    TextAlign, ToolId, VectorEditMode,
 };
 
 use super::{TPX_EMERALD, TPX_MINT};
@@ -29,7 +30,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             ui.image((tex.id(), vec2(20.0, 20.0)));
         }
         ui.label(
-            RichText::new("PaintIt")
+            RichText::new("T-CreativeStudio")
                 .strong()
                 .size(14.0)
                 .color(if app.config.dark_mode {
@@ -46,7 +47,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::OpenNewDialog);
                 ui.close_menu();
             }
-            if ui.button("Open (PNG/JPG/WebP/PSD/SVG/PIT)...   (Ctrl+O)").clicked() {
+            if ui.button("Open (PNG/JPG/WebP/PSD/SVG/TCS/PIT)...   (Ctrl+O)").clicked() {
                 actions.push(AppAction::OpenFileDialog);
                 ui.close_menu();
             }
@@ -75,6 +76,10 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             }
             if ui.button("Smart Export (Live Size Preview)...").clicked() {
                 actions.push(AppAction::OpenExportDialog);
+                ui.close_menu();
+            }
+            if ui.button("Export SVG Vector Logo (.svg)...").clicked() {
+                actions.push(AppAction::ExportSvgVector);
                 ui.close_menu();
             }
             if ui.button("Timelapse Player & GIF Export...").clicked() {
@@ -820,6 +825,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             ui.separator();
             ui.checkbox(&mut app.show_navigator_panel, "Navigator & Reference Window   (F10)");
             ui.checkbox(&mut app.show_timeline_panel, "Animation Timeline Studio   (F11)");
+            ui.checkbox(&mut app.show_vector_logo_panel, "SVG Logo Studio Inspector   (F12)");
             if ui.button("Alternate History Timelines Tree...").clicked() {
                 actions.push(AppAction::OpenHistoryGraph);
                 ui.close_menu();
@@ -832,7 +838,7 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
 
         // HELP
         ui.menu_button("Help", |ui| {
-            if ui.button("About PaintIt (TPX)...").clicked() {
+            if ui.button("About T-CreativeStudio (TPX)...").clicked() {
                 app.show_about_dialog = true;
                 ui.close_menu();
             }
@@ -842,6 +848,9 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
             let tl_open = app.show_timeline_panel;
             ui.toggle_value(&mut app.show_timeline_panel, RichText::new("Anim").color(if tl_open { TPX_EMERALD } else { ui.visuals().text_color() }))
                 .on_hover_text("Toggle Animation Timeline Studio (F11)");
+            let logo_open = app.show_vector_logo_panel;
+            ui.toggle_value(&mut app.show_vector_logo_panel, RichText::new("SVG Logo").color(if logo_open { TPX_MINT } else { ui.visuals().text_color() }))
+                .on_hover_text("Toggle SVG Logo Studio Inspector (F12)");
             ui.toggle_value(&mut app.show_navigator_panel, "Ref/Nav")
                 .on_hover_text("Toggle Navigator Minimap & Reference Window (F10)");
             ui.toggle_value(&mut app.show_brushes_panel, "Brushes")
@@ -1279,6 +1288,38 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                         mw.reset_grid(g);
                         actions.push(AppAction::RefreshInteractiveOverlay);
                     }
+                }
+            }
+            ToolId::VectorLogo => {
+                ComboBox::from_id_salt("bar_logo_kind")
+                    .width(126.0)
+                    .selected_text(app.tool_settings.logo_shape_kind.name())
+                    .show_ui(ui, |ui| {
+                        for k in LogoShapeKind::ALL {
+                            ui.selectable_value(&mut app.tool_settings.logo_shape_kind, k, k.name());
+                        }
+                    });
+                if ui.small_button(RichText::new("+ Add").color(TPX_EMERALD)).clicked() {
+                    actions.push(AppAction::AddVectorLogoShape(app.tool_settings.logo_shape_kind));
+                }
+                ui.separator();
+                for m in VectorEditMode::ALL {
+                    ui.selectable_value(&mut app.tool_settings.vector_edit_mode, m, m.name());
+                }
+                ui.separator();
+                ComboBox::from_id_salt("bar_logo_bool")
+                    .width(106.0)
+                    .selected_text(app.tool_settings.logo_boolean_op.name())
+                    .show_ui(ui, |ui| {
+                        for op in BooleanOp::ALL {
+                            ui.selectable_value(&mut app.tool_settings.logo_boolean_op, op, op.name());
+                        }
+                    });
+                if ui.small_button("Inspector (F12)").clicked() {
+                    app.show_vector_logo_panel = !app.show_vector_logo_panel;
+                }
+                if ui.small_button(RichText::new("Export .SVG").strong().color(TPX_EMERALD)).clicked() {
+                    actions.push(AppAction::ExportSvgVector);
                 }
             }
             ToolId::Text => {

@@ -120,8 +120,8 @@ fn main() {
         if dest_ico.exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(dest_ico.to_str().unwrap());
-            res.set("ProductName", "PaintIt");
-            res.set("FileDescription", "PaintIt — Fast Image Editor (TPX)");
+            res.set("ProductName", "T-CreativeStudio");
+            res.set("FileDescription", "T-CreativeStudio — Fast Image, SVG Logo & Animation Studio (TPX)");
             res.set("CompanyName", "TPX");
             if let Err(e) = res.compile() {
                 println!("cargo:warning=Failed to embed Windows icon resource: {e}");

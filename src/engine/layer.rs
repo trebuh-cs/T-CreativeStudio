@@ -47,6 +47,8 @@ pub enum LayerKind {
     Raster,
     Text(TextLayerData),
     Shape(ShapeLayerData),
+    /// Live SVG Vector Logo Layer with dynamic Boolean interactions & Spline-Bendable deformable shapes!
+    Vector(crate::tools::VectorLayerData),
     /// Feature #6: Non-Destructive Adjustment Layer continuously re-grading layers below!
     Adjustment(crate::effects::EffectConfig),
     Group {
@@ -137,6 +139,18 @@ impl Layer {
         l
     }
 
+    pub fn new_vector_layer(
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        data: crate::tools::VectorLayerData,
+    ) -> Self {
+        let mut l = Self::new(name, width, height);
+        l.kind = LayerKind::Vector(data);
+        l.rerender_smart();
+        l
+    }
+
     pub fn new_adjustment_layer(
         width: u32,
         height: u32,
@@ -156,10 +170,17 @@ impl Layer {
         matches!(self.kind, LayerKind::Adjustment(_))
     }
 
+    pub fn is_vector(&self) -> bool {
+        matches!(self.kind, LayerKind::Vector(_))
+    }
+
     pub fn is_smart(&self) -> bool {
         matches!(
             self.kind,
-            LayerKind::Text(_) | LayerKind::Shape(_) | LayerKind::Adjustment(_)
+            LayerKind::Text(_)
+                | LayerKind::Shape(_)
+                | LayerKind::Vector(_)
+                | LayerKind::Adjustment(_)
         )
     }
 
@@ -168,6 +189,7 @@ impl Layer {
             LayerKind::Raster => "",
             LayerKind::Text(_) => "T",
             LayerKind::Shape(_) => "S",
+            LayerKind::Vector(_) => "SVG",
             LayerKind::Adjustment(_) => "ADJ",
             LayerKind::Group { .. } => "GRP",
         }
@@ -211,6 +233,10 @@ impl Layer {
                     editing_layer_idx: None,
                 };
                 crate::tools::shapes::render_shape(&mut self.surface, &full_sel, &ish);
+                self.mark_modified();
+            }
+            LayerKind::Vector(vdata) => {
+                crate::tools::vector_logo::render_vector_layer(&mut self.surface, &vdata);
                 self.mark_modified();
             }
             _ => {}

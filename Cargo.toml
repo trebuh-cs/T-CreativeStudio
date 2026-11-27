@@ -1,13 +1,13 @@
 [package]
-name = "paintit"
-version = "0.3.0"
+name = "t-creative-studio"
+version = "0.4.0"
 edition = "2021"
-description = "PaintIt — A super-fast native Paint.NET clone powered by TPX"
+description = "T-CreativeStudio — A super-fast native Painting, SVG Logo & Animation Studio powered by TPX"
 authors = ["Tristan (TPX)"]
 build = "build.rs"
 
 [[bin]]
-name = "PaintIt"
+name = "T-CreativeStudio"
 path = "src/main.rs"
 
 [dependencies]

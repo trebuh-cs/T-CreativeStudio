@@ -5,6 +5,7 @@ pub mod icons;
 pub mod menu_bar;
 pub mod panels;
 pub mod timeline;
+pub mod vector_panel;
 
 use egui::{Color32, ColorImage, Context, Painter, Rect, TextureHandle, TextureOptions, Visuals};
 

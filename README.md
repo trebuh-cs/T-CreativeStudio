@@ -1,40 +1,31 @@
-# PaintIt v0.3.0 (TPX)
+# T-CreativeStudio v0.4.0 (TPX)
 
-A **super-fast, native Windows Paint.NET clone, sketching studio & frame-by-frame animation suite** written in Rust, branded with the **TPX** phoenix logo, featuring multi-threaded pixel processing, GPU-accelerated canvas rendering, smooth micro-animations, Git-style Alternate History branching, and 28 creative tools.
+A **super-fast, native Windows Creative Studio** for **Painting & Sketching, SVG Logo Design, Photo Editing & Frame-by-Frame Animation** written in Rust and branded with the **TPX** phoenix logo — powered by multi-threaded `rayon` rendering, GPU-accelerated canvas display, Git-style Alternate History branching, and 29 tools.
 
-## What's New in v0.3.0
+## What's New in v0.4.0
 
-- **Alternate History ("Version Control for Drawing")**:
-  - Undoing `>= 5` consecutive `Ctrl+Z` steps (configurable) and making a new edit **automatically forks a new Alternate Timeline** instead of destroying your redo history!
-  - Click **`Timelines...`** in the History panel to open the pop-out **Alternate History Graph Window** with colored multi-branch commit rails, live commit snapshot preview thumbnails, branch renaming, manual forking (`+Fork`), branch deletion, and instant jumping to ANY node on ANY timeline.
-  - Built-in **Tree Settings** tab to configure `max_tree_length` (default `120`), `max_branches` (default `12`), `min_undo_for_branch` (default `5`), `max_branch_age_mins` (default `180`), and `max_total_nodes` (default `350`).
-- **Full Frame-by-Frame Animation Studio (`F11`)**:
-  - Dockable bottom **Animation Timeline** with true multi-layer frames, live filmstrip thumbnails, Play/Pause, Loop / Ping-Pong / Once playback modes, `1–60 FPS`, per-frame hold duration overrides (`ms`), Add / Duplicate / Delete / Move / Reverse frames.
-  - Customizable **Onion Skinning** (1–3 previous & next ghost frames, adjustable opacity, Blue/Coral tint vs natural colors).
-  - Export directly to **Animated GIF**, **Game Sprite Sheet PNG** (configurable columns & padding), and **Numbered PNG Sequences**.
-- **14 Stylized & Retro Pro Effects (`Effects -> Stylize & Retro`, `Photo`, `Distort`)**:
-  - Chromatic Aberration (radial/linear), Glitch / VHS RGB Split, Comic Halftone Screen, CRT Scanlines & Barrel Curvature, Retro Dithering (Bayer 4×4 & Floyd-Steinberg), Duotone Colorizer, Pixel Sort Glitch, Kuwahara Painterly, Voronoi Stained Glass, ASCII / Matrix Block Art, Kaleidoscope Mirror, Wave / Water Ripple, Cinematic Bloom & Anamorphic Lens Streaks, and Vintage 35mm Film Look — all multi-threaded with live Split-Screen Before/After preview!
-- **Non-Destructive Adjustment Layers (`Layers -> Add Adjustment Layer` or `+Adj`)**:
-  - Live Brightness/Contrast, Hue/Saturation, Curves, Levels, Color Balance, Shadows/Highlights, Selective Color, Gradient Map, B&W, Invert, and Sepia layers with opacity, blend modes, masks, clipping, `.pit` roundtrip persistence, and double-click re-editing.
-- **Pro Color Grading & Color Theory**:
-  - **Color Harmony Wheel** (`Complementary`, `Analogous`, `Triadic`, `Split-Comp`, `Tetradic` live dots & clickable swatches), **Dominant Image Palette Extractor**, **Color Balance** (Shadows/Midtones/Highlights), **Shadows & Highlights Recovery**, **Selective Color**, and **Gradient Map**.
-- **Vector Pen (`A`) & Smooth Mesh Warp (`Shift+D`)**:
-  - Multi-node Cubic Bézier **Vector Pen** with draggable tangent handles — stroke with ANY of the 26+ PaintIt brushes, fill with anti-aliasing, or convert to a selection.
-  - Interactive **3×3 / 4×4 Catmull-Rom Mesh Warp** lattice for smooth organic bending and warping.
-- **Color Range Selection, Quick Mask Mode (`Shift+Q`), Navigator & Reference Window (`F10`), Seamless 3×3 Tile Mode & Timelapse Speedpaint Player**:
-  - Paint selections directly with any brush in **Quick Mask** ruby-red overlay mode, or select soft color ranges by fuzziness.
-  - Floating **Navigator Minimap** (draggable viewport rect) & **External Reference Image Viewer** (zoom/pan/flip + direct eyedropper color sampling).
-  - **Seamless 3×3 Wrap-Around Tile Mode** for effortless game textures & repeating patterns.
-  - Background **Timelapse Recorder**, scrubbable Player, and Speedpaint GIF Exporter.
-- **Ultra-Fast Smooth Line/Curve Tool (`O`)**:
-  - Re-engineered with tight segment-AABB coverage rendering (sub-millisecond at 1080p!) and **Paint.NET Smooth Spline** mode (curve passes directly through all 4 nubs) + Cubic Bézier toggle.
+- **Renamed to `T-CreativeStudio`**: Branded throughout the executable, window title, dialogs, menus, `.tcs` project format (with 100% backwards compatibility for `.pit` files!), and migrated settings.
+- **Smart Main-Monitor Startup & Last-Monitor Memory**:
+  - Launches centered on your OS **Main / Primary Monitor** on first run (never stuck on a side laptop screen!), and remembers the exact monitor, window position, size, and maximized state you last used — automatically falling back to the Main Monitor if an external monitor is unplugged.
+- **SVG Logo Studio (`Y` / `F12` Inspector / `SVG Logo` pill)**:
+  - **Dynamic Live Boolean Shape Interactions**: Stack shapes (`Rectangle`, `Rounded Rect`, `Ellipse`, `Triangle`, `Diamond`, `Pentagon`, `Hexagon`, `5-Point Star`, `Bendable Arrow`, `Ring`, `Shield`, `Heart`) and set any shape to **`Normal`**, **`Union (+)`**, **`Subtract (-)`**, **`Intersect (&)`**, or **`Exclude (XOR)`** — watch overlapping shapes carve, merge, and intersect live at 144 FPS as you drag!
+  - **Freely Bendable Shapes (Spline Spine Mode)**: Bend **any** shape (Arrows, Rectangles, Stars, Triangles, Shields, etc.) smoothly along an interactive multi-point spline! Drag spine points, click anywhere on the spine to add bend points, right-click to remove points, and adjust **Bend Sharpness** (`0% Smooth` <-> `100% Sharp Corner`)!
+  - **Freeform Node Editing & Exact Math Controls**: Convert any shape to editable contour vertices (drag, click edge to add, right-click to delete, double-click to toggle Sharp <-> Smooth), plus exact `X / Y / W / H / Rotation / Skew X / Skew Y / Corner Radius`.
+  - **True Vector `.svg` Export** (`File -> Export SVG Vector Logo (.svg)...` & Smart Export): Exports crisp, infinitely scalable `.svg` files preserving spline bends, custom nodes, text, and Boolean cutouts!
+- **Animation Studio Overhaul (`F11` / `Anim` pill)**:
+  - **Bulletproof Onion Skinning**: Fixed onion skinning over opaque backgrounds! Ghosts now render cleanly **On Top** (or Behind for sprites) with automatic **Skip BG** detection (automatically excludes opaque bottom background layers, Base Image plates, and solid backdrops) and a cached ghost overlay for smooth 144 FPS drawing.
+  - **Base Image Plates for New Frames**: Set your current frame or active layer as a **Base Image** (`Base Image` menu) and click **`+ Base`** to create new animation frames pre-loaded with your Base Image + a fresh transparent Ink layer on top (or **`+ Blank`** for an empty transparent frame).
+  - **Full Geometry & Alternate History Sync**: Resize, Canvas Size, Crop, Flip, and Rotate transform **all** animation frames & Base Image consistently, and every frame add/dup/delete/reorder/edit is unified with Alternate History!
+- **100 MB+ Configurable Alternate History ("Version Control for Drawing & Animation")**:
+  - `Arc`-deduplicated compressed timeline snapshots so unchanged layers and non-active animation frames consume **zero** duplicate RAM!
+  - Generous raised defaults: **100 MB** per-project memory budget (configurable `10–2048 MB` with a live Memory Meter bar!), **500** undo depth, **32** alternate timelines, **24-hour** branch age, and **2000** nodes.
 
 ## Core Studio Highlights
 
 - **26+ Unique Pens, Pencils, Brushes & Erasers (`F9`)**: Graphite, Charcoal, Mechanical, Wax, Fineliner, Fountain, Calligraphy Chisel, Manga G-Pen, Copic Marker, Highlighter, Airbrush, Oil Bristle, Watercolor, Gouache, Dry Brush, Spray, Splatter, Chalk, Neon Glow, Pixel Dither, 4 Erasers, Custom PNG Tip, Stabilizer, Velocity Taper & Mirror/Quad/Radial Mandala Symmetry.
-- **Pro Layers (`F7`)**: Opacity slider + 35% Trace toggle, Layer Masks, Clipping Masks, Layer Styles (`fx`: Drop Shadow, Outer Glow, Stroke, Bevel), Editable Smart Text & Shape Layers, Groups, Drag-and-Drop Reorder, 14 Blend Modes.
-- **Pro Retouching**: Healing Brush, Content-Aware Remove/Inpaint, Smudge, Liquify, Dodge/Burn, Blur/Sharpen, 4-Corner Perspective Transform, One-Click Background Removal, Ruler Guides & Smart Snapping.
-- **Modern Formats**: PNG, JPEG, WebP, BMP, TIFF, GIF, TGA, ICO, SVG, PSD (multi-layer), and `.pit` v2 lossless layered projects.
+- **14 Stylized & Retro Pro Effects + Pro Color Grading**: Chromatic Aberration, Glitch/VHS, Comic Halftone, CRT Scanlines, Bayer/Floyd-Steinberg Dithering, Duotone, Pixel Sort, Kuwahara Painterly, Stained Glass, ASCII/Matrix, Kaleidoscope, Wave Ripple, Cinematic Bloom, Vintage 35mm Film, Color Balance, Shadows/Highlights, Selective Color, Gradient Map, Color Harmony Wheel & Palette Extractor.
+- **Pro Layers (`F7`)**: Non-Destructive Adjustment Layers (`+Adj`), SVG Vector Logo Layers (`SVG`), Layer Masks, Clipping Masks, Layer Styles (`fx`), Editable Text & Shape Layers, Groups, Drag-and-Drop Reorder, 14 Blend Modes, 35% Trace toggle.
+- **Pro Retouching & Workflow**: Healing Brush, Content-Aware Remove/Inpaint, Smudge, Liquify, Dodge/Burn, Blur/Sharpen, Vector Pen (`A`), 3×3/4×4 Mesh Warp (`Shift+D`), 4-Corner Perspective (`V`), Color Range, Quick Mask (`Shift+Q`), Seamless 3×3 Tile Mode, Navigator/Reference Window (`F10`), and Timelapse Speedpaint Player.
 
 ## Building & Running
 
@@ -43,8 +34,8 @@ A **super-fast, native Windows Paint.NET clone, sketching studio & frame-by-fram
 cargo run --release
 
 # Or launch the compiled standalone executable directly
-.\target\release\PaintIt.exe
+.\target\release\T-CreativeStudio.exe
 
-# Run all 15 automated unit, integration, and 1080p benchmark tests
+# Run all automated unit, integration, SVG roundtrip & 1080p benchmark tests
 cargo test --release -- --nocapture
 ```

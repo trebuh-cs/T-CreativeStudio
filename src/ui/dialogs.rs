@@ -181,7 +181,7 @@ fn render_new_image_dialog(ctx: &egui::Context, app: &mut PaintItApp, actions: &
     let mut create = false;
     let mut cancel = false;
 
-    Window::new("New Image — PaintIt")
+    Window::new("New Image — T-CreativeStudio")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -692,6 +692,9 @@ fn render_export_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
             if dlg.format == ExportFormat::Pit {
                 let raw_est = (doc.width as usize * doc.height as usize * 4 * doc.layers.len()) / 4;
                 dlg.estimated_bytes = Some(raw_est);
+            } else if dlg.format == ExportFormat::Svg {
+                let svg = crate::tools::vector_logo::export_layers_to_svg(doc.width, doc.height, &doc.layers);
+                dlg.estimated_bytes = Some(svg.len());
             } else {
                 let mut flat = Compositor::flatten(&doc.layers, doc.width, doc.height);
                 if (dlg.scale - 1.0).abs() > 0.01 {
@@ -707,7 +710,7 @@ fn render_export_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         dlg.dirty_estimate = false;
     }
 
-    Window::new("Smart Export — PaintIt")
+    Window::new("Smart Export — T-CreativeStudio")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -777,7 +780,7 @@ fn render_export_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         let stem = doc_title.split('.').next().unwrap_or("Export");
         let default_name = format!("{}.{}", stem, dlg.format.ext());
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Export Image — PaintIt")
+            .set_title("Export Image — T-CreativeStudio")
             .set_file_name(&default_name)
             .add_filter(dlg.format.name(), &[dlg.format.ext()])
             .save_file()
@@ -1565,7 +1568,7 @@ fn render_timelapse_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
     if do_export_gif {
         let default_name = app
             .active_doc()
-            .map(|d| format!("{}_timelapse.gif", d.title.split('.').next().unwrap_or("PaintIt")))
+            .map(|d| format!("{}_timelapse.gif", d.title.split('.').next().unwrap_or("T-CreativeStudio")))
             .unwrap_or_else(|| "timelapse.gif".to_string());
         if let Some(path) = io::pick_save_gif(&default_name) {
             let res = app.active_doc().map(|d| d.timelapse.export_gif(&path, fps_export));
@@ -1627,7 +1630,7 @@ fn render_spritesheet_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
 
     if do_export {
         let default_name = format!("{}_spritesheet.png", title.split('.').next().unwrap_or("sprite"));
-        if let Some(path) = io::pick_save_png(&default_name, "Export Sprite Sheet PNG — PaintIt") {
+        if let Some(path) = io::pick_save_png(&default_name, "Export Sprite Sheet PNG — T-CreativeStudio") {
             let res = app.active_doc().map(|d| {
                 d.animation
                     .export_spritesheet(&path, d.width, d.height, dlg.columns, dlg.padding)
@@ -1651,7 +1654,7 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         return;
     }
     let mut open = true;
-    Window::new("About PaintIt")
+    Window::new("About T-CreativeStudio")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -1662,18 +1665,18 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
                     ui.image((tex.id(), vec2(106.0, 106.0)));
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("PaintIt v0.3.0").size(22.0).strong().color(TPX_EMERALD));
-                ui.label(RichText::new("Powered by TPX · Native Rust Studio & Animation Engine").color(TPX_MINT));
+                ui.label(RichText::new("T-CreativeStudio v0.4.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("Powered by TPX · Native Rust Painting, SVG Logo & Animation Suite").color(TPX_MINT));
                 ui.add_space(6.0);
-                ui.label("Animation Studio (Multi-Layer Frames, Onion Skinning, GIF & Sprite Sheets)");
-                ui.label("Alternate History (Git-Style Branching Undo Tree & Timeline Graph)");
-                ui.label("26+ Brushes · Vector Pen · 3x3/4x4 Mesh Warp · Seamless 3x3 Tile Mode");
-                ui.label("Non-Destructive Adjustment Layers · 14 Stylized Pro Effects · Timelapse");
+                ui.label("SVG Logo Studio (Dynamic Booleans: Union/Sub/Int/XOR, Spline Bend & .SVG Export)");
+                ui.label("Animation Studio (Multi-Layer Frames, Base Image Plates, Onion Skin, GIF & Sprite Sheets)");
+                ui.label("Alternate History (Git-Style 100MB+ Branching Undo Tree & Animation Sync)");
+                ui.label("26+ Brushes · Vector Pen · 3x3/4x4 Mesh Warp · Adjustment Layers · 14 Stylized Pro Effects");
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("Key Shortcuts").strong());
-                ui.label("B: Brush · E: Eraser · A: Vector Pen · D: Mesh Warp · V: Perspective");
-                ui.label("Shift+Q: Quick Mask · F10: Navigator/Ref · F11: Animation Studio");
+                ui.label("Y: SVG Logo Studio · A: Vector Pen · B: Brush · E: Eraser · Shift+D: Mesh Warp · V: Perspective");
+                ui.label("Shift+Q: Quick Mask · F10: Navigator/Ref · F11: Animation Studio · F12: SVG Logo Inspector");
                 ui.label("F5-F9: Tools/History/Layers/Colors/Brushes · [ / ]: Size");
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {

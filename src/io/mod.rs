@@ -14,12 +14,13 @@ pub enum LoadedDocument {
     Layered(u32, u32, Vec<Layer>),
 }
 
-/// Feature #13: Export format options for the Smart Export dialog.
+/// Export format options for the Smart Export dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Png,
     Jpeg,
     WebP,
+    Svg,
     Bmp,
     Tiff,
     Ico,
@@ -27,10 +28,11 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Png,
         Self::Jpeg,
         Self::WebP,
+        Self::Svg,
         Self::Bmp,
         Self::Tiff,
         Self::Ico,
@@ -42,10 +44,11 @@ impl ExportFormat {
             Self::Png => "PNG (Lossless, Transparency)",
             Self::Jpeg => "JPEG (Small Photos)",
             Self::WebP => "WebP (Modern Web)",
+            Self::Svg => "SVG (Scalable Vector Logo)",
             Self::Bmp => "BMP (Uncompressed)",
             Self::Tiff => "TIFF (Print / Archive)",
             Self::Ico => "ICO (Windows Icon)",
-            Self::Pit => "PaintIt Project (.pit, All Layers)",
+            Self::Pit => "T-CreativeStudio Project (.tcs / .pit)",
         }
     }
 
@@ -54,10 +57,11 @@ impl ExportFormat {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::WebP => "webp",
+            Self::Svg => "svg",
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
             Self::Ico => "ico",
-            Self::Pit => "pit",
+            Self::Pit => "tcs",
         }
     }
 }
@@ -73,7 +77,7 @@ pub fn load_file(path: &Path) -> Result<LoadedDocument, String> {
         .to_ascii_lowercase();
 
     match ext.as_str() {
-        "pit" => {
+        "pit" | "tcs" => {
             let (w, h, layers) = pit_format::load_pit(path)?;
             Ok(LoadedDocument::Layered(w, h, layers))
         }
@@ -225,8 +229,8 @@ pub fn encode_surface_to_bytes(
                 .write_to(&mut buf, image::ImageFormat::Ico)
                 .map_err(|e| e.to_string())?;
         }
-        ExportFormat::Pit => {
-            return Err("Use save_pit for .pit format".to_string());
+        ExportFormat::Pit | ExportFormat::Svg => {
+            return Err("Use export_document for vector/project formats".to_string());
         }
     }
     Ok(buf.into_inner())
@@ -244,6 +248,11 @@ pub fn export_document(
         pit_format::save_pit(path, doc.width, doc.height, &doc.layers)?;
         let len = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
         return Ok(len);
+    }
+    if format == ExportFormat::Svg {
+        let svg = crate::tools::vector_logo::export_layers_to_svg(doc.width, doc.height, &doc.layers);
+        fs::write(path, svg.as_bytes()).map_err(|e| e.to_string())?;
+        return Ok(svg.len());
     }
     let mut flat = Compositor::flatten(&doc.layers, doc.width, doc.height);
     if (scale - 1.0).abs() > 0.01 {
@@ -264,8 +273,12 @@ pub fn save_document(doc: &Document, path: &Path, jpeg_quality: u8) -> Result<()
         .unwrap_or("png")
         .to_ascii_lowercase();
 
-    if ext == "pit" {
+    if ext == "pit" || ext == "tcs" {
         return pit_format::save_pit(path, doc.width, doc.height, &doc.layers);
+    }
+    if ext == "svg" {
+        let svg = crate::tools::vector_logo::export_layers_to_svg(doc.width, doc.height, &doc.layers);
+        return fs::write(path, svg.as_bytes()).map_err(|e| e.to_string());
     }
 
     let format = match ext.as_str() {
@@ -311,15 +324,15 @@ pub fn paste_surface_from_clipboard() -> Result<Surface, String> {
 
 pub fn pick_open_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Open Image / Project — PaintIt")
+        .set_title("Open Image / Project — T-CreativeStudio")
         .add_filter(
             "All Supported Formats",
             &[
-                "pit", "psd", "svg", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif",
-                "tga", "ico",
+                "tcs", "pit", "psd", "svg", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
+                "gif", "tga", "ico",
             ],
         )
-        .add_filter("PaintIt Project (*.pit)", &["pit"])
+        .add_filter("T-CreativeStudio Project (*.tcs;*.pit)", &["tcs", "pit"])
         .add_filter("Photoshop (*.psd)", &["psd"])
         .add_filter("SVG Vector (*.svg)", &["svg"])
         .add_filter("PNG (*.png)", &["png"])
@@ -330,10 +343,12 @@ pub fn pick_open_file() -> Option<PathBuf> {
 
 pub fn pick_save_file(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Save Image As — PaintIt")
+        .set_title("Save Image / Project As — T-CreativeStudio")
         .set_file_name(default_name)
         .add_filter("PNG (*.png)", &["png"])
-        .add_filter("PaintIt Layered Project (*.pit)", &["pit"])
+        .add_filter("T-CreativeStudio Layered Project (*.tcs)", &["tcs"])
+        .add_filter("SVG Vector Logo (*.svg)", &["svg"])
+        .add_filter("Legacy Layered Project (*.pit)", &["pit"])
         .add_filter("JPEG (*.jpg;*.jpeg)", &["jpg", "jpeg"])
         .add_filter("WebP (*.webp)", &["webp"])
         .add_filter("BMP (*.bmp)", &["bmp"])
@@ -343,23 +358,31 @@ pub fn pick_save_file(default_name: &str) -> Option<PathBuf> {
         .save_file()
 }
 
+pub fn pick_save_svg(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export SVG Vector Logo — T-CreativeStudio")
+        .set_file_name(default_name)
+        .add_filter("SVG Vector (*.svg)", &["svg"])
+        .save_file()
+}
+
 pub fn pick_brush_tip_png() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Load Custom Brush Tip Image — PaintIt")
+        .set_title("Load Custom Brush Tip Image — T-CreativeStudio")
         .add_filter("Images (*.png;*.jpg;*.bmp)", &["png", "jpg", "jpeg", "bmp"])
         .pick_file()
 }
 
 pub fn pick_reference_image() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Load Reference Image — PaintIt")
+        .set_title("Load Reference Image — T-CreativeStudio")
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
         .pick_file()
 }
 
 pub fn pick_save_gif(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Export Animated GIF — PaintIt")
+        .set_title("Export Animated GIF — T-CreativeStudio")
         .set_file_name(default_name)
         .add_filter("Animated GIF (*.gif)", &["gif"])
         .save_file()
@@ -386,6 +409,14 @@ pub struct AppConfig {
     pub palette: Vec<ColorRgba>,
     #[serde(default)]
     pub history_settings: crate::engine::HistorySettings,
+    /// Saved window outer position (logical points) so T-CreativeStudio reopens on your last monitor!
+    #[serde(default)]
+    pub window_pos: Option<[f32; 2]>,
+    /// Saved window inner size (logical points).
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 impl Default for AppConfig {
@@ -397,23 +428,41 @@ impl Default for AppConfig {
             recent_files: Vec::new(),
             palette: crate::engine::color::default_palette(),
             history_settings: crate::engine::HistorySettings::default(),
+            window_pos: None,
+            window_size: None,
+            window_maximized: false,
         }
     }
 }
 
 impl AppConfig {
     fn config_path() -> Option<PathBuf> {
+        let dirs = directories::ProjectDirs::from("com", "TPX", "T-CreativeStudio")?;
+        Some(dirs.config_dir().join("config.json"))
+    }
+
+    fn legacy_config_path() -> Option<PathBuf> {
         let dirs = directories::ProjectDirs::from("com", "TPX", "PaintIt")?;
         Some(dirs.config_dir().join("config.json"))
     }
 
     pub fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
-        if let Ok(text) = fs::read_to_string(path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
-                return cfg;
+        if let Some(path) = Self::config_path() {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+                    return cfg;
+                }
+            }
+        }
+        // Gracefully migrate settings/palette from legacy PaintIt config on first run!
+        if let Some(old_path) = Self::legacy_config_path() {
+            if let Ok(text) = fs::read_to_string(&old_path) {
+                if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                    // Reset window_pos on migration so first launch opens cleanly centered on the Main Monitor!
+                    cfg.window_pos = None;
+                    cfg.save();
+                    return cfg;
+                }
             }
         }
         Self::default()
@@ -437,4 +486,86 @@ impl AppConfig {
         self.recent_files.truncate(12);
         self.save();
     }
+}
+
+/// Compute initial window `(position, size, maximized)`:
+/// - If a previous position was saved and still lies on a connected monitor, restores that exact monitor & spot.
+/// - Otherwise (first launch, or monitor disconnected), centers cleanly on the OS **Main / Primary Monitor**!
+pub fn resolve_initial_window_rect(cfg: &AppConfig) -> ([f32; 2], [f32; 2], bool) {
+    let default_size = cfg
+        .window_size
+        .map(|s| [s[0].clamp(900.0, 4096.0), s[1].clamp(600.0, 2400.0)])
+        .unwrap_or([1440.0, 900.0]);
+
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinRect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct WinPoint {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut WinRect, fWinIni: u32) -> i32;
+            fn MonitorFromPoint(pt: WinPoint, dwFlags: u32) -> isize;
+            fn GetDC(hwnd: isize) -> isize;
+            fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
+        }
+
+        const SPI_GETWORKAREA: u32 = 0x0030;
+        const MONITOR_DEFAULTTONULL: u32 = 0;
+        const LOGPIXELSX: i32 = 88;
+
+        let scale = unsafe {
+            let hdc = GetDC(0);
+            let dpi = if hdc != 0 {
+                let d = GetDeviceCaps(hdc, LOGPIXELSX);
+                ReleaseDC(0, hdc);
+                d
+            } else {
+                96
+            };
+            (dpi as f32 / 96.0).clamp(1.0, 4.0)
+        };
+
+        // Check saved position against all connected monitors
+        if let Some(pos) = cfg.window_pos {
+            let cx_phys = ((pos[0] + default_size[0] * 0.5) * scale).round() as i32;
+            let cy_phys = ((pos[1] + 40.0) * scale).round() as i32;
+            let hmon = unsafe { MonitorFromPoint(WinPoint { x: cx_phys, y: cy_phys }, MONITOR_DEFAULTTONULL) };
+            if hmon != 0 {
+                return (pos, default_size, cfg.window_maximized);
+            }
+        }
+
+        // First launch or disconnected monitor: center on OS Primary / Main Monitor work area!
+        let mut wr = WinRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wr, 0) };
+        if ok != 0 {
+            let work_x = wr.left as f32 / scale;
+            let work_y = wr.top as f32 / scale;
+            let work_w = ((wr.right - wr.left) as f32 / scale).max(960.0);
+            let work_h = ((wr.bottom - wr.top) as f32 / scale).max(640.0);
+            let w = default_size[0].min(work_w * 0.94).max(900.0);
+            let h = default_size[1].min(work_h * 0.92).max(600.0);
+            let px = work_x + (work_w - w) * 0.5;
+            let py = work_y + (work_h - h) * 0.5;
+            return ([px.round(), py.round()], [w.round(), h.round()], cfg.window_maximized);
+        }
+    }
+
+    let pos = cfg.window_pos.unwrap_or([80.0, 50.0]);
+    (pos, default_size, cfg.window_maximized)
 }

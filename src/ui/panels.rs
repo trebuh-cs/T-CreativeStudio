@@ -907,6 +907,8 @@ fn render_layers_panel(
                                         select_layer = Some(idx);
                                         if layer.is_adjustment() {
                                             actions.push(AppAction::EditAdjustmentLayer(idx));
+                                        } else if layer.is_vector() {
+                                            actions.push(AppAction::SelectTool(ToolId::VectorLogo));
                                         } else if layer.is_smart() {
                                             edit_smart = Some(idx);
                                         } else {
@@ -974,6 +976,8 @@ fn render_layers_panel(
                                             select_layer = Some(idx);
                                             if layer.is_adjustment() {
                                                 actions.push(AppAction::EditAdjustmentLayer(idx));
+                                            } else if layer.is_vector() {
+                                                actions.push(AppAction::SelectTool(ToolId::VectorLogo));
                                             } else if layer.is_smart() {
                                                 edit_smart = Some(idx);
                                             } else {

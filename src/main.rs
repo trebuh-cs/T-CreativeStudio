@@ -30,10 +30,16 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Open on the Main / Primary Monitor the first time, then reopen on the exact monitor & position last used!
+    let startup_cfg = io::AppConfig::load();
+    let (win_pos, win_size, win_max) = io::resolve_initial_window_rect(&startup_cfg);
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("PaintIt — TPX")
-        .with_inner_size([1440.0, 900.0])
+        .with_title("T-CreativeStudio — TPX")
+        .with_position(win_pos)
+        .with_inner_size(win_size)
         .with_min_inner_size([900.0, 600.0])
+        .with_maximized(win_max)
         .with_drag_and_drop(true);
 
     if let Some(icon) = ui::load_window_icon() {
@@ -42,11 +48,12 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false, // Managed cleanly by AppConfig with monitor-disconnect safety!
         ..Default::default()
     };
 
     eframe::run_native(
-        "PaintIt",
+        "T-CreativeStudio",
         options,
         Box::new(move |cc| Ok(Box::new(app::PaintItApp::new(cc, startup_files, auto_screenshot)))),
     )

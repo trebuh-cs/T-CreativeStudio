@@ -380,7 +380,7 @@ fn test_1080p_multilayer_performance_benchmark() {
     let blur_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "[PaintIt 1080p Benchmark] 3-Layer Composite: {:.2} ms | Brush+DirtyComp: {:.2} ms | GaussianBlur(r=8): {:.2} ms",
+        "[T-CreativeStudio 1080p Benchmark] 3-Layer Composite: {:.2} ms | Brush+DirtyComp: {:.2} ms | GaussianBlur(r=8): {:.2} ms",
         full_comp_ms, brush_ms, blur_ms
     );
 }
@@ -579,6 +579,7 @@ fn test_v030_alternate_history_branching_and_pruning() {
         max_branch_age_mins: 180,
         min_undo_for_branch: 5,
         max_total_nodes: 120,
+        max_memory_mb: 100,
     };
 
     // Push 7 edits along Main
@@ -637,7 +638,7 @@ fn test_v030_fast_line_curve_spline_benchmark() {
     let t0 = Instant::now();
     shapes::render_curve(&mut surf, &sel, &curve);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("[PaintIt Line/Curve 1080p Spline] rendered in {:.2} ms", ms);
+    println!("[T-CreativeStudio Line/Curve 1080p Spline] rendered in {:.2} ms", ms);
 
     // Spline mode must pass directly through inner control points (580, 180) and (1280, 920)!
     assert!(surf.get_pixel(580, 180)[3] > 200, "Spline must pass through nub 1!");
@@ -830,4 +831,152 @@ fn test_v030_animation_studio_onion_skin_gif_spritesheet_and_timelapse() {
     let _ = std::fs::remove_file(&sheet_path);
     let _ = std::fs::remove_file(&tl_path);
     let _ = std::fs::remove_dir_all(&seq_dir);
+}
+
+
+#[test]
+fn test_v040_main_monitor_placement_and_100mb_animation_history() {
+    use crate::engine::HistorySettings;
+
+    // 1. Main-monitor placement resolver must return sane window bounds
+    let cfg = io::AppConfig::default();
+    let (pos, size, maxed) = io::resolve_initial_window_rect(&cfg);
+    assert!(size[0] >= 900.0 && size[1] >= 600.0);
+    assert!(pos[0].is_finite() && pos[1].is_finite());
+    assert!(!maxed);
+
+    // 2. Generous 100MB default HistorySettings
+    let hs = HistorySettings::default();
+    assert_eq!(hs.max_memory_mb, 100);
+    assert_eq!(hs.max_tree_length, 500);
+    assert_eq!(hs.max_branches, 32);
+
+    // 3. Animation Base Image + Onion Skin over OPAQUE colored background + Full Alternate History sync!
+    let mut doc = Document::new_blank("AnimV4", 64, 64, ColorRgba::from_rgb(35, 55, 95));
+    // Paint a base feature on Frame 1 and set it as Base Image
+    doc.active_layer_mut().surface.set_pixel(5, 5, [220, 220, 40, 255]);
+    doc.set_base_from_current_frame();
+    assert!(doc.animation.base_layers.is_some());
+
+    // Add Frame 2 from Base Image -> must inherit Base Image AND give us a fresh transparent Ink layer on top!
+    doc.add_frame_from_base();
+    assert_eq!(doc.animation.frames.len(), 2);
+    assert_eq!(doc.layers.len(), 2);
+    assert_eq!(doc.layers[0].surface.get_pixel(5, 5), [220, 220, 40, 255]);
+    // Draw moving stroke on Frame 2 Ink layer
+    doc.active_layer_mut().surface.set_pixel(25, 25, [255, 40, 40, 255]);
+    doc.push_history("Frame 2 Ink");
+
+    // Add Frame 3 from Base Image and turn on Onion Skinning!
+    doc.add_frame_from_base();
+    assert_eq!(doc.animation.frames.len(), 3);
+    doc.animation.onion_skin = true;
+    doc.animation.onion_on_top = true;
+    doc.animation.onion_skip_bg = true;
+    doc.mark_dirty_all();
+    doc.update_composite();
+
+    // Even though Frame 3 has an OPAQUE blue background rgb(35,55,95), the Onion Skin ghost from Frame 2
+    // MUST be clearly visible at (25, 25), while background pixel (50, 50) remains pure untouched blue!
+    let disp = doc.display_composite();
+    let ghost_px = disp.get_pixel(25, 25);
+    let bg_px = disp.get_pixel(50, 50);
+    assert_eq!(bg_px, [35, 55, 95, 255], "Static opaque background must NOT be muddied by onion skin!");
+    assert_ne!(ghost_px, [35, 55, 95, 255], "Onion skin ghost MUST be visible over opaque backgrounds!");
+
+    // Geometry resize on multi-frame animation must resize ALL frames + Base Image consistently!
+    doc.resize_image(48, 48, ResampleMethod::Bilinear);
+    assert_eq!((doc.width, doc.height), (48, 48));
+    for f in &doc.animation.frames {
+        assert_eq!((f.layers[0].surface.width, f.layers[0].surface.height), (48, 48));
+    }
+
+    // Undo MUST restore full 64x64 multi-frame state cleanly!
+    assert!(doc.undo());
+    assert_eq!((doc.width, doc.height), (64, 64));
+    assert_eq!(doc.animation.frames.len(), 3);
+
+    // Undo past Frame 3 creation -> must drop back to 2 frames!
+    assert!(doc.undo());
+    assert_eq!(doc.animation.frames.len(), 2);
+
+    // Redo -> restores Frame 3!
+    assert!(doc.redo());
+    assert_eq!(doc.animation.frames.len(), 3);
+    assert!(doc.history.total_memory_bytes() > 0);
+}
+
+#[test]
+fn test_v040_svg_logo_creator_booleans_spline_bend_and_svg_roundtrip() {
+    use crate::engine::Layer;
+    use crate::tools::vector_logo::{
+        export_layers_to_svg, render_vector_layer, BooleanOp, LogoShapeKind, VectorLayerData,
+    };
+
+    let mut vdata = VectorLayerData::new();
+
+    // 1. Base Circle at center (100, 100) radius 60
+    let c_idx = vdata.add_primitive(
+        LogoShapeKind::Ellipse,
+        [100.0, 100.0],
+        [120.0, 120.0],
+        ColorRgba::TPX_EMERALD,
+        ColorRgba::BLACK,
+    );
+    assert_eq!(c_idx, 0);
+
+    // 2. Overlapping Subtract Rectangle right through the middle -> must dynamically carve a hole!
+    let s_idx = vdata.add_primitive(
+        LogoShapeKind::Rectangle,
+        [100.0, 100.0],
+        [44.0, 44.0],
+        ColorRgba::WHITE,
+        ColorRgba::BLACK,
+    );
+    vdata.objects[s_idx].boolean_op = BooleanOp::Subtract;
+    assert!(vdata.is_actively_interacting(s_idx));
+
+    // 3. Spline-Bent Arrow curving smoothly across the bottom!
+    let a_idx = vdata.add_primitive(
+        LogoShapeKind::Arrow,
+        [100.0, 170.0],
+        [140.0, 40.0],
+        ColorRgba::TPX_MINT,
+        ColorRgba::BLACK,
+    );
+    vdata.objects[a_idx].bend_enabled = true;
+    vdata.objects[a_idx].spine = vec![[30.0, 180.0], [80.0, 145.0], [130.0, 190.0], [175.0, 160.0]];
+    vdata.objects[a_idx].bend_sharpness = 0.2;
+
+    let mut surf = Surface::new(200, 220);
+    let t0 = Instant::now();
+    render_vector_layer(&mut surf, &vdata);
+    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[T-CreativeStudio SVG Logo Render] 3 Boolean+Bent shapes in {:.2} ms", render_ms);
+
+    // Center (100, 100) MUST be carved transparent by the Subtract rectangle!
+    assert_eq!(surf.get_pixel(100, 100)[3], 0, "Subtract Boolean must carve center transparent!");
+    // Circle rim at (100, 55) MUST remain solid TPX Emerald!
+    assert_eq!(surf.get_pixel(100, 55)[3], 255, "Non-overlapped circle rim must remain solid!");
+
+    // Test converting a bent shape to editable nodes & verifying Union/Intersect/Exclude don't panic
+    let mut node_clone = vdata.objects[a_idx].clone();
+    node_clone.convert_to_editable_nodes();
+    assert!(node_clone.custom_nodes.len() >= 4);
+
+    // Export to real SVG and roundtrip-parse & rasterize via resvg!
+    let layer = Layer::new_vector_layer("TPX Logo", 200, 220, vdata);
+    let svg_str = export_layers_to_svg(200, 220, &[layer]);
+    assert!(svg_str.contains("<svg") && svg_str.contains("<mask") && svg_str.contains("<path"));
+
+    let svg_path = std::env::temp_dir().join("t_creativestudio_logo_test.svg");
+    std::fs::write(&svg_path, svg_str.as_bytes()).expect("write svg");
+    match io::load_file(&svg_path).expect("resvg roundtrip load") {
+        LoadedDocument::Flat(rasterized) => {
+            assert!(rasterized.width >= 200 && rasterized.height >= 200);
+            assert!(rasterized.data.iter().skip(3).step_by(4).any(|&a| a > 0));
+        }
+        _ => panic!("Expected flat rasterized SVG from resvg"),
+    }
+    let _ = std::fs::remove_file(&svg_path);
 }

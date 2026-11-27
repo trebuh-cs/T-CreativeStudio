@@ -5,15 +5,15 @@ use egui::{ColorImage, Context, Key, TextureHandle, TextureOptions};
 
 use crate::effects::{adjustments, bg_remove, EffectConfig};
 use crate::engine::{
-    AlignKind, ColorRgba, Document, GuideAxis, IntRect, LayerKind, ShapeLayerData, Surface,
+    AlignKind, ColorRgba, Document, GuideAxis, IntRect, Layer, LayerKind, ShapeLayerData, Surface,
     TextLayerData,
 };
 use crate::io::{self, AppConfig, ExportFormat, LoadedDocument};
 use crate::tools::{
     brushes::{self, StrokeContext},
     retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels, InteractiveCurve,
-    InteractiveGradient, InteractiveShape, InteractiveText, MeshWarp, PerspectiveTransform, ToolId,
-    ToolSettings, VectorPath,
+    InteractiveGradient, InteractiveShape, InteractiveText, LogoShapeKind, MeshWarp,
+    PerspectiveTransform, ToolId, ToolSettings, VectorLayerData, VectorPath,
 };
 use crate::ui::dialogs::{
     CanvasSizeDialog, ColorRangeDialog, EffectDialogState, ExportDialog, JpegQualityDialog,
@@ -108,6 +108,8 @@ pub enum AppAction {
     VectorPenStroke,
     VectorPenFill,
     VectorPenToSelection,
+    AddVectorLogoShape(LogoShapeKind),
+    ExportSvgVector,
     ExtractImagePalette,
     LoadReferenceImage,
     OpenTimelapseDialog,
@@ -153,7 +155,14 @@ pub struct PaintItApp {
     pub show_brushes_panel: bool,
     pub show_navigator_panel: bool,
     pub show_timeline_panel: bool,
+    pub show_vector_logo_panel: bool,
     pub brush_category_filter: BrushCategory,
+
+    // SVG Logo Studio selection state
+    pub selected_vector_obj: Option<usize>,
+    pub selected_vector_node: Option<usize>,
+    pub vector_drag_dirty: bool,
+    pub last_saved_win_rect: Option<([f32; 2], [f32; 2], bool)>,
 
     // Navigator & Reference Window (F10)
     pub ref_window_tab: u8,
@@ -273,7 +282,12 @@ impl PaintItApp {
             show_brushes_panel: true,
             show_navigator_panel: false,
             show_timeline_panel: false,
+            show_vector_logo_panel: false,
             brush_category_filter: BrushCategory::Pencils,
+            selected_vector_obj: None,
+            selected_vector_node: None,
+            vector_drag_dirty: false,
+            last_saved_win_rect: None,
             ref_window_tab: 0,
             ref_image: None,
             ref_image_tex: None,
@@ -897,6 +911,9 @@ impl PaintItApp {
             if i.key_pressed(Key::F11) {
                 self.show_timeline_panel = !self.show_timeline_panel;
             }
+            if i.key_pressed(Key::F12) {
+                self.show_vector_logo_panel = !self.show_vector_logo_panel;
+            }
 
             if ctrl {
                 if i.key_pressed(Key::N) && !shift {
@@ -1016,6 +1033,28 @@ impl PaintItApp {
                 self.secondary_color = ColorRgba::WHITE;
             } else if i.key_pressed(Key::A) {
                 actions.push(AppAction::SelectTool(ToolId::VectorPen));
+            } else if i.key_pressed(Key::Y) {
+                actions.push(AppAction::SelectTool(ToolId::VectorLogo));
+            } else if i.key_pressed(Key::Comma) && self.show_timeline_panel {
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    let n = doc.animation.frames.len();
+                    if n > 1 {
+                        let prev = if doc.animation.current_frame == 0 {
+                            n - 1
+                        } else {
+                            doc.animation.current_frame - 1
+                        };
+                        doc.switch_frame(prev);
+                    }
+                }
+            } else if i.key_pressed(Key::Period) && self.show_timeline_panel {
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    let n = doc.animation.frames.len();
+                    if n > 1 {
+                        let next = (doc.animation.current_frame + 1) % n;
+                        doc.switch_frame(next);
+                    }
+                }
             } else if i.key_pressed(Key::OpenBracket) {
                 self.tool_settings.brush_width = (self.tool_settings.brush_width * 0.82).max(1.0);
             } else if i.key_pressed(Key::CloseBracket) {
@@ -1891,6 +1930,63 @@ impl PaintItApp {
                         }
                     }
                 }
+                AppAction::AddVectorLogoShape(kind) => {
+                    self.commit_interactive();
+                    let fill = self.primary_color;
+                    let stroke = self.secondary_color;
+                    let bool_op = self.tool_settings.logo_boolean_op;
+                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                        if !doc.active_layer_ref().is_vector() {
+                            let vlayer = Layer::new_vector_layer(
+                                "SVG Logo",
+                                doc.width,
+                                doc.height,
+                                VectorLayerData::new(),
+                            );
+                            let ins = (doc.active_layer + 1).min(doc.layers.len());
+                            doc.layers.insert(ins, vlayer);
+                            doc.active_layer = ins;
+                        }
+                        let cx = doc.width as f32 * 0.5;
+                        let cy = doc.height as f32 * 0.5;
+                        let sz = (doc.width.min(doc.height) as f32 * 0.34).clamp(80.0, 320.0);
+                        let (w, h) = if kind == LogoShapeKind::Arrow {
+                            (sz * 1.4, sz * 0.55)
+                        } else {
+                            (sz, sz)
+                        };
+                        if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                            let idx = vdata.add_primitive(kind, [cx, cy], [w, h], fill, stroke);
+                            if let Some(obj) = vdata.objects.get_mut(idx) {
+                                obj.boolean_op = bool_op;
+                            }
+                            self.selected_vector_obj = Some(idx);
+                        }
+                        doc.active_layer_mut().rerender_smart();
+                        doc.mark_dirty_all();
+                        doc.push_history(format!("Add SVG {}", kind.name()));
+                        self.active_tool = ToolId::VectorLogo;
+                        self.show_vector_logo_panel = true;
+                        self.set_toast(format!("Added {} — drag, Spline Bend, or combine with Booleans!", kind.name()));
+                    }
+                }
+                AppAction::ExportSvgVector => {
+                    self.commit_interactive();
+                    let msg = if let Some(doc) = self.active_doc() {
+                        let default_name = format!("{}.svg", doc.title.split('.').next().unwrap_or("logo"));
+                        io::pick_save_svg(&default_name).map(|path| {
+                            match io::export_document(doc, &path, ExportFormat::Svg, 92, 1.0) {
+                                Ok(bytes) => format!("Exported crisp SVG vector ({:.1} KB)!", bytes as f64 / 1024.0),
+                                Err(e) => format!("SVG export failed: {e}"),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(m) = msg {
+                        self.set_toast(m);
+                    }
+                }
                 AppAction::ExtractImagePalette => {
                     if let Some(doc) = self.active_doc() {
                         let extracted = adjustments::extract_dominant_palette(&doc.composite, 12);
@@ -2052,6 +2148,8 @@ impl PaintItApp {
                             self.process_actions(ctx, vec![AppAction::StartPerspectiveTransform]);
                         } else if tool == ToolId::MeshWarp && self.mesh_warp.is_none() {
                             self.process_actions(ctx, vec![AppAction::StartMeshWarp]);
+                        } else if tool == ToolId::VectorLogo {
+                            self.show_vector_logo_panel = true;
                         }
                     }
                 }
@@ -2225,13 +2323,40 @@ impl eframe::App for PaintItApp {
         // Sync window title only when changed
         let desired_title = if let Some(doc) = self.active_doc() {
             let dirty = if doc.dirty_saved { "*" } else { "" };
-            format!("{}{} — PaintIt (TPX)", doc.title, dirty)
+            format!("{}{} — T-CreativeStudio (TPX)", doc.title, dirty)
         } else {
-            "PaintIt — TPX".to_string()
+            "T-CreativeStudio — TPX".to_string()
         };
         if desired_title != self.last_window_title {
             self.last_window_title = desired_title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+        }
+
+        // Persist last window position/monitor & size cleanly (skip during automated --screenshot captures)
+        if self.auto_screenshot.is_none() {
+            let (outer, inner, maxed) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.outer_rect, vp.inner_rect, vp.maximized.unwrap_or(false))
+            });
+            if let (Some(o), Some(inn)) = (outer, inner) {
+                if inn.width() >= 880.0 && inn.height() >= 580.0 {
+                    let cur = (
+                        [o.min.x.round(), o.min.y.round()],
+                        [inn.width().round(), inn.height().round()],
+                        maxed,
+                    );
+                    if !maxed {
+                        self.config.window_pos = Some(cur.0);
+                        self.config.window_size = Some(cur.1);
+                    }
+                    self.config.window_maximized = maxed;
+                    if self.last_saved_win_rect != Some(cur) && self.frame_count % 45 == 0 {
+                        self.last_saved_win_rect = Some(cur);
+                        self.config.save();
+                    }
+                }
+            }
+            self.frame_count = self.frame_count.wrapping_add(1);
         }
 
         let mut actions = Vec::new();
@@ -2264,6 +2389,39 @@ impl eframe::App for PaintItApp {
                         if let Some(doc) = self.active_doc_mut() {
                             doc.add_blank_frame();
                         }
+                    }
+                    TimelineAction::AddFrameFromBase => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.add_frame_from_base();
+                        }
+                    }
+                    TimelineAction::AddEmptyTransparentFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.add_empty_transparent_frame();
+                        }
+                    }
+                    TimelineAction::SetBaseFromFrame => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.set_base_from_current_frame();
+                        }
+                        self.set_toast("Set current frame as Animation Base Image!".to_string());
+                    }
+                    TimelineAction::SetBaseFromLayer => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.set_base_from_active_layer();
+                        }
+                        self.set_toast("Set active layer as Animation Base Image!".to_string());
+                    }
+                    TimelineAction::ClearBaseImage => {
+                        self.commit_interactive();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.clear_base_image();
+                        }
+                        self.set_toast("Cleared Animation Base Image".to_string());
                     }
                     TimelineAction::DuplicateFrame => {
                         self.commit_interactive();
@@ -2311,6 +2469,7 @@ impl eframe::App for PaintItApp {
 
         crate::ui::canvas_view::render_canvas_and_status(ctx, self, &mut actions);
         crate::ui::dialogs::render_dialogs(ctx, self, &mut actions);
+        crate::ui::vector_panel::render_vector_logo_panel(ctx, self, &mut actions);
 
         // Alternate History Pop-out Version Control Graph Window!
         if self.history_graph.open {
@@ -2384,6 +2543,12 @@ impl eframe::App for PaintItApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.auto_screenshot.is_none() {
+            self.config.save();
         }
     }
 }

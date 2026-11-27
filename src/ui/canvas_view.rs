@@ -6,13 +6,14 @@ use egui::{
 };
 
 use crate::app::{AppAction, DragHandle, PaintItApp};
-use crate::engine::{ColorRgba, FloatingOverlay, Guide, GuideAxis, IntRect, Surface};
+use crate::engine::{ColorRgba, FloatingOverlay, Guide, GuideAxis, IntRect, Layer, LayerKind, Surface};
 use crate::tools::{
     brushes::{self, StrokeContext},
     fill, raster, retouch,
     shapes::{eval_cubic_bezier, spline4_to_bezier},
-    BrushPreset, FloatingPixels, InteractiveCurve, InteractiveGradient, InteractiveShape,
-    InteractiveText, PenNode, PickerSampleMode, SymmetryMode, ToolId,
+    BooleanOp, BrushPreset, FloatingPixels, InteractiveCurve, InteractiveGradient,
+    InteractiveShape, InteractiveText, LogoNode, PenNode, PickerSampleMode, SymmetryMode, ToolId,
+    VectorEditMode, VectorLayerData,
 };
 
 use super::{draw_checkerboard_tiled, TPX_EMERALD, TPX_MINT};
@@ -51,8 +52,8 @@ fn render_welcome_empty_state(ui: &mut Ui, app: &PaintItApp, actions: &mut Vec<A
                 ui.image((tex.id(), vec2(128.0, 128.0)));
             }
             ui.add_space(12.0);
-            ui.label(RichText::new("PaintIt").size(32.0).strong().color(TPX_EMERALD));
-            ui.label(RichText::new("Super-fast native image & sketch studio · Powered by TPX").weak());
+            ui.label(RichText::new("T-CreativeStudio").size(32.0).strong().color(TPX_EMERALD));
+            ui.label(RichText::new("Super-fast native studio for Painting, SVG Logos & Animation · Powered by TPX").weak());
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 230.0).max(0.0) * 0.5);
@@ -64,7 +65,7 @@ fn render_welcome_empty_state(ui: &mut Ui, app: &PaintItApp, actions: &mut Vec<A
                 }
             });
             ui.add_space(10.0);
-            ui.label(RichText::new("Drag & drop any PNG, JPG, WebP, PSD, SVG, or .pit file onto this window!").weak().size(11.5));
+            ui.label(RichText::new("Drag & drop any PNG, JPG, WebP, PSD, SVG, .tcs or .pit file onto this window!").weak().size(11.5));
         });
     });
 }
@@ -1294,6 +1295,19 @@ fn handle_tool_input(
         ToolId::MeshWarp => {
             handle_mesh_warp_tool(app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
         }
+        ToolId::VectorLogo => {
+            let dbl = resp.double_clicked();
+            handle_vector_logo_tool(
+                app,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                dbl,
+                s2c,
+                c2s,
+            );
+        }
     }
 }
 
@@ -1803,6 +1817,360 @@ fn handle_mesh_warp_tool(
     }
 }
 
+/// Interactive SVG Logo Studio Tool: Transform, Dynamic Boolean Overlap, Spline Spine Bending & Freeform Node Editing!
+#[allow(clippy::too_many_arguments)]
+fn handle_vector_logo_tool(
+    app: &mut PaintItApp,
+    pointer: Option<Pos2>,
+    primary_pressed: bool,
+    secondary_pressed: bool,
+    primary_down: bool,
+    double_clicked: bool,
+    s2c: impl Fn(Pos2) -> [f32; 2],
+    c2s: impl Fn([f32; 2]) -> Pos2,
+) {
+    let mode = app.tool_settings.vector_edit_mode;
+
+    // Right-click deletes a spine point (SplineBend) or contour node (EditNodes)
+    if secondary_pressed {
+        if let Some(p) = pointer {
+            let mut changed = false;
+            if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                    if let Some(sel) = app.selected_vector_obj {
+                        if let Some(obj) = vdata.objects.get_mut(sel) {
+                            if mode == VectorEditMode::SplineBend && obj.bend_enabled && obj.spine.len() > 2 {
+                                if let Some((i, _)) = obj
+                                    .spine
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, sp)| p.distance(c2s(**sp)) <= 14.0)
+                                {
+                                    obj.spine.remove(i);
+                                    changed = true;
+                                }
+                            } else if mode == VectorEditMode::EditNodes && obj.custom_nodes.len() > 3 {
+                                if let Some((i, _)) = obj
+                                    .custom_nodes
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, n)| p.distance(c2s(n.pos)) <= 14.0)
+                                {
+                                    obj.custom_nodes.remove(i);
+                                    app.selected_vector_node = None;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    doc.active_layer_mut().rerender_smart();
+                    doc.mark_dirty_all();
+                    doc.push_history("Remove Vector Point");
+                }
+            }
+        }
+        return;
+    }
+
+    // Double-click on a contour node toggles Sharp <-> Smooth instantly!
+    if double_clicked && mode == VectorEditMode::EditNodes {
+        if let Some(p) = pointer {
+            let mut changed = false;
+            if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                    if let Some(sel) = app.selected_vector_obj {
+                        if let Some(obj) = vdata.objects.get_mut(sel) {
+                            if let Some((i, n)) = obj
+                                .custom_nodes
+                                .iter_mut()
+                                .enumerate()
+                                .find(|(_, n)| p.distance(c2s(n.pos)) <= 14.0)
+                            {
+                                n.sharpness = if n.sharpness > 0.5 { 0.1 } else { 1.0 };
+                                app.selected_vector_node = Some(i);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    doc.active_layer_mut().rerender_smart();
+                    doc.mark_dirty_all();
+                    doc.push_history("Toggle Node Sharpness");
+                }
+            }
+            if changed {
+                return;
+            }
+        }
+    }
+
+    if primary_pressed {
+        let Some(p) = pointer else { return };
+        let c = s2c(p);
+        app.vector_drag_dirty = false;
+
+        // Ensure active layer is a Vector Logo layer (or check hits first)
+        let is_vec = app
+            .active_doc()
+            .map(|d| d.active_layer_ref().is_vector())
+            .unwrap_or(false);
+
+        if is_vec {
+            if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                    // 1. Spline Bend Mode: drag existing spine points or click spine curve to insert a new bend point!
+                    if mode == VectorEditMode::SplineBend {
+                        if let Some(sel) = app.selected_vector_obj {
+                            if let Some(obj) = vdata.objects.get_mut(sel) {
+                                obj.bend_enabled = true;
+                                obj.ensure_spine();
+                                // Hit existing spine point
+                                for (i, sp) in obj.spine.iter().enumerate() {
+                                    if p.distance(c2s(*sp)) <= 16.0 {
+                                        app.active_handle = Some(DragHandle::Point(5000 + i));
+                                        app.drag_start_canvas = Some(c);
+                                        return;
+                                    }
+                                }
+                                // Click near spine polyline -> insert a new bend point at exact segment!
+                                let mut best_seg: Option<(usize, f32)> = None;
+                                for i in 0..obj.spine.len().saturating_sub(1) {
+                                    let a = c2s(obj.spine[i]);
+                                    let b = c2s(obj.spine[i + 1]);
+                                    let d = dist_to_segment(p, a, b);
+                                    if d <= 16.0 {
+                                        if best_seg.map(|(_, bd)| d < bd).unwrap_or(true) {
+                                            best_seg = Some((i + 1, d));
+                                        }
+                                    }
+                                }
+                                if let Some((ins_idx, _)) = best_seg {
+                                    obj.spine.insert(ins_idx, c);
+                                    app.active_handle = Some(DragHandle::Point(5000 + ins_idx));
+                                    app.vector_drag_dirty = true;
+                                    doc.active_layer_mut().rerender_smart();
+                                    doc.mark_dirty_all();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Edit Nodes Mode: drag existing vertex or click edge to insert new node!
+                    if mode == VectorEditMode::EditNodes {
+                        if let Some(sel) = app.selected_vector_obj {
+                            if let Some(obj) = vdata.objects.get_mut(sel) {
+                                obj.convert_to_editable_nodes();
+                                for (i, n) in obj.custom_nodes.iter().enumerate() {
+                                    if p.distance(c2s(n.pos)) <= 14.0 {
+                                        app.selected_vector_node = Some(i);
+                                        app.active_handle = Some(DragHandle::Point(6000 + i));
+                                        app.drag_start_canvas = Some(c);
+                                        return;
+                                    }
+                                }
+                                // Click near an edge -> insert new node!
+                                let nn = obj.custom_nodes.len();
+                                let mut best_edge: Option<(usize, f32)> = None;
+                                for i in 0..nn {
+                                    let a = c2s(obj.custom_nodes[i].pos);
+                                    let b = c2s(obj.custom_nodes[(i + 1) % nn].pos);
+                                    let d = dist_to_segment(p, a, b);
+                                    if d <= 13.0 {
+                                        if best_edge.map(|(_, bd)| d < bd).unwrap_or(true) {
+                                            best_edge = Some((i + 1, d));
+                                        }
+                                    }
+                                }
+                                if let Some((ins_idx, _)) = best_edge {
+                                    obj.custom_nodes.insert(
+                                        ins_idx,
+                                        LogoNode {
+                                            pos: c,
+                                            sharpness: 0.25,
+                                        },
+                                    );
+                                    app.selected_vector_node = Some(ins_idx);
+                                    app.active_handle = Some(DragHandle::Point(6000 + ins_idx));
+                                    app.vector_drag_dirty = true;
+                                    doc.active_layer_mut().rerender_smart();
+                                    doc.mark_dirty_all();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Transform Mode: check resize corners & rotation handle on currently selected shape
+                    if let Some(sel) = app.selected_vector_obj {
+                        if let Some(obj) = vdata.objects.get(sel) {
+                            let b = obj.world_bounds();
+                            let corners = [
+                                [b[0], b[1]],
+                                [b[2], b[1]],
+                                [b[2], b[3]],
+                                [b[0], b[3]],
+                            ];
+                            for (ci, cp) in corners.iter().enumerate() {
+                                if p.distance(c2s(*cp)) <= 12.0 {
+                                    app.active_handle = Some(DragHandle::Corner(ci));
+                                    app.drag_start_canvas = Some(c);
+                                    return;
+                                }
+                            }
+                            // Top rotation lollipop
+                            let rot_knob = pos2(c2s([(b[0] + b[2]) * 0.5, b[1]]).x, c2s([0.0, b[1]]).y - 24.0);
+                            if p.distance(rot_knob) <= 12.0 {
+                                app.active_handle = Some(DragHandle::Rotate);
+                                app.drag_start_canvas = Some(c);
+                                app.drag_start_angle = (c[1] - obj.center[1]).atan2(c[0] - obj.center[0])
+                                    - obj.rotation_deg.to_radians();
+                                return;
+                            }
+                        }
+                    }
+
+                    // 4. Hit-test any shape in top-down order -> select & move!
+                    for idx in (0..vdata.objects.len()).rev() {
+                        if vdata.objects[idx].visible && vdata.objects[idx].hit_test(c) {
+                            app.selected_vector_obj = Some(idx);
+                            app.active_handle = Some(DragHandle::Move);
+                            app.drag_start_canvas = Some(c);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Clicked empty canvas -> create a brand-new live SVG Logo Shape right where you drag!
+        let fill = app.primary_color;
+        let stroke = app.secondary_color;
+        let kind = app.tool_settings.logo_shape_kind;
+        let bool_op = app.tool_settings.logo_boolean_op;
+        if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+            if !doc.active_layer_ref().is_vector() {
+                let vlayer = Layer::new_vector_layer("SVG Logo", doc.width, doc.height, VectorLayerData::new());
+                let ins = (doc.active_layer + 1).min(doc.layers.len());
+                doc.layers.insert(ins, vlayer);
+                doc.active_layer = ins;
+            }
+            if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                let idx = vdata.add_primitive(kind, c, [24.0, 24.0], fill, stroke);
+                if let Some(obj) = vdata.objects.get_mut(idx) {
+                    obj.boolean_op = bool_op;
+                }
+                app.selected_vector_obj = Some(idx);
+                app.active_handle = Some(DragHandle::Point(7000)); // Dragging out initial size/spine
+                app.drag_start_canvas = Some(c);
+                app.vector_drag_dirty = true;
+            }
+            doc.active_layer_mut().rerender_smart();
+            doc.mark_dirty_all();
+        }
+    } else if primary_down {
+        if let (Some(p), Some(handle)) = (pointer, app.active_handle) {
+            let c = s2c(p);
+            let mut changed = false;
+            if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
+                if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                    if let Some(sel) = app.selected_vector_obj {
+                        if let Some(obj) = vdata.objects.get_mut(sel) {
+                            match handle {
+                                DragHandle::Move => {
+                                    if let Some(prev) = app.drag_start_canvas {
+                                        let dx = c[0] - prev[0];
+                                        let dy = c[1] - prev[1];
+                                        if dx.abs() > 0.05 || dy.abs() > 0.05 {
+                                            obj.translate(dx, dy);
+                                            app.drag_start_canvas = Some(c);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                DragHandle::Rotate => {
+                                    let a = (c[1] - obj.center[1]).atan2(c[0] - obj.center[0]);
+                                    obj.rotation_deg = (a - app.drag_start_angle).to_degrees();
+                                    changed = true;
+                                }
+                                DragHandle::Corner(_) => {
+                                    let nw = ((c[0] - obj.center[0]).abs() * 2.0).max(16.0);
+                                    let nh = ((c[1] - obj.center[1]).abs() * 2.0).max(16.0);
+                                    let sx = nw / obj.size[0].max(1.0);
+                                    let sy = nh / obj.size[1].max(1.0);
+                                    obj.size = [nw, nh];
+                                    if obj.bend_enabled {
+                                        let oc = obj.center;
+                                        for pt in &mut obj.spine {
+                                            pt[0] = oc[0] + (pt[0] - oc[0]) * sx;
+                                            pt[1] = oc[1] + (pt[1] - oc[1]) * sy;
+                                        }
+                                    }
+                                    changed = true;
+                                }
+                                DragHandle::Point(code) if code == 7000 => {
+                                    if let Some(start) = app.drag_start_canvas {
+                                        let cx = (start[0] + c[0]) * 0.5;
+                                        let cy = (start[1] + c[1]) * 0.5;
+                                        let w = (c[0] - start[0]).abs().max(24.0);
+                                        let h = (c[1] - start[1]).abs().max(24.0);
+                                        obj.center = [cx, cy];
+                                        obj.size = [w, h];
+                                        obj.spine = vec![
+                                            [start[0], start[1]],
+                                            [cx, cy],
+                                            [c[0], c[1]],
+                                        ];
+                                        changed = true;
+                                    }
+                                }
+                                DragHandle::Point(code) if code >= 6000 => {
+                                    let ni = code - 6000;
+                                    if let Some(node) = obj.custom_nodes.get_mut(ni) {
+                                        node.pos = c;
+                                        changed = true;
+                                    }
+                                }
+                                DragHandle::Point(code) if code >= 5000 => {
+                                    let si = code - 5000;
+                                    if let Some(pt) = obj.spine.get_mut(si) {
+                                        *pt = c;
+                                        changed = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    app.vector_drag_dirty = true;
+                    doc.active_layer_mut().rerender_smart();
+                    doc.mark_dirty_all();
+                }
+            }
+        }
+    } else {
+        if app.vector_drag_dirty {
+            app.vector_drag_dirty = false;
+            if let Some(doc) = app.active_doc_mut() {
+                doc.push_history("Edit SVG Logo");
+            }
+        }
+        app.active_handle = None;
+    }
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq().max(1e-5);
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_text_tool(
     ctx: &egui::Context,
@@ -2071,6 +2439,127 @@ fn draw_tool_overlays(
             let sp = c2s(*pt);
             let is_drag = mw.dragging_handle == Some(i);
             draw_nub(painter, sp, if is_drag { Color32::from_rgb(255, 200, 65) } else { TPX_EMERALD });
+        }
+    }
+
+    // SVG Logo Studio Overlays (Boolean wireframes, live overlap badges, Spline Bend spine & Node handles!)
+    if app.active_tool == ToolId::VectorLogo {
+        if let Some(doc) = app.active_doc() {
+            if let LayerKind::Vector(vdata) = &doc.active_layer_ref().kind {
+                // Draw subtle dashed outlines + Boolean badges for non-Normal shapes (so cutouts are always easy to grab!)
+                for (idx, obj) in vdata.objects.iter().enumerate() {
+                    if !obj.visible {
+                        continue;
+                    }
+                    let is_sel = app.selected_vector_obj == Some(idx);
+                    if is_sel || obj.boolean_op != BooleanOp::Normal {
+                        let col = match obj.boolean_op {
+                            BooleanOp::Subtract => Color32::from_rgb(255, 95, 115),
+                            BooleanOp::Union => TPX_EMERALD,
+                            BooleanOp::Intersect => Color32::from_rgb(95, 185, 255),
+                            BooleanOp::Exclude => Color32::from_rgb(210, 125, 255),
+                            BooleanOp::Normal => TPX_MINT,
+                        };
+                        let rings = obj.eval_world_polygons();
+                        for ring in rings {
+                            let spts: Vec<Pos2> = ring.into_iter().map(c2s).collect();
+                            if spts.len() >= 3 {
+                                painter.add(Shape::closed_line(
+                                    spts,
+                                    Stroke::new(if is_sel { 1.6 } else { 1.0 }, col),
+                                ));
+                            }
+                        }
+                        let badge = obj.boolean_op.short_badge();
+                        if !badge.is_empty() {
+                            let b = obj.world_bounds();
+                            let bp = c2s([(b[0] + b[2]) * 0.5, b[1]]);
+                            let tag_r = Rect::from_center_size(pos2(bp.x, bp.y - 11.0), vec2(44.0, 15.0));
+                            painter.rect_filled(tag_r, 4.0, Color32::from_rgba_unmultiplied(16, 20, 26, 215));
+                            painter.rect_stroke(tag_r, 4.0, Stroke::new(1.1, col), egui::StrokeKind::Middle);
+                            painter.text(
+                                tag_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                badge,
+                                egui::FontId::proportional(9.5),
+                                col,
+                            );
+                        }
+                    }
+                }
+
+                // Active selected object interactive gizmos
+                if let Some(sel) = app.selected_vector_obj {
+                    if let Some(obj) = vdata.objects.get(sel) {
+                        match app.tool_settings.vector_edit_mode {
+                            VectorEditMode::Transform => {
+                                let b = obj.world_bounds();
+                                let sc = [
+                                    c2s([b[0], b[1]]),
+                                    c2s([b[2], b[1]]),
+                                    c2s([b[2], b[3]]),
+                                    c2s([b[0], b[3]]),
+                                ];
+                                painter.add(Shape::closed_line(sc.to_vec(), Stroke::new(1.2, TPX_EMERALD)));
+                                for cp in sc {
+                                    draw_nub(painter, cp, TPX_EMERALD);
+                                }
+                                let top_mid = pos2((sc[0].x + sc[1].x) * 0.5, sc[0].y);
+                                let rot_knob = pos2(top_mid.x, top_mid.y - 24.0);
+                                painter.line_segment([top_mid, rot_knob], Stroke::new(1.3, TPX_MINT));
+                                draw_nub(painter, rot_knob, Color32::from_rgb(255, 200, 65));
+                            }
+                            VectorEditMode::SplineBend => {
+                                if obj.bend_enabled && obj.spine.len() >= 2 {
+                                    let curve = obj.eval_spine_polyline(24);
+                                    let spts: Vec<Pos2> = curve.into_iter().map(c2s).collect();
+                                    painter.add(Shape::line(spts.clone(), Stroke::new(3.2, Color32::from_black_alpha(170))));
+                                    painter.add(Shape::line(spts, Stroke::new(2.0, TPX_EMERALD)));
+                                    for (i, sp) in obj.spine.iter().enumerate() {
+                                        let p = c2s(*sp);
+                                        let hov = pointer_pos.map(|mp| mp.distance(p) <= 15.0).unwrap_or(false);
+                                        if hov {
+                                            painter.circle_stroke(p, 10.0, Stroke::new(1.8, TPX_EMERALD));
+                                        }
+                                        draw_nub(
+                                            painter,
+                                            p,
+                                            if i == 0 || i + 1 == obj.spine.len() {
+                                                TPX_EMERALD
+                                            } else {
+                                                Color32::from_rgb(255, 205, 65)
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            VectorEditMode::EditNodes => {
+                                for (i, n) in obj.custom_nodes.iter().enumerate() {
+                                    let p = c2s(n.pos);
+                                    let is_sel_n = app.selected_vector_node == Some(i);
+                                    let col = if is_sel_n {
+                                        Color32::from_rgb(255, 205, 65)
+                                    } else if n.sharpness > 0.5 {
+                                        TPX_EMERALD
+                                    } else {
+                                        TPX_MINT
+                                    };
+                                    if n.sharpness > 0.5 {
+                                        // Crisp square marker for sharp corner nodes
+                                        let r = Rect::from_center_size(p, vec2(9.5, 9.5));
+                                        painter.rect_filled(r, 1.0, Color32::WHITE);
+                                        painter.rect_stroke(r, 1.0, Stroke::new(1.6, Color32::BLACK), egui::StrokeKind::Middle);
+                                        painter.rect_filled(r.shrink(2.2), 0.5, col);
+                                    } else {
+                                        // Smooth circle marker for curved spline nodes
+                                        draw_nub(painter, p, col);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

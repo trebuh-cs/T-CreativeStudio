@@ -140,9 +140,17 @@ impl Document {
         let selection = Selection::new(width, height);
         let composite = Compositor::flatten(&layers, width, height);
         let thumb = composite.make_thumbnail(64);
-        let snapshot = DocumentSnapshot::capture(width, height, 0, &layers, &selection);
-        let history = HistoryStack::new(init_action, snapshot, thumb);
         let animation = AnimationState::new(layers.clone(), 0, width, height);
+        let snapshot = DocumentSnapshot::capture(
+            width,
+            height,
+            0,
+            &layers,
+            &selection,
+            Some(&animation),
+            None,
+        );
+        let history = HistoryStack::new(init_action, snapshot, thumb);
         let mut timelapse = TimelapseRecorder::default();
         timelapse.record(&composite, init_action);
 
@@ -292,6 +300,8 @@ impl Document {
             self.active_layer,
             &self.layers,
             &self.selection,
+            Some(&self.animation),
+            self.history.current_snapshot(),
         );
         let thumb = self.composite.make_thumbnail(64);
         self.history
@@ -301,13 +311,34 @@ impl Document {
     }
 
     fn apply_snapshot(&mut self, snap: DocumentSnapshot) {
-        let (w, h, active, layers, selection) = snap.restore();
+        let (w, h, active, layers, selection, cur_frame, restored_frames, restored_base) = snap.restore();
         self.width = w;
         self.height = h;
         self.active_layer = active;
         self.layers = layers;
         self.selection = selection;
         self.overlay = None;
+        self.animation.playing = false;
+        if let Some(frames) = restored_frames {
+            self.animation.frames = frames;
+            self.animation.current_frame = cur_frame.min(self.animation.frames.len().saturating_sub(1));
+        } else {
+            self.animation.frames = vec![AnimFrame::from_layers(
+                "Frame 1",
+                self.layers.clone(),
+                self.active_layer,
+                w,
+                h,
+            )];
+            self.animation.current_frame = 0;
+        }
+        if let Some(bl) = restored_base {
+            self.animation.set_base_layers(bl, w, h);
+        } else {
+            self.animation.clear_base_layers();
+        }
+        self.animation.invalidate_onion_cache();
+        self.animation.revision = self.animation.revision.wrapping_add(1);
         self.mark_dirty_all();
         self.update_composite();
         self.sync_active_to_frame();
@@ -355,7 +386,7 @@ impl Document {
             .fork_manual_branch(custom_name, &self.history_settings)
     }
 
-    // --- Animation Studio Multi-Layer Frame Operations ---
+    // --- Animation Studio Multi-Layer Frame & Base Image Operations ---
 
     pub fn sync_active_to_frame(&mut self) {
         if let Some(frame) = self.animation.frames.get_mut(self.animation.current_frame) {
@@ -376,11 +407,84 @@ impl Document {
         self.layers = frame.layers.clone();
         self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
         self.overlay = None;
+        self.animation.invalidate_onion_cache();
         self.mark_dirty_all();
         self.update_composite();
     }
 
+    pub fn set_base_from_current_frame(&mut self) {
+        self.sync_active_to_frame();
+        let base = self.layers.clone();
+        self.animation.set_base_layers(base, self.width, self.height);
+        self.mark_dirty_all();
+        self.push_history("Set Animation Base Image");
+    }
+
+    pub fn set_base_from_active_layer(&mut self) {
+        self.sync_active_to_frame();
+        let base = vec![self.active_layer_ref().clone()];
+        self.animation.set_base_layers(base, self.width, self.height);
+        self.mark_dirty_all();
+        self.push_history("Set Layer as Base Image");
+    }
+
+    pub fn clear_base_image(&mut self) {
+        self.animation.clear_base_layers();
+        self.mark_dirty_all();
+        self.push_history("Clear Base Image");
+    }
+
+    /// Add a new animation frame starting from the Base Image (if set) + a clean transparent Ink layer on top!
+    pub fn add_frame_from_base(&mut self) {
+        self.sync_active_to_frame();
+        let num = self.animation.frames.len() + 1;
+        let mut layers: Vec<Layer> = if let Some(base) = &self.animation.base_layers {
+            base.iter()
+                .map(|l| {
+                    let mut c = l.clone();
+                    c.id = super::layer::next_layer_id();
+                    c
+                })
+                .collect()
+        } else {
+            vec![Layer::new_filled("Background", self.width, self.height, ColorRgba::WHITE)]
+        };
+        layers.push(Layer::new(format!("Ink {num}"), self.width, self.height));
+        let active_idx = layers.len() - 1;
+        let frame = AnimFrame::from_layers(format!("Frame {num}"), layers, active_idx, self.width, self.height);
+        let insert_at = (self.animation.current_frame + 1).min(self.animation.frames.len());
+        self.animation.frames.insert(insert_at, frame);
+        self.animation.current_frame = insert_at;
+        self.layers = self.animation.frames[insert_at].layers.clone();
+        self.active_layer = active_idx;
+        self.overlay = None;
+        self.animation.invalidate_onion_cache();
+        self.mark_dirty_all();
+        self.push_history("Add Frame from Base");
+    }
+
+    /// Add a completely empty transparent animation frame (ideal for sprite sheets & transparent overlays).
+    pub fn add_empty_transparent_frame(&mut self) {
+        self.sync_active_to_frame();
+        let num = self.animation.frames.len() + 1;
+        let layers = vec![Layer::new(format!("Layer {num}"), self.width, self.height)];
+        let frame = AnimFrame::from_layers(format!("Frame {num}"), layers, 0, self.width, self.height);
+        let insert_at = (self.animation.current_frame + 1).min(self.animation.frames.len());
+        self.animation.frames.insert(insert_at, frame);
+        self.animation.current_frame = insert_at;
+        self.layers = self.animation.frames[insert_at].layers.clone();
+        self.active_layer = 0;
+        self.overlay = None;
+        self.animation.invalidate_onion_cache();
+        self.mark_dirty_all();
+        self.push_history("Add Blank Frame");
+    }
+
     pub fn add_blank_frame(&mut self) {
+        if self.animation.new_frame_uses_base && self.animation.base_layers.is_some() {
+            self.add_frame_from_base();
+            return;
+        }
         self.sync_active_to_frame();
         let num = self.animation.frames.len() + 1;
         let layers = vec![
@@ -394,10 +498,9 @@ impl Document {
         self.layers = self.animation.frames[insert_at].layers.clone();
         self.active_layer = 1;
         self.overlay = None;
+        self.animation.invalidate_onion_cache();
         self.mark_dirty_all();
-        self.update_composite();
-        self.animation.revision = self.animation.revision.wrapping_add(1);
-        self.dirty_saved = true;
+        self.push_history("Add Animation Frame");
     }
 
     pub fn duplicate_frame(&mut self) {
@@ -405,6 +508,9 @@ impl Document {
         let num = self.animation.frames.len() + 1;
         let mut dup = self.animation.frames[self.animation.current_frame].clone();
         dup.name = format!("Frame {num}");
+        for l in &mut dup.layers {
+            l.id = super::layer::next_layer_id();
+        }
         let insert_at = self.animation.current_frame + 1;
         self.animation.frames.insert(insert_at, dup);
         self.animation.current_frame = insert_at;
@@ -413,10 +519,9 @@ impl Document {
             .active_layer
             .min(self.layers.len().saturating_sub(1));
         self.overlay = None;
+        self.animation.invalidate_onion_cache();
         self.mark_dirty_all();
-        self.update_composite();
-        self.animation.revision = self.animation.revision.wrapping_add(1);
-        self.dirty_saved = true;
+        self.push_history("Duplicate Frame");
     }
 
     pub fn delete_frame(&mut self, idx: usize) -> bool {
@@ -433,10 +538,9 @@ impl Document {
         self.layers = frame.layers.clone();
         self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
         self.overlay = None;
+        self.animation.invalidate_onion_cache();
         self.mark_dirty_all();
-        self.update_composite();
-        self.animation.revision = self.animation.revision.wrapping_add(1);
-        self.dirty_saved = true;
+        self.push_history("Delete Frame");
         true
     }
 
@@ -449,7 +553,9 @@ impl Document {
         let f = self.animation.frames.remove(from);
         self.animation.frames.insert(to, f);
         self.animation.current_frame = to;
-        self.animation.revision = self.animation.revision.wrapping_add(1);
+        self.animation.invalidate_onion_cache();
+        self.mark_dirty_all();
+        self.push_history("Reorder Frame");
     }
 
     pub fn reverse_frames(&mut self) {
@@ -463,9 +569,9 @@ impl Document {
         let frame = &self.animation.frames[self.animation.current_frame];
         self.layers = frame.layers.clone();
         self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
+        self.animation.invalidate_onion_cache();
         self.mark_dirty_all();
-        self.update_composite();
-        self.animation.revision = self.animation.revision.wrapping_add(1);
+        self.push_history("Reverse Animation Frames");
     }
 
     /// Step animation playback by `dt` seconds; switches active frame when due. Returns true if playing.
@@ -727,7 +833,27 @@ impl Document {
         self.push_history("Align Layer");
     }
 
-    // --- Image-wide geometry operations ---
+    // --- Image-wide geometry operations (applied consistently across ALL animation frames & Base Image!) ---
+
+    fn transform_other_frames_and_base<F>(&mut self, mut f: F, new_w: u32, new_h: u32)
+    where
+        F: FnMut(&mut [Layer]),
+    {
+        let cur = self.animation.current_frame;
+        for (idx, frame) in self.animation.frames.iter_mut().enumerate() {
+            if idx != cur {
+                f(&mut frame.layers);
+                frame.refresh_thumb(new_w, new_h);
+            }
+        }
+        if let Some(base) = &mut self.animation.base_layers {
+            f(base);
+            let flat = Compositor::flatten(base, new_w, new_h);
+            self.animation.base_thumb = Some(flat.make_thumbnail(40));
+        }
+        self.animation.invalidate_onion_cache();
+        self.animation.revision = self.animation.revision.wrapping_add(1);
+    }
 
     pub fn crop_to_selection(&mut self) -> bool {
         let Some(bounds) = self.selection.bounds else {
@@ -737,23 +863,30 @@ impl Document {
         if r.is_empty() {
             return false;
         }
-        for layer in &mut self.layers {
-            layer.surface = layer.surface.copy_rect(r);
-            if let Some(m) = &layer.mask {
-                let mut nm = vec![0u8; (r.w as usize) * (r.h as usize)];
-                for dy in 0..r.h as usize {
-                    let src_start = (r.y as usize + dy) * (self.width as usize) + r.x as usize;
-                    let dst_start = dy * (r.w as usize);
-                    nm[dst_start..dst_start + r.w as usize]
-                        .copy_from_slice(&m[src_start..src_start + r.w as usize]);
+        let old_w = self.width as usize;
+        let crop_layers = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface = layer.surface.copy_rect(r);
+                if let Some(m) = &layer.mask {
+                    let mut nm = vec![0u8; (r.w as usize) * (r.h as usize)];
+                    for dy in 0..r.h as usize {
+                        let src_start = (r.y as usize + dy) * old_w + r.x as usize;
+                        let dst_start = dy * (r.w as usize);
+                        nm[dst_start..dst_start + r.w as usize]
+                            .copy_from_slice(&m[src_start..src_start + r.w as usize]);
+                    }
+                    layer.mask = Some(nm);
                 }
-                layer.mask = Some(nm);
+                layer.rasterize();
+                layer.mark_modified();
             }
-            layer.rasterize();
-            layer.mark_modified();
-        }
-        self.width = r.w as u32;
-        self.height = r.h as u32;
+        };
+        crop_layers(&mut self.layers);
+        let nw = r.w as u32;
+        let nh = r.h as u32;
+        self.transform_other_frames_and_base(crop_layers, nw, nh);
+        self.width = nw;
+        self.height = nh;
         self.selection.resize_empty(self.width, self.height);
         self.mark_dirty_all();
         self.push_history("Crop to Selection");
@@ -763,19 +896,25 @@ impl Document {
     pub fn resize_image(&mut self, new_w: u32, new_h: u32, method: ResampleMethod) {
         let w = new_w.clamp(1, 16384);
         let h = new_h.clamp(1, 16384);
-        for layer in &mut self.layers {
-            layer.surface = layer.surface.resize(w, h, method);
-            if let Some(m) = &layer.mask {
-                let mut mask_surf = Surface::new(self.width, self.height);
-                for (i, &v) in m.iter().enumerate() {
-                    mask_surf.data[i * 4 + 3] = v;
+        let old_w = self.width;
+        let old_h = self.height;
+        let resize_layers = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface = layer.surface.resize(w, h, method);
+                if let Some(m) = &layer.mask {
+                    let mut mask_surf = Surface::new(old_w, old_h);
+                    for (i, &v) in m.iter().enumerate() {
+                        mask_surf.data[i * 4 + 3] = v;
+                    }
+                    let resized = mask_surf.resize(w, h, method);
+                    layer.mask = Some(resized.data.chunks_exact(4).map(|p| p[3]).collect());
                 }
-                let resized = mask_surf.resize(w, h, method);
-                layer.mask = Some(resized.data.chunks_exact(4).map(|p| p[3]).collect());
+                layer.rasterize();
+                layer.mark_modified();
             }
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        };
+        resize_layers(&mut self.layers);
+        self.transform_other_frames_and_base(resize_layers, w, h);
         self.width = w;
         self.height = h;
         self.selection.resize_empty(w, h);
@@ -786,39 +925,45 @@ impl Document {
     pub fn resize_canvas(&mut self, new_w: u32, new_h: u32, anchor_x: i32, anchor_y: i32, bg: ColorRgba) {
         let w = new_w.clamp(1, 16384);
         let h = new_h.clamp(1, 16384);
+        let old_w = self.width;
+        let old_h = self.height;
         let ox = match anchor_x {
             -1 => 0,
-            1 => w as i32 - self.width as i32,
-            _ => (w as i32 - self.width as i32) / 2,
+            1 => w as i32 - old_w as i32,
+            _ => (w as i32 - old_w as i32) / 2,
         };
         let oy = match anchor_y {
             -1 => 0,
-            1 => h as i32 - self.height as i32,
-            _ => (h as i32 - self.height as i32) / 2,
+            1 => h as i32 - old_h as i32,
+            _ => (h as i32 - old_h as i32) / 2,
         };
-        for (idx, layer) in self.layers.iter_mut().enumerate() {
-            let fill = if idx == 0 { bg } else { ColorRgba::TRANSPARENT };
-            layer.surface = layer.surface.resize_canvas(w, h, ox, oy, fill);
-            if let Some(m) = &layer.mask {
-                let mut nm = vec![255u8; (w as usize) * (h as usize)];
-                for sy in 0..self.height as i32 {
-                    let dy = sy + oy;
-                    if dy < 0 || dy >= h as i32 {
-                        continue;
-                    }
-                    for sx in 0..self.width as i32 {
-                        let dx = sx + ox;
-                        if dx >= 0 && dx < w as i32 {
-                            nm[dy as usize * w as usize + dx as usize] =
-                                m[sy as usize * self.width as usize + sx as usize];
+        let canvas_layers = |layers: &mut [Layer]| {
+            for (idx, layer) in layers.iter_mut().enumerate() {
+                let fill = if idx == 0 { bg } else { ColorRgba::TRANSPARENT };
+                layer.surface = layer.surface.resize_canvas(w, h, ox, oy, fill);
+                if let Some(m) = &layer.mask {
+                    let mut nm = vec![255u8; (w as usize) * (h as usize)];
+                    for sy in 0..old_h as i32 {
+                        let dy = sy + oy;
+                        if dy < 0 || dy >= h as i32 {
+                            continue;
+                        }
+                        for sx in 0..old_w as i32 {
+                            let dx = sx + ox;
+                            if dx >= 0 && dx < w as i32 {
+                                nm[dy as usize * w as usize + dx as usize] =
+                                    m[sy as usize * old_w as usize + sx as usize];
+                            }
                         }
                     }
+                    layer.mask = Some(nm);
                 }
-                layer.mask = Some(nm);
+                layer.rasterize();
+                layer.mark_modified();
             }
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        };
+        canvas_layers(&mut self.layers);
+        self.transform_other_frames_and_base(canvas_layers, w, h);
         self.width = w;
         self.height = h;
         self.selection.resize_empty(w, h);
@@ -827,59 +972,79 @@ impl Document {
     }
 
     pub fn flip_horizontal(&mut self) {
-        for layer in &mut self.layers {
-            layer.surface.flip_horizontal();
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        let op = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface.flip_horizontal();
+                layer.rasterize();
+                layer.mark_modified();
+            }
+        };
+        op(&mut self.layers);
+        self.transform_other_frames_and_base(op, self.width, self.height);
         self.selection.clear();
         self.mark_dirty_all();
         self.push_history("Flip Horizontal");
     }
 
     pub fn flip_vertical(&mut self) {
-        for layer in &mut self.layers {
-            layer.surface.flip_vertical();
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        let op = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface.flip_vertical();
+                layer.rasterize();
+                layer.mark_modified();
+            }
+        };
+        op(&mut self.layers);
+        self.transform_other_frames_and_base(op, self.width, self.height);
         self.selection.clear();
         self.mark_dirty_all();
         self.push_history("Flip Vertical");
     }
 
     pub fn rotate_90_cw(&mut self) {
-        for layer in &mut self.layers {
-            layer.surface = layer.surface.rotate_90_cw();
-            layer.mask = None;
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        let op = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface = layer.surface.rotate_90_cw();
+                layer.mask = None;
+                layer.rasterize();
+                layer.mark_modified();
+            }
+        };
+        op(&mut self.layers);
         std::mem::swap(&mut self.width, &mut self.height);
+        self.transform_other_frames_and_base(op, self.width, self.height);
         self.selection.resize_empty(self.width, self.height);
         self.mark_dirty_all();
         self.push_history("Rotate 90° Clockwise");
     }
 
     pub fn rotate_90_ccw(&mut self) {
-        for layer in &mut self.layers {
-            layer.surface = layer.surface.rotate_90_ccw();
-            layer.mask = None;
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        let op = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface = layer.surface.rotate_90_ccw();
+                layer.mask = None;
+                layer.rasterize();
+                layer.mark_modified();
+            }
+        };
+        op(&mut self.layers);
         std::mem::swap(&mut self.width, &mut self.height);
+        self.transform_other_frames_and_base(op, self.width, self.height);
         self.selection.resize_empty(self.width, self.height);
         self.mark_dirty_all();
         self.push_history("Rotate 90° Counter-Clockwise");
     }
 
     pub fn rotate_180(&mut self) {
-        for layer in &mut self.layers {
-            layer.surface = layer.surface.rotate_180();
-            layer.rasterize();
-            layer.mark_modified();
-        }
+        let op = |layers: &mut [Layer]| {
+            for layer in layers {
+                layer.surface = layer.surface.rotate_180();
+                layer.rasterize();
+                layer.mark_modified();
+            }
+        };
+        op(&mut self.layers);
+        self.transform_other_frames_and_base(op, self.width, self.height);
         self.selection.clear();
         self.mark_dirty_all();
         self.push_history("Rotate 180°");

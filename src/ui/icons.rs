@@ -315,6 +315,18 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, tool: ToolId, active: bool
             painter.circle_filled(pos2(c.x + s * 0.78, c.y + s * 0.77), 2.1, accent);
             painter.circle_filled(pos2(c.x - s * 0.78, c.y - s * 0.53), 2.1, accent);
         }
+        ToolId::VectorLogo => {
+            // Overlapping Boolean shapes (Circle + Diamond cutout + SVG sparkle)
+            painter.circle_stroke(pos2(c.x - s * 0.25, c.y - s * 0.2), s * 0.55, st);
+            let dia = vec![
+                pos2(c.x + s * 0.28, c.y - s * 0.35),
+                pos2(c.x + s * 0.82, c.y + s * 0.2),
+                pos2(c.x + s * 0.28, c.y + s * 0.75),
+                pos2(c.x - s * 0.26, c.y + s * 0.2),
+            ];
+            painter.add(Shape::closed_line(dia, st_acc));
+            painter.circle_filled(pos2(c.x + s * 0.28, c.y + s * 0.2), 2.0, accent);
+        }
     }
 }
 

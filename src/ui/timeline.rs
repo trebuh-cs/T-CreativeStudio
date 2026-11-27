@@ -13,10 +13,15 @@ use super::{draw_checkerboard, TPX_EMERALD, TPX_MINT};
 pub enum TimelineAction {
     SwitchFrame(usize),
     AddBlankFrame,
+    AddFrameFromBase,
+    AddEmptyTransparentFrame,
     DuplicateFrame,
     DeleteFrame(usize),
     MoveFrame(usize, usize),
     ReverseFrames,
+    SetBaseFromFrame,
+    SetBaseFromLayer,
+    ClearBaseImage,
     TogglePlay,
     ExportGif,
     OpenSpriteSheetDialog,
@@ -234,12 +239,58 @@ impl TimelineUiState {
                         }
                         if ui
                             .checkbox(&mut doc.animation.onion_tint_colors, "Tint")
-                            .on_hover_text("Blue/Red tint vs natural frame colors")
+                            .on_hover_text("Cool Blue / Warm Coral tint vs natural frame colors")
+                            .changed()
+                        {
+                            actions.push(TimelineAction::OnionChanged);
+                        }
+                        if ui
+                            .checkbox(&mut doc.animation.onion_on_top, "On Top")
+                            .on_hover_text("Draw onion ghosts on top of active frame (essential when using an opaque background!)")
+                            .changed()
+                        {
+                            actions.push(TimelineAction::OnionChanged);
+                        }
+                        if ui
+                            .checkbox(&mut doc.animation.onion_skip_bg, "Skip BG")
+                            .on_hover_text("Automatically hide static background layers / Base Image from onion ghosts")
                             .changed()
                         {
                             actions.push(TimelineAction::OnionChanged);
                         }
                     }
+
+                    ui.separator();
+
+                    // Base Image controls (create new frames starting from a Base Image!)
+                    let has_base = doc.animation.base_layers.is_some();
+                    ui.menu_button(
+                        RichText::new(if has_base { "Base [ON]" } else { "Base Image" })
+                            .size(11.0)
+                            .color(if has_base { TPX_EMERALD } else { ui.visuals().text_color() }),
+                        |ui| {
+                            if ui.button("Set Current Frame as Base Image").clicked() {
+                                actions.push(TimelineAction::SetBaseFromFrame);
+                                ui.close_menu();
+                            }
+                            if ui.button("Set Active Layer as Base Image").clicked() {
+                                actions.push(TimelineAction::SetBaseFromLayer);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.checkbox(
+                                &mut doc.animation.new_frame_uses_base,
+                                "'+ Frame' starts from Base Image",
+                            );
+                            if has_base {
+                                ui.separator();
+                                if ui.button("Clear Base Image").clicked() {
+                                    actions.push(TimelineAction::ClearBaseImage);
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("x").on_hover_text("Hide Animation Timeline (F11)").clicked() {
@@ -284,10 +335,26 @@ impl TimelineUiState {
                     // Left compact vertical action column
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
+                        let has_base = doc.animation.base_layers.is_some();
                         ui.horizontal(|ui| {
-                            if ui
+                            if has_base {
+                                if ui
+                                    .button(RichText::new("+ Base").size(11.0).strong().color(TPX_EMERALD))
+                                    .on_hover_text("Add new frame starting from your Base Image + fresh Ink layer!")
+                                    .clicked()
+                                {
+                                    actions.push(TimelineAction::AddFrameFromBase);
+                                }
+                                if ui
+                                    .button(RichText::new("+ Blank").size(11.0))
+                                    .on_hover_text("Add completely empty transparent frame")
+                                    .clicked()
+                                {
+                                    actions.push(TimelineAction::AddEmptyTransparentFrame);
+                                }
+                            } else if ui
                                 .button(RichText::new("+ Frame").size(11.0).strong().color(TPX_EMERALD))
-                                .on_hover_text("Add a blank new animation frame")
+                                .on_hover_text("Add a new animation frame (set a Base Image above to start frames from a scene!)")
                                 .clicked()
                             {
                                 actions.push(TimelineAction::AddBlankFrame);

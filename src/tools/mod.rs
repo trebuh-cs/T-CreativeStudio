@@ -7,6 +7,7 @@ pub mod retouch;
 pub mod shapes;
 pub mod text;
 pub mod transform;
+pub mod vector_logo;
 pub mod warp;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ pub use brushes::{BrushCategory, BrushPreset, CustomBrushTip, SymmetryMode};
 pub use pen::{PenNode, VectorPath};
 pub use retouch::LiquifyMode;
 pub use transform::PerspectiveTransform;
+pub use vector_logo::{BooleanOp, LogoNode, LogoShapeKind, VectorEditMode, VectorLayerData};
 pub use warp::MeshWarp;
 
 /// Feature #5: Color Harmony rules for the HSV Color Wheel!
@@ -94,10 +96,11 @@ pub enum ToolId {
     PerspectiveWarp,
     VectorPen,
     MeshWarp,
+    VectorLogo,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 28] = [
+    pub const ALL: [ToolId; 29] = [
         ToolId::RectSelect,
         ToolId::MoveSelectedPixels,
         ToolId::LassoSelect,
@@ -126,6 +129,7 @@ impl ToolId {
         ToolId::PerspectiveWarp,
         ToolId::VectorPen,
         ToolId::MeshWarp,
+        ToolId::VectorLogo,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -158,6 +162,7 @@ impl ToolId {
             Self::PerspectiveWarp => "Perspective Transform",
             Self::VectorPen => "Vector Pen (Bézier Path)",
             Self::MeshWarp => "Mesh Warp (3x3 / 4x4)",
+            Self::VectorLogo => "SVG Logo Studio (Booleans & Spline Bend)",
         }
     }
 
@@ -191,6 +196,7 @@ impl ToolId {
             Self::PerspectiveWarp => "V",
             Self::VectorPen => "A",
             Self::MeshWarp => "D",
+            Self::VectorLogo => "Y",
         }
     }
 
@@ -224,6 +230,7 @@ impl ToolId {
             Self::PerspectiveWarp => "Drag any of the 4 corners independently for true perspective warp! Enter to commit.",
             Self::VectorPen => "Click to add corner nodes, Click+Drag to pull Bezier curve handles! Click node 1 to close, Enter to stroke.",
             Self::MeshWarp => "Drag any lattice control point to smoothly bend and warp the layer! Enter to commit, Esc to cancel.",
+            Self::VectorLogo => "SVG Logo Studio: Drag to create/move shapes, bend arrows/shapes with Spline Bend, combine with Union/Subtract/Intersect/XOR!",
         }
     }
 }
@@ -379,6 +386,9 @@ pub struct ToolSettings {
     pub curve_spline_mode: bool,   // Paint.NET smooth 4-point Spline mode (default true!) vs Cubic Bezier
     pub color_harmony: ColorHarmony,
     pub mesh_warp_grid: usize,     // 3 (3x3) or 4 (4x4)
+    pub logo_shape_kind: LogoShapeKind,
+    pub logo_boolean_op: BooleanOp,
+    pub vector_edit_mode: VectorEditMode,
 
     pub antialiasing: bool,
     pub alpha_blending: bool,
@@ -422,6 +432,9 @@ impl Default for ToolSettings {
             curve_spline_mode: true,
             color_harmony: ColorHarmony::None,
             mesh_warp_grid: 4,
+            logo_shape_kind: LogoShapeKind::Arrow,
+            logo_boolean_op: BooleanOp::Normal,
+            vector_edit_mode: VectorEditMode::Transform,
             antialiasing: true,
             alpha_blending: true,
             tolerance: 25.0,

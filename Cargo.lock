@@ -2722,29 +2722,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "paintit"
-version = "0.3.0"
-dependencies = [
- "ab_glyph",
- "arboard",
- "directories",
- "eframe",
- "egui",
- "env_logger",
- "flate2",
- "fontdb",
- "image",
- "log",
- "psd",
- "rayon",
- "resvg",
- "rfd",
- "serde",
- "serde_json",
- "winresource",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3674,6 +3651,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "t-creative-studio"
+version = "0.4.0"
+dependencies = [
+ "ab_glyph",
+ "arboard",
+ "directories",
+ "eframe",
+ "egui",
+ "env_logger",
+ "flate2",
+ "fontdb",
+ "image",
+ "log",
+ "psd",
+ "rayon",
+ "resvg",
+ "rfd",
+ "serde",
+ "serde_json",
+ "winresource",
 ]
 
 [[package]]

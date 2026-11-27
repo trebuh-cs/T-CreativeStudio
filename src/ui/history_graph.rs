@@ -90,16 +90,25 @@ impl HistoryGraphWindow {
                         RichText::new("Tree Settings").strong(),
                     );
                     ui.separator();
+                    let used_mb = doc.history.total_memory_bytes() as f64 / (1024.0 * 1024.0);
+                    let max_mb = global_settings.max_memory_mb.max(10) as f64;
+                    let mem_col = if used_mb / max_mb > 0.85 {
+                        Color32::from_rgb(255, 130, 90)
+                    } else {
+                        TPX_MINT
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "{} timelines  |  {} snapshots  |  Undo streak: {}/{}",
+                            "{} timelines  |  {} snapshots  |  {:.2} / {:.0} MB  |  Undo: {}/{}",
                             doc.history.branches.len(),
                             doc.history.nodes.len(),
+                            used_mb,
+                            max_mb,
                             doc.history.undo_streak,
                             global_settings.min_undo_for_branch
                         ))
                         .size(11.5)
-                        .color(TPX_MINT),
+                        .color(mem_col),
                     );
                 });
                 ui.separator();
@@ -478,7 +487,7 @@ impl HistoryGraphWindow {
         );
         ui.label(
             RichText::new(
-                "When you press Ctrl+Z multiple times and start editing again, PaintIt automatically \
+                "When you press Ctrl+Z multiple times and start editing again, T-CreativeStudio automatically \
                  forks a new Alternate Timeline instead of erasing your old redo history!",
             )
             .weak()
@@ -487,10 +496,43 @@ impl HistoryGraphWindow {
         ui.add_space(10.0);
 
         let mut changed = false;
+        let used_mb = doc.history.total_memory_bytes() as f64 / (1024.0 * 1024.0);
+        let pct = (used_mb / settings.max_memory_mb.max(1) as f64).clamp(0.0, 1.0) as f32;
+        ui.add(
+            egui::ProgressBar::new(pct)
+                .text(format!(
+                    "Project History Memory: {:.2} MB / {} MB ({} snapshots)",
+                    used_mb,
+                    settings.max_memory_mb,
+                    doc.history.nodes.len()
+                ))
+                .fill(if pct > 0.85 {
+                    Color32::from_rgb(220, 90, 65)
+                } else {
+                    Color32::from_rgb(26, 140, 82)
+                }),
+        );
+        ui.add_space(8.0);
+
         egui::Grid::new("alt_history_settings_grid")
             .num_columns(3)
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
+                ui.label(RichText::new("Max Memory per Project:").strong().color(TPX_EMERALD));
+                if ui
+                    .add(
+                        DragValue::new(&mut settings.max_memory_mb)
+                            .range(10..=2048)
+                            .speed(5)
+                            .suffix(" MB"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label(RichText::new("Compressed RAM budget per document (default: 100 MB; unchanged layers & frames share memory!)").weak().size(11.0));
+                ui.end_row();
+
                 ui.label(RichText::new("Auto-Fork Undo Threshold:").strong());
                 if ui
                     .add(
@@ -509,56 +551,56 @@ impl HistoryGraphWindow {
                 if ui
                     .add(
                         DragValue::new(&mut settings.max_tree_length)
-                            .range(15..=500)
+                            .range(15..=2000)
                             .suffix(" steps"),
                     )
                     .changed()
                 {
                     changed = true;
                 }
-                ui.label(RichText::new("Maximum undo steps kept per timeline (default: 120)").weak().size(11.0));
+                ui.label(RichText::new("Maximum undo steps kept per timeline (default: 500)").weak().size(11.0));
                 ui.end_row();
 
                 ui.label(RichText::new("Max Alternate Branches:").strong());
                 if ui
                     .add(
                         DragValue::new(&mut settings.max_branches)
-                            .range(2..=40)
+                            .range(2..=100)
                             .suffix(" branches"),
                     )
                     .changed()
                 {
                     changed = true;
                 }
-                ui.label(RichText::new("Oldest inactive branch is pruned when exceeded (default: 12)").weak().size(11.0));
+                ui.label(RichText::new("Oldest inactive branch is pruned when exceeded (default: 32)").weak().size(11.0));
                 ui.end_row();
 
                 ui.label(RichText::new("Max Inactive Branch Age:").strong());
                 if ui
                     .add(
                         DragValue::new(&mut settings.max_branch_age_mins)
-                            .range(0..=1440)
+                            .range(0..=10080)
                             .suffix(" min"),
                     )
                     .changed()
                 {
                     changed = true;
                 }
-                ui.label(RichText::new("Auto-expire unused branches after N minutes; 0 = Never (default: 180)").weak().size(11.0));
+                ui.label(RichText::new("Auto-expire unused branches after N minutes; 0 = Never (default: 1440 = 24h)").weak().size(11.0));
                 ui.end_row();
 
-                ui.label(RichText::new("Max Total Snapshots (RAM Cap):").strong());
+                ui.label(RichText::new("Max Total Snapshots:").strong());
                 if ui
                     .add(
                         DragValue::new(&mut settings.max_total_nodes)
-                            .range(40..=1200)
+                            .range(50..=5000)
                             .suffix(" nodes"),
                     )
                     .changed()
                 {
                     changed = true;
                 }
-                ui.label(RichText::new("Global snapshot cap across all timelines (default: 350)").weak().size(11.0));
+                ui.label(RichText::new("Global snapshot count cap across all timelines (default: 2000)").weak().size(11.0));
                 ui.end_row();
             });
 
