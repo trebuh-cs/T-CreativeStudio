@@ -467,6 +467,8 @@ pub struct ExternalTextures3D<'a> {
     pub active_obj_base_z: Option<HashMap<u64, f32>>,
     /// Optional override world position for the Blender Move+Rotate+Scale gizmo (used when moving ANY 2D/Video/Image clip in 3D space!).
     pub gizmo_override_pos: Option<Vec3>,
+    /// Force opaque 3D studio sky gradient (prevents underlying 2D `doc.layers` from bleeding through as a ghost immovable duplicate!).
+    pub opaque_studio_bg: bool,
     /// Fast adaptive interactive resolution while dragging/orbiting/playing!
     pub interactive_fast: bool,
 }
@@ -479,6 +481,7 @@ impl<'a> Default for ExternalTextures3D<'a> {
             screen_planes: Vec::new(),
             active_obj_base_z: None,
             gizmo_override_pos: None,
+            opaque_studio_bg: false,
             interactive_fast: false,
         }
     }

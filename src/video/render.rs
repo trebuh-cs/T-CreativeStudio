@@ -285,7 +285,7 @@ fn sample_clip_source(
                 let non_3d: Vec<crate::engine::Layer> = doc
                     .layers
                     .iter()
-                    .filter(|l| !l.is_scene3d() && !l.is_video() && l.visible)
+                    .filter(|l| !l.is_scene3d() && !l.is_video() && !l.name.starts_with("Draw #") && l.visible)
                     .cloned()
                     .collect();
                 Some(Compositor::flatten(&non_3d, doc.width, doc.height))
@@ -293,7 +293,7 @@ fn sample_clip_source(
                 let non_3d: Vec<crate::engine::Layer> = fr
                     .layers
                     .iter()
-                    .filter(|l| !l.is_scene3d() && !l.is_video() && l.visible)
+                    .filter(|l| !l.is_scene3d() && !l.is_video() && !l.name.starts_with("Draw #") && l.visible)
                     .cloned()
                     .collect();
                 Some(Compositor::flatten(&non_3d, doc.width, doc.height))

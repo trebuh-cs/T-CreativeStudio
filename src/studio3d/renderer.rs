@@ -342,8 +342,14 @@ fn render_scene_3d_internal(
     let eye = scene.camera.eye_position();
     let vp = scene.camera.view_proj(aspect);
 
-    // 1. Optional Background Sky Gradient (always shown when orbited into 3D space or when transparent_bg == false!)
-    if !scene.transparent_bg || (!cam_is_front && !ext_tex.screen_planes.is_empty()) {
+    // 1. Background Sky Gradient:
+    //    Drawn whenever transparent_bg is off, camera is orbited, ANY 2D/Video plane was moved/rotated/scaled in 3D,
+    //    OR `ext_tex.opaque_studio_bg` is requested — guarantees ZERO ghost immovable layers ever bleed through from underneath!
+    let any_plane_3d = ext_tex.screen_planes.iter().any(|p| !p.is_flat_screen_locked());
+    if !scene.transparent_bg
+        || ext_tex.opaque_studio_bg
+        || ((!cam_is_front || any_plane_3d) && !ext_tex.screen_planes.is_empty())
+    {
         let top = scene.sky_top;
         let bot = scene.sky_bottom;
         surf.data

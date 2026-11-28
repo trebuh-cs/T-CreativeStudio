@@ -1458,6 +1458,25 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
     assert!((scene.camera.yaw_deg - 45.0).abs() < 0.1, "R must snap viewport back to keyframed camera (45°)!");
     scene.reset_camera_to_standard();
     assert!(scene.camera.is_front_default(), "Ctrl+R must ALWAYS reset camera to standard front!");
+
+    // 5. v2.3.1 Regression Check: Moving a 2D Image Plane to X = +6.0 in 3D space (while camera is Front!)
+    //    MUST render an opaque 3D studio sky at screen center (NOT transparent alpha=0 that lets a ghost duplicate bleed through)!
+    let mut ext_moved = ExternalTextures3D::default();
+    ext_moved.screen_planes.push(ScreenPlane3D {
+        clip_id: Some(99),
+        front: &front_red,
+        back: Some(&back_blue),
+        back_color: ColorRgba::BLACK,
+        pos_3d: crate::studio3d::Vec3::new(12.0, 0.0, 0.0), // Moved far off-screen to the right!
+        rot_3d_deg: crate::studio3d::Vec3::ZERO,
+        scale_3d: crate::studio3d::Vec3::ONE,
+        perspective_3d: false,
+        opacity: 1.0,
+    });
+    let r_moved = render_scene_3d(&scene, 200, 120, false, &ext_moved);
+    let px_center = r_moved.get_pixel(100, 60);
+    assert_eq!(px_center[3], 255, "Moved 3D plane must render opaque 3D background so NO ghost immovable duplicate bleeds through!");
+    assert!(px_center[0] < 60, "Center must be dark 3D studio sky, NOT the red plane that was moved away (got {:?})!", px_center);
 }
 
 #[test]

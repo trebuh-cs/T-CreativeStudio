@@ -2576,6 +2576,33 @@ impl PaintItApp {
             for (oid, oname) in objs {
                 self.video_project.ensure_3d_object_clip(oid, oname, 0.0, 6.0);
             }
+            // Ensure the 2D canvas image itself lives as a SINGLE 3D-movable clip on a `2D / Image` track
+            // (instead of a separate immovable base plane that duplicates your drawing!).
+            if let Some(doc) = self.active_doc() {
+                let did = doc.id;
+                let has_anim_clip = self.video_project.clips.iter().any(|c| {
+                    matches!(c.source, VideoClipSource::AnimFrame { doc_id, .. } if doc_id == did)
+                });
+                if !has_anim_clip {
+                    if doc.animation.frames.len() > 1 {
+                        let nf = doc.animation.frames.len();
+                        let fps = doc.animation.fps;
+                        self.video_project.ensure_anim_frame_clips(did, nf, fps);
+                    } else {
+                        let ins = self.video_project.tracks.len();
+                        let tr = self.video_project.insert_track_at(ins, VideoTrackKind::Drawing2D, None);
+                        let clip = VideoClip::new(
+                            0,
+                            "2D Canvas",
+                            tr,
+                            0.0,
+                            6.0,
+                            VideoClipSource::AnimFrame { doc_id: did, frame_idx: 0 },
+                        );
+                        self.video_project.add_clip(clip);
+                    }
+                }
+            }
             self.set_toast(
                 "3D Space ON — Scroll zooms camera · RMB Orbit 360° · R resets to Camera · Ctrl+R Standard Front!".into(),
             );
@@ -2852,8 +2879,11 @@ impl PaintItApp {
         let Some(doc) = self.documents.get(self.active_doc_idx) else {
             return;
         };
+        let active_doc_id = doc.id;
         let has_video_layers = doc.layers.iter().any(|l| l.is_video());
         let has_3d_layers = doc.layers.iter().any(|l| l.is_scene3d());
+        let has_visible_3d = doc.layers.iter().any(|l| l.is_scene3d() && l.visible);
+        let scene3d_owns_unified = has_visible_3d && self.scene_3d.show_2d_screen_in_3d;
         let has_draw_clips = self.video_project.clips.iter().any(|c| c.is_drawing_overlay());
         if !has_video_layers && !has_3d_layers && !has_draw_clips {
             return;
@@ -2881,7 +2911,10 @@ impl PaintItApp {
         }
         self.last_unified_sync_key = sync_key;
 
-        // 0. Show/Hide transparent `Draw #<cid>` layers based on whether playhead is inside their timeline stretch!
+        // 0. Show/Hide transparent `Draw #<cid>` layers:
+        //    - When `scene3d_owns_unified` is true, `3D Scene` ALREADY renders every `DrawingOverlay` in true 3D Z-space,
+        //      so keep the raw `Draw #<cid>` layer hidden during 2D compositing (prevents ghost double-draw!).
+        //    - In pure 2D mode, show `Draw #<cid>` strictly while playhead is inside its timeline stretch!
         if has_draw_clips {
             let vis_states: Vec<(String, bool)> = self
                 .video_project
@@ -2890,7 +2923,10 @@ impl PaintItApp {
                 .filter(|c| c.is_drawing_overlay())
                 .map(|c| {
                     let track_vis = self.video_project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(true);
-                    let active = track_vis && ph >= c.start_secs - 1e-4 && ph < c.end_secs() + 1e-4;
+                    let active = !scene3d_owns_unified
+                        && track_vis
+                        && ph >= c.start_secs - 1e-4
+                        && ph < c.end_secs() + 1e-4;
                     (format!("Draw #{}", c.id), active)
                 })
                 .collect();
@@ -2913,7 +2949,9 @@ impl PaintItApp {
         self.scene_3d
             .apply_timeline_time_with_clips(ph, &obj_clip_starts, true);
 
-        // 2. Render each live `LayerKind::Video { clip_id }` directly into its layer surface
+        // 2. Render each active timeline visual clip ONCE into `clip_surfaces`!
+        //    When `scene3d_owns_unified` is true, clear stationary `LayerKind::Video` surfaces in `doc.layers`
+        //    so moving/rotating a clip in 3D space NEVER leaves a ghost immovable copy bleeding through behind it!
         let mut rendered_video_layers: Vec<(usize, Surface)> = Vec::new();
         let mut clip_surfaces: HashMap<u64, Surface> = HashMap::new();
         {
@@ -2934,10 +2972,14 @@ impl PaintItApp {
             if let Some(doc_ref) = self.documents.get(self.active_doc_idx) {
                 for (idx, layer) in doc_ref.layers.iter().enumerate() {
                     if let LayerKind::Video { clip_id } = layer.kind {
-                        let surf = clip_surfaces
-                            .get(&clip_id)
-                            .cloned()
-                            .unwrap_or_else(|| Surface::new(doc_w, doc_h));
+                        let surf = if scene3d_owns_unified {
+                            Surface::new(doc_w, doc_h)
+                        } else {
+                            clip_surfaces
+                                .get(&clip_id)
+                                .cloned()
+                                .unwrap_or_else(|| Surface::new(doc_w, doc_h))
+                        };
                         rendered_video_layers.push((idx, surf));
                     }
                 }
@@ -2955,12 +2997,17 @@ impl PaintItApp {
         //    - True Z-Depth Intersection between 2D Screen / Video Layers & 3D Meshes!
         //    - Full 3D World Position/Rotation/Scale for EVERY Timeline Clip (2D Image, Drawing, Video, Text, 3D)!
         //    - Double-Sided 2D Screen in 3D Space when camera orbits (with custom Back-Side Texture!)
+        //    - ZERO duplicate immovable base plane!
         if has_3d_layers {
             let mut ext_video: HashMap<u64, Surface> = HashMap::new();
             let mut ext_2d: HashMap<u64, Surface> = HashMap::new();
             let mut base_2d_screen: Option<Surface> = None;
             let mut back_screen_surf: Option<Surface> = None;
             let mut back_screen_color = self.scene_3d.screen_back_color;
+
+            let has_any_anim_frame_clip = self.video_project.clips.iter().any(|c| {
+                matches!(c.source, VideoClipSource::AnimFrame { doc_id, .. } if doc_id == active_doc_id)
+            });
 
             {
                 let rctx = VideoRenderContext {
@@ -2994,21 +3041,29 @@ impl PaintItApp {
                     }
                 }
 
-                // Build flat 2D base screen (all non-3D, non-video visible layers!) to embed in 3D space at Z=0!
+                // Only build fallback `base_2d_screen` if the 2D canvas is NOT already represented by an `AnimFrame` clip
+                // (and ALWAYS exclude `"Draw #"` layers so `DrawingOverlay` clips are NEVER duplicated!).
                 if self.scene_3d.show_2d_screen_in_3d {
-                    if let Some(doc_ref) = self.documents.get(self.active_doc_idx) {
-                        let non_3d_layers: Vec<Layer> = doc_ref
-                            .layers
-                            .iter()
-                            .filter(|l| !l.is_scene3d() && !l.is_video() && l.visible)
-                            .cloned()
-                            .collect();
-                        if !non_3d_layers.is_empty() {
-                            base_2d_screen = Some(crate::engine::Compositor::flatten(
-                                &non_3d_layers,
-                                doc_w,
-                                doc_h,
-                            ));
+                    if !has_any_anim_frame_clip {
+                        if let Some(doc_ref) = self.documents.get(self.active_doc_idx) {
+                            let non_3d_layers: Vec<Layer> = doc_ref
+                                .layers
+                                .iter()
+                                .filter(|l| {
+                                    !l.is_scene3d()
+                                        && !l.is_video()
+                                        && !l.name.starts_with("Draw #")
+                                        && l.visible
+                                })
+                                .cloned()
+                                .collect();
+                            if !non_3d_layers.is_empty() {
+                                base_2d_screen = Some(crate::engine::Compositor::flatten(
+                                    &non_3d_layers,
+                                    doc_w,
+                                    doc_h,
+                                ));
+                            }
                         }
                     }
                     // Resolve Back-of-Screen texture for 180° orbit!
@@ -3017,7 +3072,13 @@ impl PaintItApp {
                             back_screen_color = *col;
                         }
                         crate::studio3d::ScreenBackTexture::MirrorFront => {
-                            back_screen_surf = base_2d_screen.clone();
+                            back_screen_surf = base_2d_screen.clone().or_else(|| {
+                                self.video_project
+                                    .clips
+                                    .iter()
+                                    .find(|c| matches!(c.source, VideoClipSource::AnimFrame { doc_id, .. } if doc_id == active_doc_id))
+                                    .and_then(|c| clip_surfaces.get(&c.id).cloned())
+                            });
                         }
                         crate::studio3d::ScreenBackTexture::CustomImage(s) => {
                             back_screen_surf = Some(s.clone());
@@ -3054,6 +3115,10 @@ impl PaintItApp {
                 ext_tex.layer_surfaces.insert(*k, v);
             }
             ext_tex.active_obj_base_z = Some(active_obj_base_z);
+            // Force opaque 3D studio sky whenever `2D Canvas` is a movable timeline clip or camera orbited —
+            // guarantees ZERO ghost immovable `Background` ever bleeds through behind moved/hidden/deleted planes!
+            ext_tex.opaque_studio_bg =
+                !self.scene_3d.camera.is_front_default() || has_any_anim_frame_clip;
             ext_tex.interactive_fast = self.is_3d_interacting || self.video_project.playing;
 
             // Embed 2D Base Screen + every active Video / Image / Drawing / AnimFrame / Text clip with its FULL 3D TRS!
@@ -3227,8 +3292,10 @@ impl PaintItApp {
                 Ok(mesh) => {
                     self.show_3d_overlay = true;
                     self.ensure_3d_layer_exists();
-                    self.scene_3d
+                    let oid = self.scene_3d
                         .add_custom_mesh(name.clone(), mesh, ColorRgba::from_rgb(175, 225, 200));
+                    let ph = self.video_project.playhead_secs;
+                    self.video_project.ensure_3d_object_clip(oid, name.clone(), ph, 6.0);
                     self.set_toast(format!("Imported 3D mesh '{name}.obj' into live 3D Scene!"));
                 }
                 Err(e) => self.set_toast(format!("OBJ drop failed: {e}")),
@@ -3237,12 +3304,13 @@ impl PaintItApp {
                 match video_io::import_video_file(&path, 24) {
                     Ok((frames, fps, audio)) => {
                         let dur = (frames.len() as f64 / fps.max(1.0) as f64).max(0.5);
-                        let tr = self.video_project.find_track_idx(VideoTrackKind::Video, false);
+                        let ph = self.video_project.playhead_secs;
+                        let tr = self.video_project.find_non_overlapping_track(VideoTrackKind::Video, ph, ph + dur, 0);
                         let mut clip = VideoClip::new(
                             0,
                             name.clone(),
                             tr,
-                            self.video_project.playhead_secs,
+                            ph,
                             dur,
                             VideoClipSource::FrameSequence {
                                 frames: Arc::new(frames),
@@ -3257,24 +3325,30 @@ impl PaintItApp {
                     Err(_) => self.open_path(path),
                 }
             }
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" if self.show_video_overlay && !self.show_2d_workspace => {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" if self.show_video_overlay || self.show_3d_overlay => {
                 if let Ok(img) = image::ImageReader::open(&path).and_then(|r| {
                     r.decode()
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
                 }) {
                     let surf = Surface::from_rgba_image(img.to_rgba8());
-                    let tr = self.video_project.find_track_idx(VideoTrackKind::Video, false);
+                    let ph = self.video_project.playhead_secs;
+                    let tr = self.video_project.find_non_overlapping_track(VideoTrackKind::Drawing2D, ph, ph + 4.0, 0);
                     let clip = VideoClip::new(
                         0,
                         name.clone(),
                         tr,
-                        self.video_project.playhead_secs,
+                        ph,
                         4.0,
                         VideoClipSource::Image(Arc::new(surf)),
                     );
                     let cid = self.video_project.add_clip(clip);
                     self.attach_video_clip_as_layer(cid, name.clone());
-                    self.set_toast(format!("Dropped image '{name}' as 4s Video Overlay Layer!"));
+                    if self.show_3d_overlay {
+                        self.active_3d_clip_id = Some(cid);
+                        self.edit_focus_3d = true;
+                        self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                    }
+                    self.set_toast(format!("Dropped image '{name}' onto 2D / Image Track!"));
                 } else {
                     self.open_path(path);
                 }
