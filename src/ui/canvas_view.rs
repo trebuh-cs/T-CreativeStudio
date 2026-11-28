@@ -365,23 +365,32 @@ fn render_viewport(
         }
     }
 
-    // Scroll-wheel zoom anchored at cursor
+    // Scroll-wheel:
+    // - When 3D is toggled ON (without Ctrl), scroll smoothly dollies the 3D Camera IN / OUT!
+    // - Otherwise (2D mode or Ctrl+Scroll), scroll zooms the 2D canvas anchored at cursor!
     if response.hovered() {
-        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+        let (scroll, ctrl_held) = ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl || i.modifiers.command));
         if scroll.abs() > 0.1 {
-            let factor = (1.0 + scroll * 0.0022).clamp(0.7, 1.45);
-            if let Some(doc) = app.active_doc_mut() {
-                doc.viewport.target_zoom = None;
-                doc.viewport.target_pan = None;
-                let old_zoom = doc.viewport.zoom;
-                let new_zoom = (old_zoom * factor).clamp(0.05, 32.0);
-                if let Some(mouse) = pointer_pos {
-                    let rel = mouse - (view_rect.center() + vec2(doc.viewport.pan[0], doc.viewport.pan[1]));
-                    let scale = new_zoom / old_zoom;
-                    doc.viewport.pan[0] += rel.x * (1.0 - scale);
-                    doc.viewport.pan[1] += rel.y * (1.0 - scale);
+            if app.show_3d_overlay && !ctrl_held {
+                let factor = (1.0 - scroll * 0.0024).clamp(0.72, 1.38);
+                app.scene_3d.camera.distance = (app.scene_3d.camera.distance * factor).clamp(0.6, 60.0);
+                app.scene_3d.camera_view_overridden = true;
+                app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+            } else {
+                let factor = (1.0 + scroll * 0.0022).clamp(0.7, 1.45);
+                if let Some(doc) = app.active_doc_mut() {
+                    doc.viewport.target_zoom = None;
+                    doc.viewport.target_pan = None;
+                    let old_zoom = doc.viewport.zoom;
+                    let new_zoom = (old_zoom * factor).clamp(0.05, 32.0);
+                    if let Some(mouse) = pointer_pos {
+                        let rel = mouse - (view_rect.center() + vec2(doc.viewport.pan[0], doc.viewport.pan[1]));
+                        let scale = new_zoom / old_zoom;
+                        doc.viewport.pan[0] += rel.x * (1.0 - scale);
+                        doc.viewport.pan[1] += rel.y * (1.0 - scale);
+                    }
+                    doc.viewport.zoom = new_zoom;
                 }
-                doc.viewport.zoom = new_zoom;
             }
         }
     }
@@ -680,8 +689,8 @@ fn handle_tool_input(
     let pointer = ctx.input(|i| i.pointer.interact_pos());
 
     // LIVE DIRECT 3D INTERACTION ON THE UNIFIED CANVAS — ONLY when `edit_focus_3d` is active!
-    // Clicking ANY 2D paint tool or 2D image/drawing clip switches `edit_focus_3d = false` so
-    // NOTHING you do in 2D mode ever accidentally touches a 3D object or 3D camera!
+    // Supports moving/rotating/scaling BOTH 3D Objects AND ANY Timeline Clip (2D Image, Drawing, Video, Text) freely in 3D space!
+    // Clicking ANY 2D paint tool switches `edit_focus_3d = false` so 2D painting NEVER accidentally touches 3D!
     let is_3d_layer_active = app.show_3d_overlay && app.edit_focus_3d;
     if is_3d_layer_active {
         let (doc_w, doc_h) = app
@@ -705,14 +714,29 @@ fn handle_tool_input(
             .and_then(|id| active_z_map.get(&id).copied())
             .unwrap_or(0.0);
 
-        // Blender-style A/G/R/S gizmo mode hotkeys (All / Move / Rotate / Scale)!
+        // Resolve active 3D gizmo world origin: either the selected 2D/Video/Image Timeline Clip OR the selected 3D Object!
+        let active_clip_pos: Option<(u64, crate::studio3d::Vec3)> = app.active_3d_clip_id.and_then(|cid| {
+            let c = app.video_project.clips.iter().find(|c| c.id == cid)?;
+            if c.is_audio_only() || c.is_3d_object_ref().is_some() {
+                return None;
+            }
+            let bz = app.video_project.track_base_z(c.track_idx) + c.z_offset;
+            Some((cid, crate::studio3d::Vec3::new(c.pos_3d[0], c.pos_3d[1], bz + c.pos_3d[2])))
+        });
+
+        let gizmo_origin = active_clip_pos
+            .map(|(_, p)| p)
+            .or_else(|| {
+                app.scene_3d
+                    .selected_object()
+                    .map(|o| crate::studio3d::Vec3::new(o.position.x, o.position.y, o.position.z + sel_base_z))
+            });
+
+        // Blender-style G/S gizmo mode hotkeys (`R` and `Ctrl+R` are strictly reserved for 3D Camera Reset!)
         if !ctx.wants_keyboard_input() {
             ctx.input(|i| {
-                if i.key_pressed(egui::Key::G) {
+                if i.key_pressed(egui::Key::G) && !ctrl {
                     app.scene_3d.gizmo_mode = crate::studio3d::GizmoMode3D::Move;
-                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
-                } else if i.key_pressed(egui::Key::R) {
-                    app.scene_3d.gizmo_mode = crate::studio3d::GizmoMode3D::Rotate;
                     app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
                 } else if i.key_pressed(egui::Key::S) && !ctrl {
                     app.scene_3d.gizmo_mode = crate::studio3d::GizmoMode3D::Scale;
@@ -726,7 +750,7 @@ fn handle_tool_input(
                 let c = s2c(p);
                 let nx = (c[0] / doc_w).clamp(0.0, 1.0);
                 let ny = (c[1] / doc_h).clamp(0.0, 1.0);
-                if app.scene_3d.paint_3d_mode {
+                if app.scene_3d.paint_3d_mode && active_clip_pos.is_none() {
                     if let Some(hit) = crate::studio3d::renderer::raycast_scene_with_z(
                         &app.scene_3d,
                         nx,
@@ -739,9 +763,9 @@ fn handle_tool_input(
                         app.scene_3d.objects[hit.object_idx].paint_at_uv(hit.uv, app.primary_color, radius);
                         app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
                     }
-                } else if let Some(handle) =
-                    crate::studio3d::pick_gizmo_handle(&app.scene_3d, nx, ny, aspect, sel_base_z)
-                {
+                } else if let Some(handle) = gizmo_origin.and_then(|go| {
+                    crate::studio3d::pick_gizmo_handle_at(&app.scene_3d, go, nx, ny, aspect)
+                }) {
                     app.studio3d_ui.active_gizmo_handle = Some(handle);
                     app.studio3d_ui.gizmo_last_norm = Some((nx, ny));
                 } else if let Some(hit) = crate::studio3d::renderer::raycast_scene_with_z(
@@ -751,7 +775,9 @@ fn handle_tool_input(
                     aspect,
                     Some(&active_z_map),
                 ) {
+                    app.active_3d_clip_id = None;
                     app.scene_3d.selected_obj_id = Some(hit.object_id);
+                    app.docked_inspector_focus_3d = true;
                     app.studio3d_ui.active_gizmo_handle = None;
                     app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
                 }
@@ -760,7 +786,8 @@ fn handle_tool_input(
             app.is_3d_interacting = true;
             let delta = resp.drag_delta();
             if secondary_down {
-                // Free 360° 3D Camera Orbit (RMB) or Camera Pan (Shift+RMB) around the 2D screen & 3D objects!
+                // Free 360° 3D Viewport Work Camera Orbit (RMB) or Pan (Shift+RMB)!
+                // Marks `camera_view_overridden = true` so your keyframed camera stays safe — press `R` to snap back!
                 if shift {
                     let yaw = app.scene_3d.camera.yaw_deg.to_radians();
                     let right = crate::studio3d::Vec3::new(yaw.cos(), 0.0, -yaw.sin());
@@ -776,10 +803,10 @@ fn handle_tool_input(
                     app.scene_3d.camera.pitch_deg =
                         (app.scene_3d.camera.pitch_deg + delta.y * 0.45).clamp(-84.0, 84.0);
                 }
-                app.scene_3d.camera.auto_keyframe_if_animated(ph, def_ease);
+                app.scene_3d.camera_view_overridden = true;
                 app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
             } else if primary_down {
-                if app.scene_3d.paint_3d_mode {
+                if app.scene_3d.paint_3d_mode && active_clip_pos.is_none() {
                     if let Some(p) = pointer {
                         let c = s2c(p);
                         let nx = (c[0] / doc_w).clamp(0.0, 1.0);
@@ -799,11 +826,7 @@ fn handle_tool_input(
                 } else if let Some(handle) = app.studio3d_ui.active_gizmo_handle {
                     // 100% BLENDER-ACCURATE SCREEN-PROJECTED AXIS / RING GIZMO MATH!
                     use crate::studio3d::{GizmoHandle, Vec3};
-                    let world_origin = app
-                        .scene_3d
-                        .selected_object()
-                        .map(|o| Vec3::new(o.position.x, o.position.y, o.position.z + sel_base_z))
-                        .unwrap_or(Vec3::ZERO);
+                    let world_origin = gizmo_origin.unwrap_or(Vec3::ZERO);
                     let eye = app.scene_3d.camera.eye_position();
                     let view_vec = eye.sub(world_origin).normalized();
                     let world_per_px = (app.scene_3d.camera.distance * 0.0024).clamp(0.002, 0.06);
@@ -834,7 +857,7 @@ fn handle_tool_input(
                         }
                     };
 
-                    // Angular drag around projected object center for Rotate rings!
+                    // Angular drag around projected center for Rotate rings!
                     let screen_center = crate::studio3d::project_world_to_norm(&app.scene_3d, world_origin, aspect);
                     let prev_norm = app.studio3d_ui.gizmo_last_norm;
                     let cur_norm = pointer.map(|p| {
@@ -863,50 +886,107 @@ fn handle_tool_input(
                         }
                     };
 
-                    if let Some(obj) = app.scene_3d.selected_object_mut() {
-                        match handle {
-                            GizmoHandle::MoveX => obj.position.x += project_drag(dir_x) * world_per_px,
-                            GizmoHandle::MoveY => obj.position.y += project_drag(dir_y) * world_per_px,
-                            GizmoHandle::MoveZ => obj.position.z += project_drag(dir_z) * world_per_px,
-                            GizmoHandle::RotateX => obj.rotation_deg.x += ring_angle_deg(Vec3::new(1.0, 0.0, 0.0)),
-                            GizmoHandle::RotateY => obj.rotation_deg.y += ring_angle_deg(Vec3::new(0.0, 1.0, 0.0)),
-                            GizmoHandle::RotateZ => obj.rotation_deg.z += ring_angle_deg(Vec3::new(0.0, 0.0, 1.0)),
-                            GizmoHandle::ScaleX => {
-                                let ds = project_drag(dir_x) * 0.008;
-                                obj.scale.x = (obj.scale.x + ds).clamp(0.05, 25.0);
+                    if let Some((cid, _)) = active_clip_pos {
+                        // Move / Rotate / Scale ANY 2D Image, Drawing, Video, or Text Clip freely in 3D space!
+                        if let Some(clip) = app.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                            match handle {
+                                GizmoHandle::MoveX => clip.pos_3d[0] += project_drag(dir_x) * world_per_px,
+                                GizmoHandle::MoveY => clip.pos_3d[1] += project_drag(dir_y) * world_per_px,
+                                GizmoHandle::MoveZ => clip.pos_3d[2] += project_drag(dir_z) * world_per_px,
+                                GizmoHandle::RotateX => clip.rot_3d_deg[0] += ring_angle_deg(Vec3::new(1.0, 0.0, 0.0)),
+                                GizmoHandle::RotateY => clip.rot_3d_deg[1] += ring_angle_deg(Vec3::new(0.0, 1.0, 0.0)),
+                                GizmoHandle::RotateZ => clip.rot_3d_deg[2] += ring_angle_deg(Vec3::new(0.0, 0.0, 1.0)),
+                                GizmoHandle::ScaleX => {
+                                    let ds = project_drag(dir_x) * 0.008;
+                                    clip.scale_3d[0] = (clip.scale_3d[0] + ds).clamp(0.05, 15.0);
+                                }
+                                GizmoHandle::ScaleY => {
+                                    let ds = project_drag(dir_y) * 0.008;
+                                    clip.scale_3d[1] = (clip.scale_3d[1] + ds).clamp(0.05, 15.0);
+                                }
+                                GizmoHandle::ScaleZ => {
+                                    let ds = project_drag(dir_z) * 0.008;
+                                    clip.scale_3d[2] = (clip.scale_3d[2] + ds).clamp(0.05, 15.0);
+                                }
+                                GizmoHandle::ScaleUniform => {
+                                    let factor = (1.0 + (delta.x - delta.y) * 0.006).clamp(0.5, 2.0);
+                                    clip.scale_3d[0] = (clip.scale_3d[0] * factor).clamp(0.05, 15.0);
+                                    clip.scale_3d[1] = (clip.scale_3d[1] * factor).clamp(0.05, 15.0);
+                                    clip.scale_3d[2] = (clip.scale_3d[2] * factor).clamp(0.05, 15.0);
+                                }
                             }
-                            GizmoHandle::ScaleY => {
-                                let ds = project_drag(dir_y) * 0.008;
-                                obj.scale.y = (obj.scale.y + ds).clamp(0.05, 25.0);
-                            }
-                            GizmoHandle::ScaleZ => {
-                                let ds = project_drag(dir_z) * 0.008;
-                                obj.scale.z = (obj.scale.z + ds).clamp(0.05, 25.0);
-                            }
-                            GizmoHandle::ScaleUniform => {
-                                let factor = (1.0 + (delta.x - delta.y) * 0.006).clamp(0.5, 2.0);
-                                obj.scale.x = (obj.scale.x * factor).clamp(0.05, 25.0);
-                                obj.scale.y = (obj.scale.y * factor).clamp(0.05, 25.0);
-                                obj.scale.z = (obj.scale.z * factor).clamp(0.05, 25.0);
-                            }
+                            clip.auto_keyframe_if_animated(ph, def_ease);
+                            app.video_project.revision = app.video_project.revision.wrapping_add(1);
+                            app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
                         }
-                        obj.auto_keyframe_if_animated(ph, def_ease);
-                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    } else {
+                        // Clip-local 3D Object keyframe time so keyframes strictly stick to the object!
+                        let obj_clip_start = app
+                            .scene_3d
+                            .selected_obj_id
+                            .map(|oid| app.video_project.clip_start_for_3d_object(oid))
+                            .unwrap_or(0.0);
+                        let local_t = (ph - obj_clip_start).max(0.0);
+                        if let Some(obj) = app.scene_3d.selected_object_mut() {
+                            match handle {
+                                GizmoHandle::MoveX => obj.position.x += project_drag(dir_x) * world_per_px,
+                                GizmoHandle::MoveY => obj.position.y += project_drag(dir_y) * world_per_px,
+                                GizmoHandle::MoveZ => obj.position.z += project_drag(dir_z) * world_per_px,
+                                GizmoHandle::RotateX => obj.rotation_deg.x += ring_angle_deg(Vec3::new(1.0, 0.0, 0.0)),
+                                GizmoHandle::RotateY => obj.rotation_deg.y += ring_angle_deg(Vec3::new(0.0, 1.0, 0.0)),
+                                GizmoHandle::RotateZ => obj.rotation_deg.z += ring_angle_deg(Vec3::new(0.0, 0.0, 1.0)),
+                                GizmoHandle::ScaleX => {
+                                    let ds = project_drag(dir_x) * 0.008;
+                                    obj.scale.x = (obj.scale.x + ds).clamp(0.05, 25.0);
+                                }
+                                GizmoHandle::ScaleY => {
+                                    let ds = project_drag(dir_y) * 0.008;
+                                    obj.scale.y = (obj.scale.y + ds).clamp(0.05, 25.0);
+                                }
+                                GizmoHandle::ScaleZ => {
+                                    let ds = project_drag(dir_z) * 0.008;
+                                    obj.scale.z = (obj.scale.z + ds).clamp(0.05, 25.0);
+                                }
+                                GizmoHandle::ScaleUniform => {
+                                    let factor = (1.0 + (delta.x - delta.y) * 0.006).clamp(0.5, 2.0);
+                                    obj.scale.x = (obj.scale.x * factor).clamp(0.05, 25.0);
+                                    obj.scale.y = (obj.scale.y * factor).clamp(0.05, 25.0);
+                                    obj.scale.z = (obj.scale.z * factor).clamp(0.05, 25.0);
+                                }
+                            }
+                            obj.auto_keyframe_if_animated(local_t, def_ease);
+                            app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                        }
                     }
                 } else {
-                    // Free camera-plane drag of selected 3D object (strictly aligned to camera right & up!)
+                    // Free camera-plane drag of active 3D Clip OR selected 3D Object!
                     let eye = app.scene_3d.camera.eye_position();
                     let fwd = app.scene_3d.camera.target.sub(eye).normalized();
                     let right = fwd.cross(crate::studio3d::Vec3::UP).normalized();
                     let up = right.cross(fwd).normalized();
                     let sp = app.scene_3d.camera.distance * 0.0022;
-                    if let Some(obj) = app.scene_3d.selected_object_mut() {
-                        obj.position = obj
-                            .position
-                            .add(right.scale(delta.x * sp))
-                            .add(up.scale(-delta.y * sp));
-                        obj.auto_keyframe_if_animated(ph, def_ease);
-                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    let dp = right.scale(delta.x * sp).add(up.scale(-delta.y * sp));
+                    if let Some((cid, _)) = active_clip_pos {
+                        if let Some(clip) = app.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                            clip.pos_3d[0] += dp.x;
+                            clip.pos_3d[1] += dp.y;
+                            clip.pos_3d[2] += dp.z;
+                            clip.auto_keyframe_if_animated(ph, def_ease);
+                            app.video_project.revision = app.video_project.revision.wrapping_add(1);
+                            app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                        }
+                    } else {
+                        let obj_clip_start = app
+                            .scene_3d
+                            .selected_obj_id
+                            .map(|oid| app.video_project.clip_start_for_3d_object(oid))
+                            .unwrap_or(0.0);
+                        let local_t = (ph - obj_clip_start).max(0.0);
+                        if let Some(obj) = app.scene_3d.selected_object_mut() {
+                            obj.position = obj.position.add(dp);
+                            obj.auto_keyframe_if_animated(local_t, def_ease);
+                            app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                        }
                     }
                 }
             }

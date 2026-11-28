@@ -76,8 +76,7 @@ fn gizmo_world_pos(_scene: &Scene3D, obj: &super::Object3D, ext_base_z: f32) -> 
     Vec3::new(obj.position.x, obj.position.y, obj.position.z + ext_base_z)
 }
 
-/// Pick the exact Blender gizmo handle under normalized pointer `(nx, ny)`:
-/// supports Move arrows, Rotate orbital rings, Scale axis cubes, and Uniform Scale ring simultaneously!
+/// Pick the exact Blender gizmo handle under normalized pointer `(nx, ny)` for the selected 3D object.
 pub fn pick_gizmo_handle(
     scene: &Scene3D,
     nx: f32,
@@ -86,8 +85,19 @@ pub fn pick_gizmo_handle(
     obj_base_z: f32,
 ) -> Option<GizmoHandle> {
     let sel = scene.selected_object()?;
-    let vp = scene.camera.view_proj(aspect);
     let p = gizmo_world_pos(scene, sel, obj_base_z);
+    pick_gizmo_handle_at(scene, p, nx, ny, aspect)
+}
+
+/// Pick the exact Blender gizmo handle at ANY world position `p` (powers 3D gizmos on BOTH 3D objects AND 2D/Video/Image clips!).
+pub fn pick_gizmo_handle_at(
+    scene: &Scene3D,
+    p: Vec3,
+    nx: f32,
+    ny: f32,
+    aspect: f32,
+) -> Option<GizmoHandle> {
+    let vp = scene.camera.view_proj(aspect);
     let len = (scene.camera.distance * 0.24).clamp(0.65, 2.4);
     let (ox, oy) = project_norm(vp, p)?;
 
@@ -358,18 +368,18 @@ fn render_scene_3d_internal(
         draw_world_grid(&mut surf, vp, w, h);
     }
 
-    // 3. Screen-Locked Distortion-Free 2D / Video Planes (when cam is front-default AND !plane.perspective_3d)!
-    //    Sorted front-to-back? No, sort BACK-to-FRONT by `z_world` so alpha compositing between 2D layers is exact,
+    // 3. Screen-Locked Distortion-Free 2D / Video Planes (when cam is front-default AND plane has identity 3D transform)!
+    //    Sorted BACK-to-FRONT by `pos_3d.z` so alpha compositing between 2D layers is exact,
     //    AND write each opaque pixel's exact projected NDC Z depth into `zbuf` so 3D meshes intersect & occlude!
     let mut flat_planes: Vec<&ScreenPlane3D<'_>> = ext_tex
         .screen_planes
         .iter()
-        .filter(|p| cam_is_front && !p.perspective_3d)
+        .filter(|p| cam_is_front && p.is_flat_screen_locked())
         .collect();
-    flat_planes.sort_by(|a, b| a.z_world.total_cmp(&b.z_world));
+    flat_planes.sort_by(|a, b| a.pos_3d.z.total_cmp(&b.pos_3d.z));
 
     for plane in &flat_planes {
-        let clip_z = vp.project_clip(Vec3::new(0.0, 0.0, plane.z_world));
+        let clip_z = vp.project_clip(Vec3::new(0.0, 0.0, plane.pos_3d.z));
         if clip_z[3] <= 0.05 {
             continue;
         }
@@ -430,21 +440,26 @@ fn render_scene_3d_internal(
     // 4. Transform & project ALL 3D Mesh Triangles + 3D-Mode Double-Sided Screen Planes!
     let mut tris: Vec<ScreenTri> = Vec::with_capacity(4096);
 
-    // 4A. Double-Sided 2D/Video Screen Planes in 3D Space (when orbited OR `plane.perspective_3d == true`)!
-    // Sized cleanly to match the front camera's exact viewport frustum at Z=0 (`half_h = 5.0 * tan(22.5°)`)!
+    // 4A. Double-Sided 2D/Video/Image Screen Planes in 3D Space!
+    // Supports full 3D Position/Rotation/Scale (`Mat4::trs`) so EVERY timeline object can fly freely in 3D space!
     let base_dist = 5.0f32;
     let screen_half_h = base_dist * (scene.camera.fov_deg.to_radians() * 0.5).tan();
     let screen_half_w = screen_half_h * aspect;
 
     for (pi, plane) in ext_tex.screen_planes.iter().enumerate() {
-        if cam_is_front && !plane.perspective_3d {
+        if cam_is_front && plane.is_flat_screen_locked() {
             continue;
         }
-        let z = plane.z_world;
-        let tl = Vec3::new(-screen_half_w, screen_half_h, z);
-        let tr = Vec3::new(screen_half_w, screen_half_h, z);
-        let br = Vec3::new(screen_half_w, -screen_half_h, z);
-        let bl = Vec3::new(-screen_half_w, -screen_half_h, z);
+        let model = Mat4::trs(plane.pos_3d, plane.rot_3d_deg, plane.scale_3d);
+        let rot_mat = Mat4::rotation_euler_deg(plane.rot_3d_deg);
+        let front_normal = rot_mat.transform_dir(Vec3::new(0.0, 0.0, 1.0)).normalized();
+        let is_back = eye.sub(plane.pos_3d).dot(front_normal) < 0.0;
+        let n = if is_back { front_normal.scale(-1.0) } else { front_normal };
+
+        let tl = model.transform_point(Vec3::new(-screen_half_w, screen_half_h, 0.0));
+        let tr = model.transform_point(Vec3::new(screen_half_w, screen_half_h, 0.0));
+        let br = model.transform_point(Vec3::new(screen_half_w, -screen_half_h, 0.0));
+        let bl = model.transform_point(Vec3::new(-screen_half_w, -screen_half_h, 0.0));
 
         let quad_verts = [
             (tl, [0.0f32, 0.0]),
@@ -479,9 +494,6 @@ fn render_scene_3d_internal(
             if area.abs() < 0.08 {
                 continue;
             }
-            // Camera facing +Z side (front) vs -Z side (back of the 2D screen!)
-            let is_back = eye.z < z;
-            let n = if is_back { Vec3::new(0.0, 0.0, -1.0) } else { Vec3::new(0.0, 0.0, 1.0) };
             let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
             let max_x = x0.max(x1).max(x2).ceil().min(wf - 1.0) as i32;
             let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
@@ -914,80 +926,89 @@ fn render_scene_3d_internal(
                 draw_circle_2d(&mut surf, lx, ly, 5.5, l.color.to_array());
             }
         }
-        if let Some(sel) = scene.selected_object() {
-            let base_z = ext_tex
-                .active_obj_base_z
-                .as_ref()
-                .and_then(|m| m.get(&sel.id).copied())
-                .unwrap_or(0.0);
+        let gizmo_pos: Option<Vec3> = if let Some(p) = ext_tex.gizmo_override_pos {
+            Some(p)
+        } else if let Some(sel) = scene.selected_object() {
             let visible_now = ext_tex
                 .active_obj_base_z
                 .as_ref()
                 .map(|m| m.contains_key(&sel.id))
                 .unwrap_or(true);
             if visible_now {
-                let p = gizmo_world_pos(scene, sel, base_z);
-                let len = (scene.camera.distance * 0.24).clamp(0.65, 2.4);
-                let show_move = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Move);
-                let show_rot = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Rotate);
-                let show_scale = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Scale);
+                let base_z = ext_tex
+                    .active_obj_base_z
+                    .as_ref()
+                    .and_then(|m| m.get(&sel.id).copied())
+                    .unwrap_or(0.0);
+                Some(gizmo_world_pos(scene, sel, base_z))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-                // Rotate Orbital Rings (3D projected!)
-                if show_rot {
-                    let r = len * 0.80;
-                    let segs = 32usize;
-                    for (u_ax, v_ax, col) in [
-                        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), [245, 78, 92, 215]),
-                        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), [42, 238, 128, 215]),
-                        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), [72, 160, 255, 215]),
+        if let Some(p) = gizmo_pos {
+            let len = (scene.camera.distance * 0.24).clamp(0.65, 2.4);
+            let show_move = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Move);
+            let show_rot = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Rotate);
+            let show_scale = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Scale);
+
+            // Rotate Orbital Rings (3D projected!)
+            if show_rot {
+                let r = len * 0.80;
+                let segs = 32usize;
+                for (u_ax, v_ax, col) in [
+                    (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), [245, 78, 92, 215]),
+                    (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), [42, 238, 128, 215]),
+                    (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), [72, 160, 255, 215]),
+                ] {
+                    let mut prev: Option<(f32, f32)> = None;
+                    for i in 0..=segs {
+                        let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                        let wp = p.add(u_ax.scale(ang.cos() * r)).add(v_ax.scale(ang.sin() * r));
+                        let cur = project_point(vp, wp, wf, hf);
+                        if let (Some((ax, ay)), Some((bx, by))) = (prev, cur) {
+                            draw_line_2d(&mut surf, ax, ay, bx, by, col, 2);
+                        }
+                        prev = cur;
+                    }
+                }
+            }
+
+            if let Some((ox, oy)) = project_point(vp, p, wf, hf) {
+                // Move Arrows (RGB X/Y/Z with crisp arrowheads!)
+                if show_move {
+                    for (tip, col) in [
+                        (p.add(Vec3::new(len, 0.0, 0.0)), [250, 72, 88, 255]),
+                        (p.add(Vec3::new(0.0, len, 0.0)), [40, 240, 128, 255]),
+                        (p.add(Vec3::new(0.0, 0.0, len)), [75, 160, 255, 255]),
                     ] {
-                        let mut prev: Option<(f32, f32)> = None;
-                        for i in 0..=segs {
-                            let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                            let wp = p.add(u_ax.scale(ang.cos() * r)).add(v_ax.scale(ang.sin() * r));
-                            let cur = project_point(vp, wp, wf, hf);
-                            if let (Some((ax, ay)), Some((bx, by))) = (prev, cur) {
-                                draw_line_2d(&mut surf, ax, ay, bx, by, col, 2);
-                            }
-                            prev = cur;
+                        if let Some((tx, ty)) = project_point(vp, tip, wf, hf) {
+                            draw_line_2d(&mut surf, ox, oy, tx, ty, col, 2);
+                            draw_circle_2d(&mut surf, tx, ty, 5.0, col);
                         }
                     }
                 }
 
-                if let Some((ox, oy)) = project_point(vp, p, wf, hf) {
-                    // Move Arrows (RGB X/Y/Z with crisp arrowheads!)
-                    if show_move {
-                        for (tip, col) in [
-                            (p.add(Vec3::new(len, 0.0, 0.0)), [250, 72, 88, 255]),
-                            (p.add(Vec3::new(0.0, len, 0.0)), [40, 240, 128, 255]),
-                            (p.add(Vec3::new(0.0, 0.0, len)), [75, 160, 255, 255]),
-                        ] {
-                            if let Some((tx, ty)) = project_point(vp, tip, wf, hf) {
+                // Scale Cube Handles (at 0.62*len in All mode, 1.0*len in Scale mode!) + white uniform ring
+                if show_scale {
+                    let sf = if scene.gizmo_mode == GizmoMode3D::All { 0.62 } else { 1.0 };
+                    for (tip, col) in [
+                        (p.add(Vec3::new(len * sf, 0.0, 0.0)), [255, 100, 115, 255]),
+                        (p.add(Vec3::new(0.0, len * sf, 0.0)), [75, 250, 150, 255]),
+                        (p.add(Vec3::new(0.0, 0.0, len * sf)), [105, 185, 255, 255]),
+                    ] {
+                        if let Some((tx, ty)) = project_point(vp, tip, wf, hf) {
+                            if !show_move {
                                 draw_line_2d(&mut surf, ox, oy, tx, ty, col, 2);
-                                draw_circle_2d(&mut surf, tx, ty, 5.0, col);
                             }
+                            draw_box_2d(&mut surf, tx, ty, 4, col);
                         }
                     }
-
-                    // Scale Cube Handles (at 0.62*len in All mode, 1.0*len in Scale mode!) + white uniform ring
-                    if show_scale {
-                        let sf = if scene.gizmo_mode == GizmoMode3D::All { 0.62 } else { 1.0 };
-                        for (tip, col) in [
-                            (p.add(Vec3::new(len * sf, 0.0, 0.0)), [255, 100, 115, 255]),
-                            (p.add(Vec3::new(0.0, len * sf, 0.0)), [75, 250, 150, 255]),
-                            (p.add(Vec3::new(0.0, 0.0, len * sf)), [105, 185, 255, 255]),
-                        ] {
-                            if let Some((tx, ty)) = project_point(vp, tip, wf, hf) {
-                                if !show_move {
-                                    draw_line_2d(&mut surf, ox, oy, tx, ty, col, 2);
-                                }
-                                draw_box_2d(&mut surf, tx, ty, 4, col);
-                            }
-                        }
-                        draw_ring_2d(&mut surf, ox, oy, 18.0, [245, 250, 248, 210]);
-                    }
-                    draw_circle_2d(&mut surf, ox, oy, 3.5, [255, 255, 255, 255]);
+                    draw_ring_2d(&mut surf, ox, oy, 18.0, [245, 250, 248, 210]);
                 }
+                draw_circle_2d(&mut surf, ox, oy, 3.5, [255, 255, 255, 255]);
             }
         }
     }

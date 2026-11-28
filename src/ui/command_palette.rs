@@ -25,8 +25,9 @@ const ENTRIES: &[PaletteEntry] = &[
     PaletteEntry { title: "2D Animation: Add New Frame", category: "Animation", shortcut: "Alt+N", run: |a, _| a.add_new_2d_anim_frame() },
     PaletteEntry { title: "2D Animation: Duplicate Current/Last Frame", category: "Animation", shortcut: "Alt+D", run: |a, _| a.duplicate_2d_anim_frame() },
     PaletteEntry { title: "Drawing on Video: Create 1-Frame Transparent Drawing Overlay", category: "Timeline", shortcut: "", run: |a, _| a.create_drawing_overlay_at_playhead() },
-    PaletteEntry { title: "3D Camera: Reset Straight Front View (+Z Forward)", category: "3D", shortcut: "", run: |a, _| { a.scene_3d.camera.reset_front(); a.scene_3d.revision = a.scene_3d.revision.wrapping_add(1); } },
-    PaletteEntry { title: "3D Camera: Orbit Behind 2D Screen (180° Back View)", category: "3D", shortcut: "", run: |a, _| { a.scene_3d.camera.yaw_deg = 180.0; a.scene_3d.camera.pitch_deg = 0.0; a.scene_3d.revision = a.scene_3d.revision.wrapping_add(1); } },
+    PaletteEntry { title: "3D Camera: Reset Viewport to Keyframed Camera", category: "3D", shortcut: "R", run: |a, _| { let ph = a.video_project.playhead_secs; a.scene_3d.reset_view_to_actual_camera(ph); } },
+    PaletteEntry { title: "3D Camera: Reset to Standard Front View (+Z Forward)", category: "3D", shortcut: "Ctrl+R", run: |a, _| { a.scene_3d.reset_camera_to_standard(); } },
+    PaletteEntry { title: "3D Camera: Orbit Behind 2D Screen (180° Back View)", category: "3D", shortcut: "", run: |a, _| { a.scene_3d.camera.yaw_deg = 180.0; a.scene_3d.camera.pitch_deg = 0.0; a.scene_3d.camera_view_overridden = true; a.scene_3d.revision = a.scene_3d.revision.wrapping_add(1); } },
     PaletteEntry { title: "Toggle SVG Logo Studio Inspector", category: "Studio", shortcut: "F12", run: |a, _| a.show_vector_logo_panel = !a.show_vector_logo_panel },
     PaletteEntry { title: "Open Alternate History Timelines Graph", category: "History", shortcut: "Ctrl+H", run: |_, act| act.push(AppAction::OpenHistoryGraph) },
     // Key Tools

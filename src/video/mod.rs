@@ -376,16 +376,27 @@ impl VideoAdjustments {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ClipKeyframe {
-    /// Local time inside the clip (seconds from clip start).
+    /// Local time inside the clip (seconds from clip start — strictly sticks to the clip when moved!).
     pub time_secs: f64,
     pub pos_x: f32,      // normalized offset (-1.0 .. 1.0 of project width)
     pub pos_y: f32,      // normalized offset (-1.0 .. 1.0 of project height)
     pub scale: f32,      // 1.0 = fit
     pub rotation_deg: f32,
     pub opacity: f32,    // 0.0 .. 1.0
+    /// Full 3D world-space transform for moving/rotating/scaling ANY timeline object (video, image, 2D drawing, text) in 3D space!
+    #[serde(default)]
+    pub pos_3d: [f32; 3],
+    #[serde(default)]
+    pub rot_3d_deg: [f32; 3],
+    #[serde(default = "default_scale_3d")]
+    pub scale_3d: [f32; 3],
     /// Per-segment Cubic-Bezier / preset easing curve from THIS keyframe to the NEXT!
     #[serde(default)]
     pub easing: CurveEasing,
+}
+
+fn default_scale_3d() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -452,6 +463,8 @@ pub enum VideoClipSource {
     Image(Arc<Surface>),
     /// Transparent no-background 2D Drawing frame/overlay (defaults to 1 frame, pull edges in timeline to hold longer!).
     DrawingOverlay(Arc<Surface>),
+    /// A first-class 2D Frame-by-Frame Animation cel living directly as a movable/stretchable clip on a `2D / Image` track!
+    AnimFrame { doc_id: u64, frame_idx: usize },
     /// Ultra-fast on-demand streaming native video (`.mp4`, `.mkv`, `.mov`, `.webm`, `.wmv` — opens in <30ms!).
     StreamingVideo(Arc<streaming::StreamingVideoHandle>),
     /// Sequence of RGBA frames at a given native FPS (short GIF/AVI or baked sequence).
@@ -506,10 +519,16 @@ pub struct VideoClip {
     pub flip_v: bool,
     pub blend_mode: BlendMode,
     /// When false (default), 2D/Video/Image layers stay distortion-free (Z only orders front/back & 3D occlusion!).
-    /// When checked (`true`), this clip transforms as a true perspective-distorted 3D plane!
+    /// When checked (`true`), or when moved/rotated/scaled in 3D space, renders as a full 3D plane!
     pub perspective_3d: bool,
     /// Fine Z offset relative to this clip's track base Z (+Z = closer/front, -Z = further/back).
     pub z_offset: f32,
+    /// Full 3D World-Space Position `[x, y, z]` (adds on top of track base Z!) so ANY timeline object moves freely in 3D!
+    pub pos_3d: [f32; 3],
+    /// Full 3D World-Space Euler Rotation `[pitch_x, yaw_y, roll_z]` in degrees!
+    pub rot_3d_deg: [f32; 3],
+    /// Full 3D World-Space Scale `[sx, sy, sz]` (`[1, 1, 1]` default)!
+    pub scale_3d: [f32; 3],
 
     // In / Out animations (user's preferred replacement for Transitions!)
     pub anim_in: ClipAnimKind,
@@ -531,7 +550,7 @@ pub struct VideoClip {
     pub filter_intensity: f32,
     pub adjustments: VideoAdjustments,
 
-    // Keyframes (sorted by `time_secs`)
+    // Keyframes (sorted by `time_secs` — strictly relative to `clip.start_secs`!)
     pub keyframes: Vec<ClipKeyframe>,
     pub color_rgb: [u8; 3],
 }
@@ -550,6 +569,8 @@ impl VideoClip {
             VideoClipSource::Text(_) => [255, 185, 65],
             VideoClipSource::Live3DScene | VideoClipSource::Object3DRef { .. } => [205, 120, 255],
             VideoClipSource::DrawingOverlay(_)
+            | VideoClipSource::AnimFrame { .. }
+            | VideoClipSource::Image(_)
             | VideoClipSource::LiveDocument { .. }
             | VideoClipSource::LiveAnimation { .. } => [30, 238, 118],
             _ => [95, 175, 255],
@@ -579,6 +600,9 @@ impl VideoClip {
             blend_mode: BlendMode::Normal,
             perspective_3d: false,
             z_offset: 0.0,
+            pos_3d: [0.0, 0.0, 0.0],
+            rot_3d_deg: [0.0, 0.0, 0.0],
+            scale_3d: [1.0, 1.0, 1.0],
             anim_in: ClipAnimKind::None,
             anim_in_secs: 0.5,
             anim_out: ClipAnimKind::None,
@@ -615,6 +639,60 @@ impl VideoClip {
 
     pub fn is_drawing_overlay(&self) -> bool {
         matches!(self.source, VideoClipSource::DrawingOverlay(_))
+    }
+
+    pub fn is_anim_frame(&self) -> Option<(u64, usize)> {
+        match self.source {
+            VideoClipSource::AnimFrame { doc_id, frame_idx } => Some((doc_id, frame_idx)),
+            _ => None,
+        }
+    }
+
+    /// The canonical track kind for this clip (used when dragging between tracks or spawning a new track!).
+    pub fn preferred_track_kind(&self) -> VideoTrackKind {
+        match &self.source {
+            VideoClipSource::AudioOnly { .. } => VideoTrackKind::Audio,
+            VideoClipSource::Object3DRef { .. } => VideoTrackKind::Object3D,
+            VideoClipSource::Text(_) => VideoTrackKind::Text,
+            VideoClipSource::DrawingOverlay(_)
+            | VideoClipSource::AnimFrame { .. }
+            | VideoClipSource::Image(_)
+            | VideoClipSource::LiveDocument { .. }
+            | VideoClipSource::LiveAnimation { .. } => VideoTrackKind::Drawing2D,
+            _ => VideoTrackKind::Video,
+        }
+    }
+
+    /// Evaluate animated 3D world transform `(pos_3d, rot_3d_deg, scale_3d)` at `local_t` (sticks to clip!).
+    pub fn eval_transform_3d(&self, local_t: f64) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        if self.keyframes.is_empty() {
+            return (self.pos_3d, self.rot_3d_deg, self.scale_3d);
+        }
+        if self.keyframes.len() == 1 || local_t <= self.keyframes[0].time_secs {
+            let k = &self.keyframes[0];
+            return (k.pos_3d, k.rot_3d_deg, k.scale_3d);
+        }
+        let last = self.keyframes.last().unwrap();
+        if local_t >= last.time_secs {
+            return (last.pos_3d, last.rot_3d_deg, last.scale_3d);
+        }
+        for w in self.keyframes.windows(2) {
+            if local_t >= w[0].time_secs && local_t <= w[1].time_secs {
+                let span = (w[1].time_secs - w[0].time_secs).max(1e-6);
+                let u = w[0].easing.eval(((local_t - w[0].time_secs) / span) as f32);
+                let l3 = |a: [f32; 3], b: [f32; 3]| [
+                    a[0] + (b[0] - a[0]) * u,
+                    a[1] + (b[1] - a[1]) * u,
+                    a[2] + (b[2] - a[2]) * u,
+                ];
+                return (
+                    l3(w[0].pos_3d, w[1].pos_3d),
+                    l3(w[0].rot_3d_deg, w[1].rot_3d_deg),
+                    l3(w[0].scale_3d, w[1].scale_3d),
+                );
+            }
+        }
+        (self.pos_3d, self.rot_3d_deg, self.scale_3d)
     }
 
     /// Auto-Keyframe rule: if this clip ALREADY has at least 1 keyframe, editing it automatically
@@ -670,6 +748,9 @@ impl VideoClip {
             scale: self.scale,
             rotation_deg: self.rotation_deg,
             opacity: self.opacity,
+            pos_3d: self.pos_3d,
+            rot_3d_deg: self.rot_3d_deg,
+            scale_3d: self.scale_3d,
             easing,
         };
         if let Some(existing) = self.keyframes.iter_mut().find(|k| (k.time_secs - t).abs() < 0.04) {
@@ -841,14 +922,20 @@ impl VideoProject {
         best.map(|(_, cand)| cand)
     }
 
-    /// Add an effectively unlimited number of stacked tracks of ANY type!
-    pub fn add_track(&mut self, kind: VideoTrackKind, name: Option<String>) -> usize {
+    /// Insert a new track of ANY kind at an EXACT stack position `index` (`0..=tracks.len()`),
+    /// shifting all existing clips on tracks `>= index` down cleanly!
+    pub fn insert_track_at(
+        &mut self,
+        index: usize,
+        kind: VideoTrackKind,
+        name: Option<String>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let same_count = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
         let label = name.unwrap_or_else(|| match kind {
             VideoTrackKind::Video => format!("Video {same_count}"),
-            VideoTrackKind::Drawing2D => format!("2D Draw {same_count}"),
+            VideoTrackKind::Drawing2D => format!("2D / Image {same_count}"),
             VideoTrackKind::Object3D => format!("3D Track {same_count}"),
             VideoTrackKind::Text => format!("Text {same_count}"),
             VideoTrackKind::Audio => format!("Audio {same_count}"),
@@ -861,11 +948,7 @@ impl VideoProject {
             muted: false,
             locked: false,
         };
-        // Audio tracks default to bottom; visual tracks insert at top so newly added items appear in front!
-        let insert_idx = match kind {
-            VideoTrackKind::Audio => self.tracks.len(),
-            _ => 0,
-        };
+        let insert_idx = index.min(self.tracks.len());
         for c in &mut self.clips {
             if c.track_idx >= insert_idx {
                 c.track_idx += 1;
@@ -874,6 +957,142 @@ impl VideoProject {
         self.tracks.insert(insert_idx, track);
         self.revision = self.revision.wrapping_add(1);
         insert_idx
+    }
+
+    /// Add an effectively unlimited number of stacked tracks of ANY type!
+    pub fn add_track(&mut self, kind: VideoTrackKind, name: Option<String>) -> usize {
+        let insert_idx = match kind {
+            VideoTrackKind::Audio => self.tracks.len(),
+            _ => 0,
+        };
+        self.insert_track_at(insert_idx, kind, name)
+    }
+
+    /// CapCut-style universal drag-and-drop between tracks OR into empty/in-between space (auto-creates a matching track!).
+    /// Returns the clip's final `(track_idx, start_secs)` if moved!
+    pub fn move_clip_to_track_or_insert(
+        &mut self,
+        clip_id: u64,
+        insert_new_at: Option<usize>,
+        target_track: Option<usize>,
+        desired_start: f64,
+    ) -> bool {
+        let Some((pref_kind, dur, old_ti)) = self
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .map(|c| (c.preferred_track_kind(), c.duration_secs, c.track_idx))
+        else {
+            return false;
+        };
+        let start = desired_start.max(0.0);
+
+        if let Some(ins_idx) = insert_new_at {
+            let new_ti = self.insert_track_at(ins_idx, pref_kind, None);
+            if let Some(c) = self.clips.iter_mut().find(|c| c.id == clip_id) {
+                c.track_idx = new_ti;
+                c.start_secs = start;
+                self.revision = self.revision.wrapping_add(1);
+                return true;
+            }
+            return false;
+        }
+
+        if let Some(ti) = target_track {
+            if ti < self.tracks.len() {
+                let same_kind = self.tracks[ti].kind == pref_kind;
+                if same_kind {
+                    if let Some(valid_s) = self.resolve_non_overlapping_start(ti, start, dur, clip_id) {
+                        if let Some(c) = self.clips.iter_mut().find(|c| c.id == clip_id) {
+                            c.track_idx = ti;
+                            c.start_secs = valid_s;
+                            self.revision = self.revision.wrapping_add(1);
+                            return true;
+                        }
+                    } else if ti != old_ti {
+                        // Track was completely blocked at desired time -> spawn a fresh track right above it!
+                        let new_ti = self.insert_track_at(ti, pref_kind, None);
+                        if let Some(c) = self.clips.iter_mut().find(|c| c.id == clip_id) {
+                            c.track_idx = new_ti;
+                            c.start_secs = start;
+                            self.revision = self.revision.wrapping_add(1);
+                            return true;
+                        }
+                    }
+                } else {
+                    // Incompatible track type (e.g. dragging 3D onto Video or Video onto Audio) -> create a matching track right there!
+                    let new_ti = self.insert_track_at(ti, pref_kind, None);
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.id == clip_id) {
+                        c.track_idx = new_ti;
+                        c.start_secs = start;
+                        self.revision = self.revision.wrapping_add(1);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Return the clip's `start_secs` for a 3D Object (so 3D keyframes strictly stick to the clip!).
+    pub fn clip_start_for_3d_object(&self, obj_id: u64) -> f64 {
+        self.clips
+            .iter()
+            .find(|c| c.is_3d_object_ref() == Some(obj_id))
+            .map(|c| c.start_secs)
+            .unwrap_or(0.0)
+    }
+
+    /// Return the clip's `duration_secs` for a 3D Object.
+    pub fn clip_duration_for_3d_object(&self, obj_id: u64) -> f64 {
+        self.clips
+            .iter()
+            .find(|c| c.is_3d_object_ref() == Some(obj_id))
+            .map(|c| c.duration_secs)
+            .unwrap_or(6.0)
+    }
+
+    /// Ensure every 2D Animation frame (`0..num_frames`) exists as a real clip object on a `2D / Image` track!
+    pub fn ensure_anim_frame_clips(&mut self, doc_id: u64, num_frames: usize, anim_fps: f32) {
+        let frame_dur = (1.0 / anim_fps.max(1.0) as f64).max(0.04);
+        // Remove any stale AnimFrame clips beyond num_frames
+        self.clips.retain(|c| match c.source {
+            VideoClipSource::AnimFrame { doc_id: d, frame_idx } if d == doc_id => frame_idx < num_frames,
+            _ => true,
+        });
+        for fi in 0..num_frames {
+            let exists = self.clips.iter().any(|c| {
+                matches!(c.source, VideoClipSource::AnimFrame { doc_id: d, frame_idx } if d == doc_id && frame_idx == fi)
+            });
+            if !exists {
+                // Place right after the last AnimFrame clip (or at fi * frame_dur)
+                let start = self
+                    .clips
+                    .iter()
+                    .filter(|c| matches!(c.source, VideoClipSource::AnimFrame { doc_id: d, .. } if d == doc_id))
+                    .map(|c| c.end_secs())
+                    .fold(0.0f64, f64::max)
+                    .max(if fi == 0 { 0.0 } else { fi as f64 * frame_dur });
+                let tr = self.find_non_overlapping_track(
+                    VideoTrackKind::Drawing2D,
+                    start,
+                    start + frame_dur,
+                    0,
+                );
+                let clip = VideoClip::new(
+                    0,
+                    format!("Frame {}", fi + 1),
+                    tr,
+                    start,
+                    frame_dur,
+                    VideoClipSource::AnimFrame {
+                        doc_id,
+                        frame_idx: fi,
+                    },
+                );
+                self.add_clip(clip);
+            }
+        }
     }
 
     pub fn remove_track(&mut self, idx: usize) -> bool {

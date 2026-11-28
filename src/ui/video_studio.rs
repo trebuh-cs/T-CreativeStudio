@@ -73,10 +73,12 @@ pub enum VideoStudioSignal {
     BindVideoClipTo3D { clip_id: u64, target_obj_id: Option<u64>, drop_screen_pos: Option<egui::Pos2> },
     /// User clicked a 3D object stretch on the unified timeline -> switch edit focus to that 3D Object!
     Focus3DObject(u64),
-    /// User clicked a 2D Drawing / Image clip on the unified timeline -> switch edit focus to 2D Canvas (NEVER touching 3D)!
+    /// User clicked a 2D Drawing / Image / AnimFrame clip on the unified timeline -> focus 2D (or 3D gizmo when 3D is ON)!
     Focus2DClip(u64),
-    /// User clicked a Video / Text clip on the unified timeline -> focus Video Clip Inspector!
+    /// User clicked a Video / Text clip on the unified timeline -> focus Video Clip Inspector (and 3D gizmo when 3D is ON)!
     FocusVideoClip(u64),
+    /// User clicked an `AnimFrame` clip -> switch active 2D animation frame!
+    SwitchToAnimFrame(usize),
     /// User clicked "+ Draw Frame" -> create a 1-frame transparent drawing overlay at playhead!
     CreateDrawingOverlayAtPlayhead,
     /// Request exporting the full unified canvas (2D + Animation + Video + 3D + Audio) to video!
@@ -91,10 +93,18 @@ pub struct VideoStudioUiState {
     pub show_curve_drawer: bool,
     pub last_tick_time: f64,
     pub default_kf_easing: CurveEasing,
+    /// Vertical scroll offset (px) for the track stack (controlled via Vertical Scrollbar or Shift+Wheel).
+    pub track_scroll_y: f32,
+    pub dragging_h_scroll: Option<(f32, f64)>, // (start_mouse_x, start_scroll_secs)
+    pub dragging_v_scroll: Option<(f32, f32)>, // (start_mouse_y, start_scroll_y)
     /// When dragging a clip in the timeline; if dragged ABOVE the timeline dock onto the canvas/3D panel,
     /// switches into "Drag Video Clip -> 3D Cube" payload mode!
     pub dragging_clip: Option<(u64, f64, usize)>, // (clip_id, grab_offset_secs, orig_track)
     pub dragging_clip_outside_to_3d: Option<u64>,
+    /// Live CapCut drop target preview: `(insert_new_track_at, target_track_idx, start_secs, dur_secs, kind)`
+    pub drop_preview: Option<(Option<usize>, Option<usize>, f64, f64, VideoTrackKind)>,
+    /// Bright vertical magnetic snap guide timestamp while dragging/trimming!
+    pub snap_guide_secs: Option<f64>,
     pub trimming_left: Option<(u64, f64, f64, f64)>,
     pub trimming_right: Option<(u64, f64)>,
     pub dragging_keyframe: Option<(u64, usize)>,    // (clip_id, kf_idx)
@@ -112,8 +122,13 @@ impl Default for VideoStudioUiState {
             show_curve_drawer: false,
             last_tick_time: 0.0,
             default_kf_easing: CurveEasing::EaseInOut,
+            track_scroll_y: 0.0,
+            dragging_h_scroll: None,
+            dragging_v_scroll: None,
             dragging_clip: None,
             dragging_clip_outside_to_3d: None,
+            drop_preview: None,
+            snap_guide_secs: None,
             trimming_left: None,
             trimming_right: None,
             dragging_keyframe: None,
@@ -349,7 +364,8 @@ pub fn render_unified_timeline_dock(
                                         let is_still = frames.len() == 1;
                                         let dur = if is_still { 4.0 } else { (frames.len() as f64 / fps.max(1.0) as f64).max(0.5) };
                                         let start = project.playhead_secs;
-                                        let tr = project.find_non_overlapping_track(VideoTrackKind::Video, start, start + dur, 0);
+                                        let tk = if is_still { VideoTrackKind::Drawing2D } else { VideoTrackKind::Video };
+                                        let tr = project.find_non_overlapping_track(tk, start, start + dur, 0);
                                         let src = if is_still {
                                             VideoClipSource::Image(Arc::new(frames.into_iter().next().unwrap()))
                                         } else {
@@ -361,7 +377,11 @@ pub fn render_unified_timeline_dock(
                                         }
                                         let cid = project.add_clip(clip);
                                         signals.push(VideoStudioSignal::AttachClipAsLayer { clip_id: cid, name: name.clone() });
-                                        signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                        if is_still {
+                                            signals.push(VideoStudioSignal::Focus2DClip(cid));
+                                        } else {
+                                            signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                        }
                                         signals.push(VideoStudioSignal::Toast(format!("Imported '{name}' ({dur:.1}s)!")));
                                     }
                                     Err(e) => signals.push(VideoStudioSignal::Toast(e)),
@@ -523,12 +543,57 @@ pub fn render_unified_timeline_dock(
                             }
                         }
                     }
+
+                    // 1-Click Keyframe button for ANY selected timeline clip (3D Object, Video, Image, 2D Drawing, Text!)
+                    if let Some(sel_cid) = project.selected_clip_id {
+                        let sel_info = project
+                            .clips
+                            .iter()
+                            .find(|c| c.id == sel_cid)
+                            .map(|c| (c.start_secs, c.duration_secs, c.is_3d_object_ref(), c.is_audio_only()));
+                        if let Some((cs, cd, obj3d, is_aud)) = sel_info {
+                            if !is_aud {
+                                let local_t = (project.playhead_secs - cs).clamp(0.0, cd);
+                                if ui
+                                    .small_button(RichText::new("+KF").strong().color(Color32::from_rgb(255, 220, 75)))
+                                    .on_hover_text("Add/Update Keyframe on selected object (sticks to clip!)")
+                                    .clicked()
+                                {
+                                    if let Some(oid) = obj3d {
+                                        scene_3d.selected_obj_id = Some(oid);
+                                        if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                            o.add_or_update_keyframe(local_t, scene_3d.default_easing);
+                                            scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                        }
+                                    } else if let Some(c) = project.selected_clip_mut() {
+                                        c.add_or_update_keyframe_with_easing(local_t, state.default_kf_easing);
+                                        project.revision = project.revision.wrapping_add(1);
+                                    }
+                                }
+                                if let Some(oid) = obj3d {
+                                    if ui
+                                        .small_button(RichText::new("360°").color(Color32::from_rgb(205, 130, 255)))
+                                        .on_hover_text("Add smooth 360° Spin keyframes to selected 3D object (sticks to clip!)")
+                                        .clicked()
+                                    {
+                                        scene_3d.selected_obj_id = Some(oid);
+                                        scene_3d.add_spin_360_preset(local_t, (cd - local_t).min(4.0).max(0.5));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ui.separator();
                 }
 
                 ui.checkbox(&mut project.snap_enabled, "Snap");
                 ui.spacing_mut().slider_width = 64.0;
-                ui.add(egui::Slider::new(&mut project.zoom_px_per_sec, 20.0..=320.0).show_value(false));
+                ui.add(egui::Slider::new(&mut project.zoom_px_per_sec, 15.0..=360.0).show_value(false));
+                if ui.small_button("Fit").on_hover_text("Zoom & scroll to fit entire timeline").clicked() {
+                    let est_w = (ctx.screen_rect().width() - 280.0).max(320.0) as f64;
+                    project.zoom_px_per_sec = ((est_w / unified_dur.max(2.0)) as f32).clamp(18.0, 240.0);
+                    project.scroll_secs = 0.0;
+                }
                 ui.toggle_value(
                     &mut state.show_curve_drawer,
                     RichText::new("Curves").color(Color32::from_rgb(205, 130, 255)),
@@ -562,9 +627,84 @@ pub fn render_unified_timeline_dock(
                 );
             });
 
+            // 1B. COMPACT 2D FRAME-BY-FRAME ANIMATION CONTROLS STRIP (No weird unmovable top track!
+            //     Every 2D animation frame is a normal movable/stretchable clip on a `2D / Image` track!)
+            if show_anim_lane {
+                if let Some(d) = doc.as_deref_mut() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                        ui.label(RichText::new("2D Anim:").strong().size(10.0).color(TPX_EMERALD));
+                        ui.add(
+                            DragValue::new(&mut d.animation.fps)
+                                .range(1.0..=60.0)
+                                .speed(0.25)
+                                .fixed_decimals(0)
+                                .suffix("fps"),
+                        );
+                        if ui
+                            .small_button(if d.animation.onion_skin { "Onion*" } else { "Onion" })
+                            .on_hover_text("Toggle Onion Skinning (Shift+O)")
+                            .clicked()
+                        {
+                            d.animation.onion_skin = !d.animation.onion_skin;
+                            anim_actions.push(TimelineAction::OnionChanged);
+                        }
+                        ui.menu_button("Anim Options", |ui| {
+                            let mut ch = false;
+                            ch |= ui.checkbox(&mut d.animation.onion_on_top, "Onion On Top (over BG)").changed();
+                            ch |= ui.checkbox(&mut d.animation.onion_skip_bg, "Smart Skip Opaque BG").changed();
+                            if ch {
+                                anim_actions.push(TimelineAction::OnionChanged);
+                            }
+                            ui.separator();
+                            for m in PlaybackMode::ALL {
+                                ui.selectable_value(&mut d.animation.playback_mode, m, m.name());
+                            }
+                            ui.separator();
+                            if ui.button("Set Current Frame as Base Plate").clicked() {
+                                anim_actions.push(TimelineAction::SetBaseFromFrame);
+                                ui.close_menu();
+                            }
+                            if ui.button("Set Active Layer as Base Plate").clicked() {
+                                anim_actions.push(TimelineAction::SetBaseFromLayer);
+                                ui.close_menu();
+                            }
+                            if d.animation.base_layers.is_some() && ui.button("Clear Base Plate").clicked() {
+                                anim_actions.push(TimelineAction::ClearBaseImage);
+                                ui.close_menu();
+                            }
+                            if ui.button("Reverse Frame Order").clicked() {
+                                anim_actions.push(TimelineAction::ReverseFrames);
+                                ui.close_menu();
+                            }
+                        });
+                        if d.animation.base_layers.is_some() {
+                            if ui.small_button(RichText::new("+Base").color(TPX_EMERALD)).on_hover_text("New 2D frame from Base Plate").clicked() {
+                                anim_actions.push(TimelineAction::AddFrameFromBase);
+                            }
+                        }
+                        if ui.small_button(RichText::new("+ Frame (Alt+N)").color(TPX_EMERALD)).on_hover_text("Add new 2D animation frame clip on 2D / Image track").clicked() {
+                            anim_actions.push(TimelineAction::AddBlankFrame);
+                        }
+                        if ui.small_button("+ Dup (Alt+D)").on_hover_text("Duplicate current 2D frame clip on 2D / Image track").clicked() {
+                            anim_actions.push(TimelineAction::DuplicateFrame);
+                        }
+                        let cur_f = d.animation.current_frame;
+                        if d.animation.frames.len() > 1 && ui.small_button("Del Frame").clicked() {
+                            anim_actions.push(TimelineAction::DeleteFrame(cur_f));
+                        }
+                        ui.label(
+                            RichText::new(format!("(F{}/{})", cur_f + 1, d.animation.frames.len()))
+                                .weak()
+                                .size(9.5),
+                        );
+                    });
+                }
+            }
+
             ui.add_space(2.0);
 
-            // 2. SPLIT BODY: Unified Multi-Track Lanes (Left) + Optional Inline Bezier Curve Drawer (Right)
+            // 2. SPLIT BODY: Unified CapCut Multi-Track Timeline (Left) + Optional Inline Bezier Curve Drawer (Right)
             let curve_w = if state.show_curve_drawer { 244.0 } else { 0.0 };
             let full_avail = ui.available_width();
             let tracks_panel_w = (full_avail - curve_w - if state.show_curve_drawer { 12.0 } else { 0.0 }).max(320.0);
@@ -575,697 +715,798 @@ pub fn render_unified_timeline_dock(
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         let header_w = 192.0f32;
-                        let track_h = 34.0f32;
-                        let total_w = (tracks_panel_w - 6.0).max(260.0);
-                        let lane_w = (total_w - header_w - 6.0).max(120.0);
+                        let vscroll_w = 11.0f32;
+                        let track_h = 38.0f32;
+                        let total_w = (tracks_panel_w - 4.0).max(260.0);
+                        let lane_w = (total_w - header_w - vscroll_w - 4.0).max(120.0);
                         let pps = project.zoom_px_per_sec as f64;
+                        let visible_secs = (lane_w as f64 / pps).max(0.5);
+                        let max_timeline_secs = (unified_dur + 8.0).max(visible_secs + 4.0);
+                        let max_scroll_secs = (max_timeline_secs - visible_secs).max(0.0);
+                        project.scroll_secs = project.scroll_secs.clamp(0.0, max_scroll_secs);
                         let scroll = project.scroll_secs;
 
-                        // Master Unified Time Ruler
+                        // Helper closure to stop playback immediately whenever the user scrubs the red playhead!
+                        let stop_playback = |proj: &mut VideoProject, ae: &mut LiveAudioEngine| {
+                            if proj.playing {
+                                proj.playing = false;
+                                ae.stop();
+                            }
+                        };
+
+                        // ── MASTER UNIFIED TIME RULER ──
                         let (ruler_rect, ruler_resp) = ui.allocate_exact_size(vec2(total_w, 20.0), Sense::click_and_drag());
                         let rp = ui.painter_at(ruler_rect);
                         rp.rect_filled(ruler_rect, 0.0, Color32::from_rgb(16, 20, 22));
                         let x0_lane = ruler_rect.min.x + header_w;
-
-                        if ruler_resp.hovered() {
-                            let (ctrl, scroll_y) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.smooth_scroll_delta.y));
-                            if ctrl && scroll_y.abs() > 0.1 {
-                                project.zoom_px_per_sec = (project.zoom_px_per_sec * (1.0 + scroll_y * 0.002)).clamp(20.0, 360.0);
-                            }
-                        }
+                        let x1_lane = x0_lane + lane_w;
 
                         if ruler_resp.clicked() || ruler_resp.dragged() {
                             if let Some(pos) = ruler_resp.interact_pointer_pos() {
                                 if pos.x >= x0_lane {
-                                    project.playhead_secs = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
+                                    stop_playback(project, audio_engine);
+                                    let t = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
+                                    project.playhead_secs = t;
                                     project.revision = project.revision.wrapping_add(1);
+                                    scene_3d.camera_view_overridden = false;
                                 }
                             }
                         }
 
-                        let step = if pps > 150.0 { 1.0 } else if pps > 55.0 { 2.0 } else { 5.0 };
+                        let step = if pps > 160.0 { 0.5 } else if pps > 90.0 { 1.0 } else if pps > 42.0 { 2.0 } else { 5.0 };
                         let mut t = (scroll / step).floor() * step;
                         let end_t = scroll + lane_w as f64 / pps;
                         while t <= end_t {
                             let x = x0_lane + ((t - scroll) * pps) as f32;
-                            if x >= x0_lane && x <= ruler_rect.max.x {
+                            if x >= x0_lane && x <= x1_lane {
                                 rp.line_segment([pos2(x, ruler_rect.max.y - 7.0), pos2(x, ruler_rect.max.y)], Stroke::new(1.0, Color32::from_rgb(95, 115, 110)));
-                                rp.text(pos2(x + 3.0, ruler_rect.min.y + 3.0), egui::Align2::LEFT_TOP, format!("{t:.0}s"), egui::FontId::monospace(9.5), Color32::from_rgb(155, 172, 168));
+                                let lbl = if step < 1.0 { format!("{t:.1}s") } else { format!("{t:.0}s") };
+                                rp.text(pos2(x + 3.0, ruler_rect.min.y + 3.0), egui::Align2::LEFT_TOP, lbl, egui::FontId::monospace(9.5), Color32::from_rgb(155, 172, 168));
                             }
                             t += step;
                         }
                         let ph_rx = x0_lane + ((project.playhead_secs - scroll) * pps) as f32;
-                        if ph_rx >= x0_lane && ph_rx <= ruler_rect.max.x {
+                        if ph_rx >= x0_lane && ph_rx <= x1_lane {
                             rp.add(egui::Shape::convex_polygon(
-                                vec![pos2(ph_rx - 5.0, ruler_rect.min.y + 2.0), pos2(ph_rx + 5.0, ruler_rect.min.y + 2.0), pos2(ph_rx, ruler_rect.max.y)],
+                                vec![pos2(ph_rx - 5.5, ruler_rect.min.y + 2.0), pos2(ph_rx + 5.5, ruler_rect.min.y + 2.0), pos2(ph_rx, ruler_rect.max.y)],
                                 Color32::from_rgb(255, 85, 105),
                                 Stroke::NONE,
                             ));
                         }
 
-                        // UNIFIED SCROLLABLE TRACK STACK: 2D Frame Animation + 3D Objects/Camera KFs + Unlimited Video/Text/Audio!
-                        let mut del_track = None;
-                        let mut swap_track: Option<(usize, usize)> = None;
-                        let num_tracks = project.tracks.len();
-
-                        ScrollArea::vertical().id_salt("unified_tracks_scroll").show(ui, |ui| {
-                            // ═══════════════════════════════════════════════════════════════
-                            // TRACK GROUP A: 2D FRAME-BY-FRAME ANIMATION CEL FILMSTRIP!
-                            // ═══════════════════════════════════════════════════════════════
-                            if show_anim_lane {
-                                if let Some(d) = doc.as_deref_mut() {
-                                    let anim_h = 54.0f32;
-                                    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, anim_h), Sense::hover());
-                                    let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, anim_h - 3.0));
-                                    let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, anim_h - 3.0));
-                                    ui.painter().rect_filled(hdr_rect, 3.0, Color32::from_rgb(16, 30, 24));
-                                    ui.painter().rect_stroke(hdr_rect, 3.0, Stroke::new(1.0, Color32::from_rgb(35, 85, 62)), egui::StrokeKind::Inside);
-
-                                    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(3.0)));
-                                    hui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("2D").strong().size(9.5).color(TPX_EMERALD));
-                                            ui.add(
-                                                DragValue::new(&mut d.animation.fps)
-                                                    .range(1.0..=60.0)
-                                                    .speed(0.25)
-                                                    .fixed_decimals(0)
-                                                    .suffix("fps"),
-                                            );
-                                            if ui
-                                                .small_button(if d.animation.onion_skin { "Onion*" } else { "Onion" })
-                                                .on_hover_text("Toggle Onion Skinning (Shift+O)")
-                                                .clicked()
-                                            {
-                                                d.animation.onion_skin = !d.animation.onion_skin;
-                                                anim_actions.push(TimelineAction::OnionChanged);
-                                            }
-                                            ui.menu_button("...", |ui| {
-                                                let mut ch = false;
-                                                ch |= ui.checkbox(&mut d.animation.onion_on_top, "Onion On Top (over BG)").changed();
-                                                ch |= ui.checkbox(&mut d.animation.onion_skip_bg, "Smart Skip Opaque BG").changed();
-                                                if ch {
-                                                    anim_actions.push(TimelineAction::OnionChanged);
-                                                }
-                                                ui.separator();
-                                                for m in PlaybackMode::ALL {
-                                                    ui.selectable_value(&mut d.animation.playback_mode, m, m.name());
-                                                }
-                                                ui.separator();
-                                                if ui.button("Set Current Frame as Base Plate").clicked() {
-                                                    anim_actions.push(TimelineAction::SetBaseFromFrame);
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Set Active Layer as Base Plate").clicked() {
-                                                    anim_actions.push(TimelineAction::SetBaseFromLayer);
-                                                    ui.close_menu();
-                                                }
-                                                if d.animation.base_layers.is_some() && ui.button("Clear Base Plate").clicked() {
-                                                    anim_actions.push(TimelineAction::ClearBaseImage);
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Reverse Frame Order").clicked() {
-                                                    anim_actions.push(TimelineAction::ReverseFrames);
-                                                    ui.close_menu();
-                                                }
-                                            });
-                                        });
-                                        ui.horizontal(|ui| {
-                                            if d.animation.base_layers.is_some() {
-                                                if ui.small_button(RichText::new("+Base").color(TPX_EMERALD)).on_hover_text("New frame from Base Plate").clicked() {
-                                                    anim_actions.push(TimelineAction::AddFrameFromBase);
-                                                }
-                                            }
-                                            if ui.small_button("+Cel").on_hover_text("Add new blank 2D animation frame").clicked() {
-                                                anim_actions.push(TimelineAction::AddBlankFrame);
-                                            }
-                                            if ui.small_button("Dup").on_hover_text("Duplicate active frame").clicked() {
-                                                anim_actions.push(TimelineAction::DuplicateFrame);
-                                            }
-                                            let cur_f = d.animation.current_frame;
-                                            if d.animation.frames.len() > 1 && ui.small_button("Del").on_hover_text("Delete active frame").clicked() {
-                                                anim_actions.push(TimelineAction::DeleteFrame(cur_f));
-                                            }
-                                        });
+                        // ── OPTIONAL COMPACT 3D CAMERA KEYFRAME BAR (NO duplicate 3D object lanes!) ──
+                        if show_3d {
+                            let def_ease = scene_3d.default_easing;
+                            let ph = project.playhead_secs;
+                            let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, 23.0), Sense::hover());
+                            let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, 20.0));
+                            let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, 20.0));
+                            ui.painter().rect_filled(hdr_rect, 3.0, Color32::from_rgb(20, 25, 34));
+                            let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(2.0)));
+                            hui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.label(RichText::new("CAM").strong().size(9.0).color(Color32::from_rgb(130, 200, 255)));
+                                ui.label(RichText::new("Camera").size(9.2));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("+CamKF").on_hover_text("Keyframe current 3D Camera view at playhead").clicked() {
+                                        scene_3d.camera.add_or_update_keyframe(ph, def_ease);
+                                        scene_3d.camera_view_overridden = false;
+                                        scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                    }
+                                    if ui.small_button("R").on_hover_text("Snap viewport back to keyframed camera (R)").clicked() {
+                                        scene_3d.reset_view_to_actual_camera(ph);
+                                    }
+                                });
+                            });
+                            let lresp = ui.interact(lane_rect, ui.id().with("s3d_cam_lane"), Sense::click_and_drag());
+                            let lp = ui.painter_at(lane_rect);
+                            lp.rect_filled(lane_rect, 3.0, Color32::from_rgb(14, 17, 23));
+                            if scene_3d.camera.keyframes.len() >= 2 {
+                                let xa = lane_rect.min.x + ((scene_3d.camera.keyframes.first().unwrap().time_secs - scroll) * pps) as f32;
+                                let xb = lane_rect.min.x + ((scene_3d.camera.keyframes.last().unwrap().time_secs - scroll) * pps) as f32;
+                                lp.line_segment([pos2(xa, lane_rect.center().y), pos2(xb, lane_rect.center().y)], Stroke::new(1.5, Color32::from_rgb(80, 155, 225)));
+                            }
+                            for (ki, kf) in scene_3d.camera.keyframes.iter().enumerate() {
+                                let kx = lane_rect.min.x + ((kf.time_secs - scroll) * pps) as f32;
+                                let ky = lane_rect.center().y;
+                                let sel = state.selected_cam_kf == Some(ki);
+                                let pts = vec![pos2(kx, ky - 5.0), pos2(kx + 5.0, ky), pos2(kx, ky + 5.0), pos2(kx - 5.0, ky)];
+                                lp.add(egui::Shape::convex_polygon(pts, if sel { TPX_EMERALD } else { Color32::from_rgb(120, 200, 255) }, Stroke::new(1.0, Color32::WHITE)));
+                            }
+                            if lresp.drag_started() || lresp.clicked() {
+                                if let Some(pos) = lresp.interact_pointer_pos() {
+                                    let hit = scene_3d.camera.keyframes.iter().enumerate().find_map(|(ki, k)| {
+                                        let kx = lane_rect.min.x + ((k.time_secs - scroll) * pps) as f32;
+                                        ((pos.x - kx).abs() <= 9.0).then_some(ki)
                                     });
-
-                                    let lresp = ui.interact(lane_rect, ui.id().with("unified_2d_anim_lane"), Sense::click());
-                                    let lp = ui.painter_at(lane_rect);
-                                    lp.rect_filled(lane_rect, 3.0, Color32::from_rgb(12, 18, 16));
-
-                                    let afps = d.animation.fps.max(1.0) as f64;
-                                    let frame_secs = 1.0 / afps;
-                                    let num_f = d.animation.frames.len();
-                                    let mut clicked_frame: Option<usize> = None;
-
-                                    for fi in 0..num_f {
-                                        let fx0 = lane_rect.min.x + ((fi as f64 * frame_secs - scroll) * pps) as f32;
-                                        let fx1 = lane_rect.min.x + (((fi + 1) as f64 * frame_secs - scroll) * pps) as f32;
-                                        let cel_w = (fx1 - fx0).max(28.0);
-                                        let crect = Rect::from_min_size(
-                                            pos2(fx0, lane_rect.min.y + 2.0),
-                                            vec2(cel_w - 2.0, lane_rect.height() - 4.0),
-                                        );
-                                        if crect.max.x < lane_rect.min.x || crect.min.x > lane_rect.max.x {
-                                            continue;
+                                    if let Some(ki) = hit {
+                                        state.selected_cam_kf = Some(ki);
+                                        state.selected_3d_kf = None;
+                                        project.selected_keyframe_idx = None;
+                                        if lresp.drag_started() {
+                                            state.dragging_cam_kf = Some(ki);
                                         }
-                                        draw_checkerboard(&lp, crect, 5.0);
-                                        if let Some(tex) = timeline_thumbs.get_thumb(d.id, fi) {
-                                            lp.image(
-                                                tex.id(),
-                                                crect,
-                                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
-                                        }
-                                        let active = fi == d.animation.current_frame;
-                                        lp.rect_stroke(
-                                            crect,
-                                            2.0,
-                                            Stroke::new(if active { 2.0 } else { 1.0 }, if active { TPX_EMERALD } else { Color32::from_rgb(55, 70, 64) }),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        lp.text(
-                                            pos2(crect.min.x + 3.0, crect.min.y + 2.0),
-                                            egui::Align2::LEFT_TOP,
-                                            format!("{}", fi + 1),
-                                            egui::FontId::monospace(9.0),
-                                            if active { TPX_EMERALD } else { Color32::WHITE },
-                                        );
-                                        if lresp.clicked() {
-                                            if let Some(p) = lresp.interact_pointer_pos() {
-                                                if crect.contains(p) {
-                                                    clicked_frame = Some(fi);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if let Some(fi) = clicked_frame {
-                                        anim_actions.push(TimelineAction::SwitchFrame(fi));
-                                        project.playhead_secs = fi as f64 * frame_secs;
+                                    } else if lresp.clicked() {
+                                        stop_playback(project, audio_engine);
+                                        project.playhead_secs = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
                                         project.revision = project.revision.wrapping_add(1);
-                                    }
-
-                                    let ph_x = lane_rect.min.x + ((project.playhead_secs - scroll) * pps) as f32;
-                                    if ph_x >= lane_rect.min.x && ph_x <= lane_rect.max.x {
-                                        lp.line_segment([pos2(ph_x, lane_rect.min.y), pos2(ph_x, lane_rect.max.y)], Stroke::new(1.8, Color32::from_rgb(255, 85, 105)));
+                                        scene_3d.camera_view_overridden = false;
                                     }
                                 }
                             }
-
-                            // ═══════════════════════════════════════════════════════════════
-                            // TRACK GROUP B: LIVE 3D OBJECTS & CAMERA KEYFRAME LANES!
-                            // ═══════════════════════════════════════════════════════════════
-                            if show_3d {
-                                let obj_ids: Vec<(u64, String)> = scene_3d
-                                    .objects
-                                    .iter()
-                                    .map(|o| (o.id, o.name.clone()))
-                                    .collect();
-                                let def_ease = scene_3d.default_easing;
-                                let ph = project.playhead_secs;
-
-                                for (oid, oname) in obj_ids {
-                                    let is_sel_obj = scene_3d.selected_obj_id == Some(oid);
-                                    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, 28.0), Sense::hover());
-                                    let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, 25.0));
-                                    let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, 25.0));
-                                    ui.painter().rect_filled(
-                                        hdr_rect,
-                                        3.0,
-                                        if is_sel_obj { Color32::from_rgb(42, 26, 62) } else { Color32::from_rgb(26, 20, 36) },
-                                    );
-                                    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(3.0)));
-                                    hui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        ui.label(RichText::new("3D").strong().size(9.5).color(Color32::from_rgb(205, 130, 255)));
-                                        if ui
-                                            .selectable_label(is_sel_obj, RichText::new(&oname).size(9.8))
-                                            .clicked()
-                                        {
-                                            scene_3d.selected_obj_id = Some(oid);
+                            if lresp.dragged() {
+                                if let Some(ki) = state.dragging_cam_kf {
+                                    if let Some(pos) = lresp.interact_pointer_pos() {
+                                        let raw_t = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
+                                        if let Some(k) = scene_3d.camera.keyframes.get_mut(ki) {
+                                            k.time_secs = project.snap_time(raw_t, 0);
                                             scene_3d.revision = scene_3d.revision.wrapping_add(1);
                                         }
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button("360°").on_hover_text("Add smooth 360° Spin keyframes").clicked() {
-                                                scene_3d.selected_obj_id = Some(oid);
-                                                scene_3d.add_spin_360_preset(ph, 4.0);
+                                    }
+                                }
+                            }
+                            if lresp.drag_stopped() && state.dragging_cam_kf.take().is_some() {
+                                scene_3d.camera.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                            }
+                            let ph_x = lane_rect.min.x + ((project.playhead_secs - scroll) * pps) as f32;
+                            if ph_x >= lane_rect.min.x && ph_x <= lane_rect.max.x {
+                                lp.line_segment([pos2(ph_x, lane_rect.min.y), pos2(ph_x, lane_rect.max.y)], Stroke::new(1.8, Color32::from_rgb(255, 85, 105)));
+                            }
+                        }
+
+                        // ── UNIFIED CAPCUT TRACK STACK WITH DRAG-TO-TRACK + AUTO-CREATE + VERTICAL & HORIZONTAL SCROLLBARS! ──
+                        let hscroll_h = 14.0f32;
+                        let body_h = (ui.available_height() - hscroll_h - 4.0).max(74.0);
+                        let (body_rect, _) = ui.allocate_exact_size(vec2(total_w, body_h), Sense::hover());
+
+                        let tracks_clip_rect = Rect::from_min_size(
+                            body_rect.min,
+                            vec2(total_w - vscroll_w - 2.0, body_h),
+                        );
+                        let lanes_full_rect = Rect::from_min_size(
+                            pos2(body_rect.min.x + header_w, body_rect.min.y),
+                            vec2(lane_w, body_h),
+                        );
+                        let vscroll_rect = Rect::from_min_size(
+                            pos2(body_rect.max.x - vscroll_w, body_rect.min.y),
+                            vec2(vscroll_w, body_h),
+                        );
+
+                        let num_tracks = project.tracks.len();
+                        let drop_pad_h = 34.0f32; // Generous empty drop space below last track to create new tracks!
+                        let content_h = (num_tracks as f32 * track_h + drop_pad_h).max(body_h);
+                        let max_scroll_y = (content_h - body_h).max(0.0);
+                        state.track_scroll_y = state.track_scroll_y.clamp(0.0, max_scroll_y);
+
+                        // CAPCUT MOUSE-WHEEL BEHAVIOR:
+                        // - Plain Wheel over Timeline -> Scroll SIDEWAYS through time!
+                        // - Ctrl + Wheel -> Zoom Timeline in/out anchored at cursor!
+                        // - Shift + Wheel (or Wheel over left track headers) -> Scroll Vertically through tracks!
+                        let hover_ptr = ctx.input(|i| i.pointer.hover_pos());
+                        let over_timeline = hover_ptr
+                            .map(|p| body_rect.contains(p) || ruler_rect.contains(p))
+                            .unwrap_or(false);
+                        if over_timeline {
+                            let (ctrl_k, shift_k, sd) = ctx.input(|i| {
+                                (
+                                    i.modifiers.ctrl || i.modifiers.command,
+                                    i.modifiers.shift,
+                                    i.smooth_scroll_delta,
+                                )
+                            });
+                            let over_headers = hover_ptr
+                                .map(|p| p.x < x0_lane && body_rect.contains(p))
+                                .unwrap_or(false);
+                            if ctrl_k && sd.y.abs() > 0.1 {
+                                let anchor_x = hover_ptr.map(|p| p.x).unwrap_or(x0_lane + lane_w * 0.5);
+                                let anchor_t = ((anchor_x - x0_lane) as f64 / pps + project.scroll_secs).max(0.0);
+                                let new_pps = (project.zoom_px_per_sec * (1.0 + sd.y * 0.0024)).clamp(15.0, 360.0);
+                                project.zoom_px_per_sec = new_pps;
+                                let new_scroll = (anchor_t - (anchor_x - x0_lane) as f64 / new_pps as f64).max(0.0);
+                                project.scroll_secs = new_scroll;
+                            } else if shift_k || over_headers {
+                                if sd.y.abs() > 0.1 {
+                                    state.track_scroll_y = (state.track_scroll_y - sd.y).clamp(0.0, max_scroll_y);
+                                }
+                            } else {
+                                // CapCut default: wheel scrolls SIDEWAYS through time!
+                                let horiz = if sd.x.abs() > 0.1 { -sd.x } else { -sd.y };
+                                if horiz.abs() > 0.1 {
+                                    let dt_scroll = (horiz as f64 * 1.35) / pps;
+                                    project.scroll_secs = (project.scroll_secs + dt_scroll).clamp(0.0, max_scroll_secs);
+                                }
+                            }
+                        }
+                        let scroll = project.scroll_secs;
+                        let pps = project.zoom_px_per_sec as f64;
+
+                        // Background of tracks body
+                        let bp = ui.painter_at(tracks_clip_rect);
+                        bp.rect_filled(tracks_clip_rect, 2.0, Color32::from_rgb(10, 12, 15));
+
+                        if num_tracks == 0 {
+                            bp.text(
+                                lanes_full_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Timeline is clean — drop MP4 / MKV / Images / Audio, click + Video/Img, + Draw Cel, or + Track!",
+                                egui::FontId::proportional(11.0),
+                                Color32::from_rgb(125, 140, 136),
+                            );
+                        }
+
+                        // Render every track row (clipped cleanly inside `tracks_clip_rect`)
+                        let mut del_track = None;
+                        let mut swap_track: Option<(usize, usize)> = None;
+                        let mut track_lane_rects: Vec<(usize, Rect)> = Vec::with_capacity(num_tracks);
+
+                        let doc_id_opt = doc.as_ref().map(|d| d.id);
+                        let active_anim_frame = doc.as_ref().map(|d| d.animation.current_frame);
+
+                        for ti in 0..num_tracks {
+                            let row_y = body_rect.min.y + ti as f32 * track_h - state.track_scroll_y;
+                            let row_rect = Rect::from_min_size(pos2(body_rect.min.x, row_y), vec2(total_w - vscroll_w - 2.0, track_h));
+                            let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, track_h - 3.0));
+                            let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, track_h - 3.0));
+                            track_lane_rects.push((ti, lane_rect));
+
+                            if row_rect.max.y < body_rect.min.y || row_rect.min.y > body_rect.max.y {
+                                continue;
+                            }
+
+                            let tr_kind = project.tracks[ti].kind;
+                            let z_label = if tr_kind != VideoTrackKind::Audio {
+                                format!(" Z{:+.1}", project.track_base_z(ti))
+                            } else {
+                                String::new()
+                            };
+                            bp.rect_filled(hdr_rect, 3.0, Color32::from_rgb(22, 26, 28));
+                            let vis_hdr = hdr_rect.intersect(tracks_clip_rect);
+                            if vis_hdr.height() >= 14.0 {
+                                let mut h_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(3.0)));
+                                h_ui.set_clip_rect(tracks_clip_rect);
+                                h_ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let tr = &mut project.tracks[ti];
+                                    let badge = match tr.kind {
+                                        VideoTrackKind::Video => ("V", Color32::from_rgb(95, 175, 255)),
+                                        VideoTrackKind::Drawing2D => ("2D", TPX_EMERALD),
+                                        VideoTrackKind::Object3D => ("3D", Color32::from_rgb(205, 130, 255)),
+                                        VideoTrackKind::Text => ("T", Color32::from_rgb(255, 190, 65)),
+                                        VideoTrackKind::Audio => ("A", TPX_MINT),
+                                    };
+                                    ui.label(RichText::new(badge.0).strong().size(9.5).color(badge.1));
+                                    ui.label(RichText::new(format!("{}{}", tr.name, z_label)).size(9.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("x").on_hover_text("Delete track").clicked() {
+                                            del_track = Some(ti);
+                                        }
+                                        if ti + 1 < num_tracks && ui.small_button("v").on_hover_text("Move track back (-Z)").clicked() {
+                                            swap_track = Some((ti, ti + 1));
+                                        }
+                                        if ti > 0 && ui.small_button("^").on_hover_text("Move track forward (+Z)").clicked() {
+                                            swap_track = Some((ti, ti - 1));
+                                        }
+                                        if tr.kind == VideoTrackKind::Audio {
+                                            if ui.small_button(if tr.muted { "M*" } else { "M" }).clicked() {
+                                                tr.muted = !tr.muted;
                                             }
-                                            if ui.small_button("+KF").on_hover_text("Keyframe this 3D object at playhead").clicked() {
-                                                scene_3d.selected_obj_id = Some(oid);
-                                                if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
-                                                    o.add_or_update_keyframe(ph, def_ease);
-                                                    scene_3d.revision = scene_3d.revision.wrapping_add(1);
-                                                }
-                                            }
-                                        });
+                                        } else if ui.small_button(if tr.visible { "V" } else { "-" }).clicked() {
+                                            tr.visible = !tr.visible;
+                                            project.revision = project.revision.wrapping_add(1);
+                                        }
                                     });
+                                });
+                            }
 
-                                    let lresp = ui.interact(lane_rect, ui.id().with(("s3d_obj_lane", oid)), Sense::click_and_drag());
-                                    let lp = ui.painter_at(lane_rect);
-                                    lp.rect_filled(lane_rect, 3.0, Color32::from_rgb(16, 13, 23));
+                            let lp = ui.painter_at(lane_rect.intersect(tracks_clip_rect));
+                            let lane_bg = match tr_kind {
+                                VideoTrackKind::Object3D => Color32::from_rgb(16, 14, 23),
+                                VideoTrackKind::Drawing2D => Color32::from_rgb(12, 18, 16),
+                                VideoTrackKind::Audio => Color32::from_rgb(12, 18, 20),
+                                _ => Color32::from_rgb(13, 16, 19),
+                            };
+                            lp.rect_filled(lane_rect, 3.0, lane_bg);
 
+                            for clip in project.clips.iter().filter(|c| c.track_idx == ti) {
+                                let cx0 = lane_rect.min.x + ((clip.start_secs - scroll) * pps) as f32;
+                                let cx1 = lane_rect.min.x + ((clip.end_secs() - scroll) * pps) as f32;
+                                if cx1 < lane_rect.min.x || cx0 > lane_rect.max.x {
+                                    continue;
+                                }
+                                let crect = Rect::from_min_max(
+                                    pos2(cx0, lane_rect.min.y + 2.0),
+                                    pos2(cx1.max(cx0 + 12.0), lane_rect.max.y - 2.0),
+                                );
+                                let col = Color32::from_rgb(clip.color_rgb[0], clip.color_rgb[1], clip.color_rgb[2]);
+                                let bg = Color32::from_rgba_unmultiplied(clip.color_rgb[0] / 3, clip.color_rgb[1] / 3, clip.color_rgb[2] / 3, 225);
+                                lp.rect_filled(crect, CornerRadius::same(4), bg);
+
+                                // Live GPU Thumbnail inside `AnimFrame` clips on `2D / Image` track!
+                                if let Some((did, fi)) = clip.is_anim_frame() {
+                                    let thumb_w = (crect.height() * 1.45).min(crect.width() - 4.0).max(8.0);
+                                    let trect = Rect::from_min_size(pos2(crect.min.x + 2.0, crect.min.y + 2.0), vec2(thumb_w, crect.height() - 4.0));
+                                    draw_checkerboard(&lp, trect, 4.0);
+                                    if let Some(tex) = timeline_thumbs.get_thumb(did, fi) {
+                                        lp.image(tex.id(), trect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                    }
+                                }
+
+                                // Live Audio Waveform inside Audio clips
+                                if let VideoClipSource::AudioOnly { peaks, .. } = &clip.source {
+                                    if !peaks.is_empty() {
+                                        let mid = crect.center().y;
+                                        let hh = crect.height() * 0.4;
+                                        let vx0 = crect.min.x.max(lane_rect.min.x) as i32;
+                                        let vx1 = crect.max.x.min(lane_rect.max.x) as i32;
+                                        for px in (vx0..vx1).step_by(3) {
+                                            let frac = ((px as f32 - crect.min.x) / crect.width().max(1.0)).clamp(0.0, 0.999);
+                                            let (mn, mx) = peaks[(frac * peaks.len() as f32) as usize];
+                                            lp.line_segment([pos2(px as f32, mid - mx * hh), pos2(px as f32, mid - mn * hh + 1.0)], Stroke::new(1.2, col));
+                                        }
+                                    }
+                                }
+
+                                // CLIP-LOCAL KEYFRAME DIAMONDS (STRICTLY STICK TO THE CLIP WHEN DRAGGED!)
+                                if let Some(oid) = clip.is_3d_object_ref() {
                                     if let Some(obj) = scene_3d.objects.iter().find(|o| o.id == oid) {
                                         if obj.keyframes.len() >= 2 {
-                                            let x_a = lane_rect.min.x + ((obj.keyframes.first().unwrap().time_secs - scroll) * pps) as f32;
-                                            let x_b = lane_rect.min.x + ((obj.keyframes.last().unwrap().time_secs - scroll) * pps) as f32;
-                                            lp.line_segment([pos2(x_a, lane_rect.center().y), pos2(x_b, lane_rect.center().y)], Stroke::new(2.0, Color32::from_rgb(155, 88, 235)));
+                                            let xa = lane_rect.min.x + ((clip.start_secs + obj.keyframes.first().unwrap().time_secs - scroll) * pps) as f32;
+                                            let xb = lane_rect.min.x + ((clip.start_secs + obj.keyframes.last().unwrap().time_secs - scroll) * pps) as f32;
+                                            lp.line_segment([pos2(xa, crect.max.y - 6.0), pos2(xb, crect.max.y - 6.0)], Stroke::new(1.6, Color32::from_rgb(175, 110, 245)));
                                         }
                                         for (ki, kf) in obj.keyframes.iter().enumerate() {
-                                            let kx = lane_rect.min.x + ((kf.time_secs - scroll) * pps) as f32;
-                                            let ky = lane_rect.center().y;
-                                            let is_kf_sel = state.selected_3d_kf == Some((oid, ki));
-                                            let pts = vec![pos2(kx, ky - 6.0), pos2(kx + 6.0, ky), pos2(kx, ky + 6.0), pos2(kx - 6.0, ky)];
+                                            let kx = lane_rect.min.x + ((clip.start_secs + kf.time_secs - scroll) * pps) as f32;
+                                            let ky = crect.max.y - 6.5;
+                                            let sel_kf = state.selected_3d_kf == Some((oid, ki));
+                                            let pts = vec![pos2(kx, ky - 5.0), pos2(kx + 5.0, ky), pos2(kx, ky + 5.0), pos2(kx - 5.0, ky)];
                                             lp.add(egui::Shape::convex_polygon(
                                                 pts,
-                                                if is_kf_sel { TPX_EMERALD } else { Color32::from_rgb(220, 155, 255) },
-                                                Stroke::new(1.0, Color32::WHITE),
+                                                if sel_kf { TPX_EMERALD } else { Color32::from_rgb(225, 160, 255) },
+                                                Stroke::new(1.0, Color32::BLACK),
                                             ));
                                         }
                                     }
+                                } else {
+                                    if clip.keyframes.len() >= 2 {
+                                        let xa = lane_rect.min.x + ((clip.start_secs + clip.keyframes.first().unwrap().time_secs - scroll) * pps) as f32;
+                                        let xb = lane_rect.min.x + ((clip.start_secs + clip.keyframes.last().unwrap().time_secs - scroll) * pps) as f32;
+                                        lp.line_segment([pos2(xa, crect.max.y - 6.5), pos2(xb, crect.max.y - 6.5)], Stroke::new(1.5, Color32::from_rgb(235, 195, 65)));
+                                    }
+                                    for (ki, kf) in clip.keyframes.iter().enumerate() {
+                                        let kx = lane_rect.min.x + ((clip.start_secs + kf.time_secs - scroll) * pps) as f32;
+                                        let ky = crect.max.y - 6.5;
+                                        let sel_kf = project.selected_clip_id == Some(clip.id) && project.selected_keyframe_idx == Some(ki);
+                                        let pts = vec![pos2(kx, ky - 5.0), pos2(kx + 5.0, ky), pos2(kx, ky + 5.0), pos2(kx - 5.0, ky)];
+                                        lp.add(egui::Shape::convex_polygon(
+                                            pts,
+                                            if sel_kf { TPX_EMERALD } else { Color32::from_rgb(255, 220, 75) },
+                                            Stroke::new(1.0, Color32::BLACK),
+                                        ));
+                                    }
+                                }
 
-                                    // Click or drag 3D Keyframe diamonds smoothly!
-                                    if lresp.drag_started() || lresp.clicked() {
-                                        if let Some(pos) = lresp.interact_pointer_pos() {
-                                            let t_click = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                                            let hit_kf = scene_3d
-                                                .objects
-                                                .iter()
-                                                .find(|o| o.id == oid)
-                                                .and_then(|o| {
-                                                    o.keyframes.iter().enumerate().find_map(|(ki, k)| {
-                                                        let kx = lane_rect.min.x + ((k.time_secs - scroll) * pps) as f32;
-                                                        ((pos.x - kx).abs() <= 9.0).then_some(ki)
-                                                    })
-                                                });
-                                            if let Some(ki) = hit_kf {
-                                                scene_3d.selected_obj_id = Some(oid);
-                                                state.selected_3d_kf = Some((oid, ki));
-                                                state.selected_cam_kf = None;
-                                                project.selected_keyframe_idx = None;
-                                                if lresp.drag_started() {
-                                                    state.dragging_3d_kf = Some((oid, ki));
-                                                }
-                                            } else if lresp.clicked() {
-                                                project.playhead_secs = t_click;
-                                                project.revision = project.revision.wrapping_add(1);
-                                            }
+                                let is_active_anim = clip
+                                    .is_anim_frame()
+                                    .map(|(d, f)| doc_id_opt == Some(d) && active_anim_frame == Some(f))
+                                    .unwrap_or(false);
+                                let is_sel = project.selected_clip_id == Some(clip.id) || is_active_anim;
+                                if project.selected_clip_id == Some(clip.id) {
+                                    lp.rect_filled(Rect::from_min_size(crect.min, vec2(5.0, crect.height())), 2.0, Color32::WHITE);
+                                    lp.rect_filled(Rect::from_min_size(pos2(crect.max.x - 5.0, crect.min.y), vec2(5.0, crect.height())), 2.0, Color32::WHITE);
+                                }
+                                let text_x = if clip.is_anim_frame().is_some() {
+                                    crect.min.x + (crect.height() * 1.45).min(crect.width() - 4.0).max(8.0) + 6.0
+                                } else {
+                                    crect.min.x + 8.0
+                                };
+                                if text_x < crect.max.x - 6.0 {
+                                    lp.text(pos2(text_x, crect.min.y + 11.0), egui::Align2::LEFT_CENTER, &clip.name, egui::FontId::proportional(10.2), Color32::WHITE);
+                                }
+                                lp.rect_stroke(
+                                    crect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(if is_sel { 1.8 } else { 1.0 }, if project.selected_clip_id == Some(clip.id) { Color32::WHITE } else if is_active_anim { TPX_EMERALD } else { col }),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+
+                        // ── UNIFIED POINTER INTERACTION OVER ALL TRACK LANES (CROSS-TRACK DRAG + AUTO-CREATE TRACKS + DIAMONDS!) ──
+                        let lanes_resp = ui.interact(lanes_full_rect, ui.id().with("tcs_capcut_lanes_area"), Sense::click_and_drag());
+
+                        // Find which track index (if any) a screen Y falls into
+                        let track_at_y = |y: f32| -> Option<usize> {
+                            track_lane_rects
+                                .iter()
+                                .find(|(_, r)| y >= r.min.y && y <= r.max.y)
+                                .map(|(ti, _)| *ti)
+                        };
+
+                        // Double-click Audio clip -> open in Audacity Pop-Out; otherwise open Inspector!
+                        if lanes_resp.double_clicked() {
+                            if let Some(pos) = lanes_resp.interact_pointer_pos() {
+                                let t_click = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
+                                if let Some(ti) = track_at_y(pos.y) {
+                                    if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs && t_click <= c.end_secs()) {
+                                        if let VideoClipSource::AudioOnly { samples, sample_rate, .. } = &c.source {
+                                            signals.push(VideoStudioSignal::OpenClipInAudioPopout {
+                                                clip_id: c.id,
+                                                name: c.name.clone(),
+                                                samples: (**samples).clone(),
+                                                sample_rate: *sample_rate,
+                                            });
+                                        } else {
+                                            state.show_inspector_window = true;
                                         }
                                     }
-                                    if lresp.dragged() {
-                                        if let Some((d_oid, d_ki)) = state.dragging_3d_kf {
-                                            if d_oid == oid {
-                                                if let Some(pos) = lresp.interact_pointer_pos() {
-                                                    let raw_t = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                                                    let snapped = project.snap_time(raw_t, 0);
-                                                    if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
-                                                        if let Some(k) = o.keyframes.get_mut(d_ki) {
-                                                            k.time_secs = snapped;
-                                                            scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                }
+                            }
+                        }
+
+                        if lanes_resp.drag_started() {
+                            if let Some(pos) = lanes_resp.interact_pointer_pos() {
+                                let t_click = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
+                                let edge_tol = 9.0 / pps;
+                                if let Some(ti) = track_at_y(pos.y) {
+                                    if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs - edge_tol && t_click <= c.end_secs() + edge_tol) {
+                                        let cid = c.id;
+                                        let cs = c.start_secs;
+                                        let ce = c.end_secs();
+                                        let cd = c.duration_secs;
+                                        let csi = c.source_in_secs;
+                                        let obj3d_id = c.is_3d_object_ref();
+                                        let is_2d = c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
+                                        let anim_fi = c.is_anim_frame().map(|(_, fi)| fi);
+
+                                        // Check CLIP-LOCAL keyframe diamonds first (both 3D Object & Video/Image/2D clips!)
+                                        let hit_3d_kf = obj3d_id.and_then(|oid| {
+                                            scene_3d.objects.iter().find(|o| o.id == oid).and_then(|o| {
+                                                o.keyframes.iter().enumerate().find(|(_, k)| ((cs + k.time_secs) - t_click).abs() <= edge_tol).map(|(ki, _)| (oid, ki))
+                                            })
+                                        });
+                                        let kf_hit = c.keyframes.iter().enumerate().find(|(_, k)| {
+                                            ((cs + k.time_secs) - t_click).abs() <= edge_tol
+                                        }).map(|(ki, _)| ki);
+
+                                        project.selected_clip_id = Some(cid);
+                                        if let Some(fi) = anim_fi {
+                                            signals.push(VideoStudioSignal::SwitchToAnimFrame(fi));
+                                        }
+                                        if let Some(oid) = obj3d_id {
+                                            signals.push(VideoStudioSignal::Focus3DObject(oid));
+                                        } else if is_2d {
+                                            signals.push(VideoStudioSignal::Focus2DClip(cid));
+                                        } else {
+                                            signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                        }
+                                        project.push_undo();
+
+                                        if let Some((oid, ki)) = hit_3d_kf {
+                                            state.selected_3d_kf = Some((oid, ki));
+                                            state.selected_cam_kf = None;
+                                            project.selected_keyframe_idx = None;
+                                            state.dragging_3d_kf = Some((oid, ki));
+                                        } else if let Some(ki) = kf_hit {
+                                            project.selected_keyframe_idx = Some(ki);
+                                            state.selected_3d_kf = None;
+                                            state.selected_cam_kf = None;
+                                            state.dragging_keyframe = Some((cid, ki));
+                                        } else if (t_click - cs).abs() <= edge_tol {
+                                            state.trimming_left = Some((cid, cs, cd, csi));
+                                        } else if (t_click - ce).abs() <= edge_tol {
+                                            state.trimming_right = Some((cid, cd));
+                                        } else {
+                                            state.dragging_clip = Some((cid, t_click - cs, ti));
+                                        }
+                                    } else {
+                                        stop_playback(project, audio_engine);
+                                        project.playhead_secs = t_click;
+                                        project.revision = project.revision.wrapping_add(1);
+                                        scene_3d.camera_view_overridden = false;
+                                    }
+                                } else {
+                                    stop_playback(project, audio_engine);
+                                    project.playhead_secs = t_click;
+                                    project.revision = project.revision.wrapping_add(1);
+                                    scene_3d.camera_view_overridden = false;
+                                }
+                            }
+                        } else if lanes_resp.dragged() {
+                            if let Some(pos) = lanes_resp.interact_pointer_pos() {
+                                let t_now = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
+                                state.snap_guide_secs = None;
+                                state.drop_preview = None;
+
+                                if let Some((oid, ki)) = state.dragging_3d_kf {
+                                    // Clip-local 3D keyframe drag (strictly stays attached to the 3D clip!)
+                                    let (cs, cd) = (
+                                        project.clip_start_for_3d_object(oid),
+                                        project.clip_duration_for_3d_object(oid),
+                                    );
+                                    let snapped_abs = project.snap_time(t_now, 0);
+                                    if (snapped_abs - t_now).abs() > 1e-4 {
+                                        state.snap_guide_secs = Some(snapped_abs);
+                                    }
+                                    if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                        if let Some(k) = o.keyframes.get_mut(ki) {
+                                            k.time_secs = (snapped_abs - cs).clamp(0.0, cd);
+                                            scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                        }
+                                    }
+                                } else if let Some((cid, ki)) = state.dragging_keyframe {
+                                    let snapped_abs = project.snap_time(t_now, cid);
+                                    if (snapped_abs - t_now).abs() > 1e-4 {
+                                        state.snap_guide_secs = Some(snapped_abs);
+                                    }
+                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                        if let Some(kf) = c.keyframes.get_mut(ki) {
+                                            kf.time_secs = (snapped_abs - c.start_secs).clamp(0.0, c.duration_secs);
+                                        }
+                                        project.revision = project.revision.wrapping_add(1);
+                                    }
+                                } else if let Some((cid, grab_off, orig_ti)) = state.dragging_clip {
+                                    let clip_meta = project.clips.iter().find(|c| c.id == cid).map(|c| {
+                                        (
+                                            !c.is_audio_only() && c.is_3d_object_ref().is_none(),
+                                            c.duration_secs,
+                                            c.preferred_track_kind(),
+                                        )
+                                    });
+                                    if let Some((is_visual, dur, pref_kind)) = clip_meta {
+                                        if show_3d && is_visual && pos.y < ruler_rect.min.y - 12.0 {
+                                            state.dragging_clip_outside_to_3d = Some(cid);
+                                        } else {
+                                            state.dragging_clip_outside_to_3d = None;
+                                            let raw_start = (t_now - grab_off).max(0.0);
+                                            let snapped = project.snap_time(raw_start, cid);
+                                            if (snapped - raw_start).abs() > 1e-4 {
+                                                state.snap_guide_secs = Some(snapped);
+                                            }
+                                            // Compute exact CapCut vertical drop target (same track / other track / gap between tracks / empty space)!
+                                            let mut insert_at: Option<usize> = None;
+                                            let mut tgt_track: Option<usize> = None;
+                                            if track_lane_rects.is_empty() {
+                                                insert_at = Some(0);
+                                            } else {
+                                                let first_r = track_lane_rects.first().unwrap().1;
+                                                let last_r = track_lane_rects.last().unwrap().1;
+                                                if pos.y < first_r.min.y + 5.0 {
+                                                    insert_at = Some(0);
+                                                } else if pos.y > last_r.max.y - 4.0 {
+                                                    insert_at = Some(num_tracks);
+                                                } else {
+                                                    for &(ti, r) in &track_lane_rects {
+                                                        if pos.y >= r.min.y && pos.y <= r.max.y + 3.0 {
+                                                            let near_top = pos.y - r.min.y < 5.5 && ti != orig_ti;
+                                                            let near_bot = r.max.y - pos.y < 5.5 && ti != orig_ti;
+                                                            if near_top {
+                                                                insert_at = Some(ti);
+                                                            } else if near_bot {
+                                                                insert_at = Some(ti + 1);
+                                                            } else if project.tracks[ti].kind != pref_kind {
+                                                                // Dropping onto an incompatible track kind -> insert a matching track right here!
+                                                                insert_at = Some(ti);
+                                                            } else {
+                                                                tgt_track = Some(ti);
+                                                            }
+                                                            break;
                                                         }
                                                     }
                                                 }
                                             }
-                                        }
-                                    }
-                                    if lresp.drag_stopped() {
-                                        if let Some((d_oid, _)) = state.dragging_3d_kf.take() {
-                                            if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == d_oid) {
-                                                o.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-                                            }
-                                        }
-                                    }
 
-                                    let ph_x = lane_rect.min.x + ((project.playhead_secs - scroll) * pps) as f32;
-                                    if ph_x >= lane_rect.min.x && ph_x <= lane_rect.max.x {
-                                        lp.line_segment([pos2(ph_x, lane_rect.min.y), pos2(ph_x, lane_rect.max.y)], Stroke::new(1.8, Color32::from_rgb(255, 85, 105)));
-                                    }
-                                }
-
-                                // 3D Camera Keyframe Lane!
-                                {
-                                    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());
-                                    let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, 23.0));
-                                    let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, 23.0));
-                                    ui.painter().rect_filled(hdr_rect, 3.0, Color32::from_rgb(22, 24, 34));
-                                    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(3.0)));
-                                    hui.horizontal(|ui| {
-                                        ui.label(RichText::new("CAM").strong().size(9.0).color(Color32::from_rgb(130, 200, 255)));
-                                        ui.label(RichText::new("3D Camera").size(9.5));
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button("+CamKF").on_hover_text("Keyframe current 3D Camera orbit/zoom at playhead").clicked() {
-                                                scene_3d.camera.add_or_update_keyframe(ph, def_ease);
-                                                scene_3d.revision = scene_3d.revision.wrapping_add(1);
-                                            }
-                                        });
-                                    });
-                                    let lresp = ui.interact(lane_rect, ui.id().with("s3d_cam_lane"), Sense::click_and_drag());
-                                    let lp = ui.painter_at(lane_rect);
-                                    lp.rect_filled(lane_rect, 3.0, Color32::from_rgb(14, 16, 22));
-                                    for (ki, kf) in scene_3d.camera.keyframes.iter().enumerate() {
-                                        let kx = lane_rect.min.x + ((kf.time_secs - scroll) * pps) as f32;
-                                        let ky = lane_rect.center().y;
-                                        let sel = state.selected_cam_kf == Some(ki);
-                                        let pts = vec![pos2(kx, ky - 5.5), pos2(kx + 5.5, ky), pos2(kx, ky + 5.5), pos2(kx - 5.5, ky)];
-                                        lp.add(egui::Shape::convex_polygon(pts, if sel { TPX_EMERALD } else { Color32::from_rgb(120, 200, 255) }, Stroke::new(1.0, Color32::WHITE)));
-                                    }
-                                    if lresp.drag_started() || lresp.clicked() {
-                                        if let Some(pos) = lresp.interact_pointer_pos() {
-                                            let hit = scene_3d.camera.keyframes.iter().enumerate().find_map(|(ki, k)| {
-                                                let kx = lane_rect.min.x + ((k.time_secs - scroll) * pps) as f32;
-                                                ((pos.x - kx).abs() <= 9.0).then_some(ki)
-                                            });
-                                            if let Some(ki) = hit {
-                                                state.selected_cam_kf = Some(ki);
-                                                state.selected_3d_kf = None;
-                                                project.selected_keyframe_idx = None;
-                                                if lresp.drag_started() {
-                                                    state.dragging_cam_kf = Some(ki);
+                                            // Live horizontal preview when staying on the same track!
+                                            if tgt_track == Some(orig_ti) && insert_at.is_none() {
+                                                if let Some(valid_s) = project.resolve_non_overlapping_start(orig_ti, snapped, dur, cid) {
+                                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                                        c.start_secs = valid_s;
+                                                        project.revision = project.revision.wrapping_add(1);
+                                                    }
+                                                    state.drop_preview = Some((None, Some(orig_ti), valid_s, dur, pref_kind));
                                                 }
-                                            } else if lresp.clicked() {
-                                                project.playhead_secs = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                                                project.revision = project.revision.wrapping_add(1);
+                                            } else {
+                                                state.drop_preview = Some((insert_at, tgt_track, snapped, dur, pref_kind));
                                             }
                                         }
                                     }
-                                    if lresp.dragged() {
-                                        if let Some(ki) = state.dragging_cam_kf {
-                                            if let Some(pos) = lresp.interact_pointer_pos() {
-                                                let raw_t = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                                                if let Some(k) = scene_3d.camera.keyframes.get_mut(ki) {
-                                                    k.time_secs = project.snap_time(raw_t, 0);
-                                                    scene_3d.revision = scene_3d.revision.wrapping_add(1);
-                                                }
-                                            }
-                                        }
+                                } else if let Some((cid, orig_s, orig_d, orig_in)) = state.trimming_left {
+                                    let cur_ti = project.clips.iter().find(|c| c.id == cid).map(|c| c.track_idx).unwrap_or(0);
+                                    let snapped = project.snap_time(t_now, cid);
+                                    if (snapped - t_now).abs() > 1e-4 {
+                                        state.snap_guide_secs = Some(snapped);
                                     }
-                                    if lresp.drag_stopped() && state.dragging_cam_kf.take().is_some() {
-                                        scene_3d.camera.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-                                    }
-                                    let ph_x = lane_rect.min.x + ((project.playhead_secs - scroll) * pps) as f32;
-                                    if ph_x >= lane_rect.min.x && ph_x <= lane_rect.max.x {
-                                        lp.line_segment([pos2(ph_x, lane_rect.min.y), pos2(ph_x, lane_rect.max.y)], Stroke::new(1.8, Color32::from_rgb(255, 85, 105)));
-                                    }
-                                }
-                            }
-
-                            // ═══════════════════════════════════════════════════════════════
-                            // TRACK GROUP C: UNLIMITED UNIVERSAL STACKED TRACKS!
-                            // Every track type (Video, 2D Draw, 3D Object, Text, Audio) can sit
-                            // above or below ANY other track — top = front (+Z), bottom = back (-Z)!
-                            // Strict NO-OVERLAP within the same track!
-                            // ═══════════════════════════════════════════════════════════════
-                            if !project.tracks.is_empty() {
-                                for ti in 0..num_tracks {
-                    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, track_h), Sense::hover());
-                    let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, track_h - 3.0));
-                    let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, track_h - 3.0));
-
-                    let tr_kind = project.tracks[ti].kind;
-                    let z_label = if tr_kind != VideoTrackKind::Audio {
-                        format!(" Z{:+.1}", project.track_base_z(ti))
-                    } else {
-                        String::new()
-                    };
-                    ui.painter().rect_filled(hdr_rect, 3.0, Color32::from_rgb(22, 26, 28));
-                    let mut h_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(3.0)));
-                    h_ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let tr = &mut project.tracks[ti];
-                        let badge = match tr.kind {
-                            VideoTrackKind::Video => ("V", Color32::from_rgb(95, 175, 255)),
-                            VideoTrackKind::Drawing2D => ("2D", TPX_EMERALD),
-                            VideoTrackKind::Object3D => ("3D", Color32::from_rgb(205, 130, 255)),
-                            VideoTrackKind::Text => ("T", Color32::from_rgb(255, 190, 65)),
-                            VideoTrackKind::Audio => ("A", TPX_MINT),
-                        };
-                        ui.label(RichText::new(badge.0).strong().size(9.5).color(badge.1));
-                        ui.label(RichText::new(format!("{}{}", tr.name, z_label)).size(9.2));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("x").on_hover_text("Delete track").clicked() {
-                                del_track = Some(ti);
-                            }
-                            if ti + 1 < num_tracks && ui.small_button("v").on_hover_text("Move track back (-Z)").clicked() {
-                                swap_track = Some((ti, ti + 1));
-                            }
-                            if ti > 0 && ui.small_button("^").on_hover_text("Move track forward (+Z)").clicked() {
-                                swap_track = Some((ti, ti - 1));
-                            }
-                            if tr.kind == VideoTrackKind::Audio {
-                                if ui.small_button(if tr.muted { "M*" } else { "M" }).clicked() {
-                                    tr.muted = !tr.muted;
-                                }
-                            } else if ui.small_button(if tr.visible { "V" } else { "-" }).clicked() {
-                                tr.visible = !tr.visible;
-                                project.revision = project.revision.wrapping_add(1);
-                            }
-                        });
-                    });
-
-                    let lane_resp = ui.interact(lane_rect, ui.id().with(("unified_lane", ti)), Sense::click_and_drag());
-                    let lp = ui.painter_at(lane_rect);
-                    lp.rect_filled(lane_rect, 3.0, Color32::from_rgb(13, 16, 19));
-
-                    for clip in project.clips.iter().filter(|c| c.track_idx == ti) {
-                        let cx0 = lane_rect.min.x + ((clip.start_secs - scroll) * pps) as f32;
-                        let cx1 = lane_rect.min.x + ((clip.end_secs() - scroll) * pps) as f32;
-                        if cx1 < lane_rect.min.x || cx0 > lane_rect.max.x {
-                            continue;
-                        }
-                        let crect = Rect::from_min_max(
-                            pos2(cx0, lane_rect.min.y + 2.0),
-                            pos2(cx1.max(cx0 + 10.0), lane_rect.max.y - 2.0),
-                        );
-                        let col = Color32::from_rgb(clip.color_rgb[0], clip.color_rgb[1], clip.color_rgb[2]);
-                        let bg = Color32::from_rgba_unmultiplied(clip.color_rgb[0] / 3, clip.color_rgb[1] / 3, clip.color_rgb[2] / 3, 220);
-                        lp.rect_filled(crect, CornerRadius::same(4), bg);
-
-                        if let VideoClipSource::AudioOnly { peaks, .. } = &clip.source {
-                            if !peaks.is_empty() {
-                                let mid = crect.center().y;
-                                let hh = crect.height() * 0.4;
-                                let vx0 = crect.min.x.max(lane_rect.min.x) as i32;
-                                let vx1 = crect.max.x.min(lane_rect.max.x) as i32;
-                                for px in (vx0..vx1).step_by(3) {
-                                    let frac = ((px as f32 - crect.min.x) / crect.width().max(1.0)).clamp(0.0, 0.999);
-                                    let (mn, mx) = peaks[(frac * peaks.len() as f32) as usize];
-                                    lp.line_segment([pos2(px as f32, mid - mx * hh), pos2(px as f32, mid - mn * hh + 1.0)], Stroke::new(1.2, col));
-                                }
-                            }
-                        }
-
-                        // Keyframe diamonds on clip (including 3D object keyframes for Object3DRef stretches!)
-                        if let Some(oid) = clip.is_3d_object_ref() {
-                            if let Some(obj) = scene_3d.objects.iter().find(|o| o.id == oid) {
-                                for (ki, kf) in obj.keyframes.iter().enumerate() {
-                                    let kx = lane_rect.min.x + ((kf.time_secs - scroll) * pps) as f32;
-                                    let ky = crect.max.y - 6.0;
-                                    let sel_kf = state.selected_3d_kf == Some((oid, ki));
-                                    let pts = vec![pos2(kx, ky - 4.5), pos2(kx + 4.5, ky), pos2(kx, ky + 4.5), pos2(kx - 4.5, ky)];
-                                    lp.add(egui::Shape::convex_polygon(
-                                        pts,
-                                        if sel_kf { TPX_EMERALD } else { Color32::from_rgb(220, 155, 255) },
-                                        Stroke::new(1.0, Color32::BLACK),
-                                    ));
-                                }
-                            }
-                        } else {
-                            for (ki, kf) in clip.keyframes.iter().enumerate() {
-                                let kx = lane_rect.min.x + ((clip.start_secs + kf.time_secs - scroll) * pps) as f32;
-                                let ky = crect.max.y - 6.0;
-                                let sel_kf = project.selected_clip_id == Some(clip.id) && project.selected_keyframe_idx == Some(ki);
-                                let pts = vec![pos2(kx, ky - 4.5), pos2(kx + 4.5, ky), pos2(kx, ky + 4.5), pos2(kx - 4.5, ky)];
-                                lp.add(egui::Shape::convex_polygon(
-                                    pts,
-                                    if sel_kf { TPX_EMERALD } else { Color32::from_rgb(255, 220, 75) },
-                                    Stroke::new(1.0, Color32::BLACK),
-                                ));
-                            }
-                        }
-
-                        let is_sel = project.selected_clip_id == Some(clip.id);
-                        if is_sel {
-                            lp.rect_filled(Rect::from_min_size(crect.min, vec2(5.0, crect.height())), 2.0, Color32::WHITE);
-                            lp.rect_filled(Rect::from_min_size(pos2(crect.max.x - 5.0, crect.min.y), vec2(5.0, crect.height())), 2.0, Color32::WHITE);
-                        }
-                        lp.text(pos2(crect.min.x + 8.0, crect.center().y), egui::Align2::LEFT_CENTER, &clip.name, egui::FontId::proportional(10.5), Color32::WHITE);
-                        lp.rect_stroke(
-                            crect,
-                            CornerRadius::same(4),
-                            Stroke::new(if is_sel { 1.8 } else { 1.0 }, if is_sel { Color32::WHITE } else { col }),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    let ph_x = lane_rect.min.x + ((project.playhead_secs - scroll) * pps) as f32;
-                    if ph_x >= lane_rect.min.x && ph_x <= lane_rect.max.x {
-                        lp.line_segment([pos2(ph_x, lane_rect.min.y), pos2(ph_x, lane_rect.max.y)], Stroke::new(1.8, Color32::from_rgb(255, 85, 105)));
-                    }
-
-                    // Double-click Audio clip -> open straight in Audacity Pop-Out Window!
-                    if lane_resp.double_clicked() {
-                        if let Some(pos) = lane_resp.interact_pointer_pos() {
-                            let t_click = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                            if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs && t_click <= c.end_secs()) {
-                                if let VideoClipSource::AudioOnly { samples, sample_rate, .. } = &c.source {
-                                    signals.push(VideoStudioSignal::OpenClipInAudioPopout {
-                                        clip_id: c.id,
-                                        name: c.name.clone(),
-                                        samples: (**samples).clone(),
-                                        sample_rate: *sample_rate,
-                                    });
-                                } else {
-                                    state.show_inspector_window = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if lane_resp.drag_started() {
-                        if let Some(pos) = lane_resp.interact_pointer_pos() {
-                            let t_click = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                            let edge_tol = 9.0 / pps;
-                            if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs - edge_tol && t_click <= c.end_secs() + edge_tol) {
-                                let cid = c.id;
-                                let cs = c.start_secs;
-                                let ce = c.end_secs();
-                                let cd = c.duration_secs;
-                                let csi = c.source_in_secs;
-                                let obj3d_id = c.is_3d_object_ref();
-                                let is_draw = c.is_drawing_overlay();
-                                let kf_hit = c.keyframes.iter().enumerate().find(|(_, k)| {
-                                    ((cs + k.time_secs) - t_click).abs() <= edge_tol
-                                }).map(|(ki, _)| ki);
-                                project.selected_clip_id = Some(cid);
-                                if let Some(oid) = obj3d_id {
-                                    signals.push(VideoStudioSignal::Focus3DObject(oid));
-                                } else if is_draw {
-                                    signals.push(VideoStudioSignal::Focus2DClip(cid));
-                                } else {
-                                    signals.push(VideoStudioSignal::FocusVideoClip(cid));
-                                }
-                                project.push_undo();
-                                if let Some(ki) = kf_hit {
-                                    project.selected_keyframe_idx = Some(ki);
-                                    state.selected_3d_kf = None;
-                                    state.selected_cam_kf = None;
-                                    state.dragging_keyframe = Some((cid, ki));
-                                } else if (t_click - cs).abs() <= edge_tol {
-                                    state.trimming_left = Some((cid, cs, cd, csi));
-                                } else if (t_click - ce).abs() <= edge_tol {
-                                    state.trimming_right = Some((cid, cd));
-                                } else {
-                                    state.dragging_clip = Some((cid, t_click - cs, ti));
-                                }
-                            } else {
-                                project.playhead_secs = t_click;
-                                project.revision = project.revision.wrapping_add(1);
-                            }
-                        }
-                    } else if lane_resp.dragged() {
-                        if let Some(pos) = lane_resp.interact_pointer_pos() {
-                            let t_now = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                            if let Some((cid, ki)) = state.dragging_keyframe {
-                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                    if let Some(kf) = c.keyframes.get_mut(ki) {
-                                        kf.time_secs = (t_now - c.start_secs).clamp(0.0, c.duration_secs);
-                                    }
-                                    project.revision = project.revision.wrapping_add(1);
-                                }
-                            } else if let Some((cid, grab_off, orig_ti)) = state.dragging_clip {
-                                let is_visual = project
-                                    .clips
-                                    .iter()
-                                    .find(|c| c.id == cid)
-                                    .map(|c| !c.is_audio_only() && c.is_3d_object_ref().is_none())
-                                    .unwrap_or(false);
-                                if show_3d && is_visual && pos.y < ruler_rect.min.y - 12.0 {
-                                    state.dragging_clip_outside_to_3d = Some(cid);
-                                } else {
-                                    state.dragging_clip_outside_to_3d = None;
-                                    let snapped = project.snap_time((t_now - grab_off).max(0.0), cid);
-                                    let dur = project.clips.iter().find(|c| c.id == cid).map(|c| c.duration_secs).unwrap_or(1.0);
-                                    // ENFORCE STRICT NO SAME-TRACK OVERLAP!
-                                    if let Some(valid_s) = project.resolve_non_overlapping_start(orig_ti, snapped, dur, cid) {
+                                    let new_s = snapped.clamp(0.0, orig_s + orig_d - 0.03);
+                                    let new_d = (orig_s + orig_d - new_s).max(0.03);
+                                    if !project.has_overlap(cur_ti, new_s, new_s + new_d, cid) {
                                         if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                            c.start_secs = valid_s;
+                                            let delta = new_s - orig_s;
+                                            c.start_secs = new_s;
+                                            c.duration_secs = new_d;
+                                            c.source_in_secs = (orig_in + delta * c.speed as f64).max(0.0);
+                                            project.revision = project.revision.wrapping_add(1);
+                                        }
+                                    }
+                                } else if let Some((cid, _)) = state.trimming_right {
+                                    let (cur_ti, cs) = project.clips.iter().find(|c| c.id == cid).map(|c| (c.track_idx, c.start_secs)).unwrap_or((0, 0.0));
+                                    let snapped = project.snap_time(t_now, cid);
+                                    if (snapped - t_now).abs() > 1e-4 {
+                                        state.snap_guide_secs = Some(snapped);
+                                    }
+                                    let new_d = (snapped - cs).max(0.03);
+                                    if !project.has_overlap(cur_ti, cs, cs + new_d, cid) {
+                                        if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                            c.duration_secs = new_d;
                                             project.revision = project.revision.wrapping_add(1);
                                         }
                                     }
                                 }
-                            } else if let Some((cid, orig_s, orig_d, orig_in)) = state.trimming_left {
-                                let cur_ti = project.clips.iter().find(|c| c.id == cid).map(|c| c.track_idx).unwrap_or(ti);
-                                let new_s = t_now.clamp(0.0, orig_s + orig_d - 0.03);
-                                let new_d = (orig_s + orig_d - new_s).max(0.03);
-                                if !project.has_overlap(cur_ti, new_s, new_s + new_d, cid) {
-                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                        let delta = new_s - orig_s;
-                                        c.start_secs = new_s;
-                                        c.duration_secs = new_d;
-                                        c.source_in_secs = (orig_in + delta * c.speed as f64).max(0.0);
-                                        project.revision = project.revision.wrapping_add(1);
-                                    }
-                                }
-                            } else if let Some((cid, _)) = state.trimming_right {
-                                let (cur_ti, cs) = project.clips.iter().find(|c| c.id == cid).map(|c| (c.track_idx, c.start_secs)).unwrap_or((ti, 0.0));
-                                let new_d = (t_now - cs).max(0.03);
-                                if !project.has_overlap(cur_ti, cs, cs + new_d, cid) {
-                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                        c.duration_secs = new_d;
-                                        project.revision = project.revision.wrapping_add(1);
-                                    }
+                            }
+                        } else if lanes_resp.drag_stopped() {
+                            if let Some(cid) = state.dragging_clip_outside_to_3d.take() {
+                                let drop_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+                                signals.push(VideoStudioSignal::BindVideoClipTo3D {
+                                    clip_id: cid,
+                                    target_obj_id: None,
+                                    drop_screen_pos: drop_pos,
+                                });
+                            } else if let Some((cid, _, _)) = state.dragging_clip {
+                                if let Some((insert_at, tgt_track, snapped, _, _)) = state.drop_preview.take() {
+                                    project.move_clip_to_track_or_insert(cid, insert_at, tgt_track, snapped);
                                 }
                             }
-                        }
-                    } else if lane_resp.drag_stopped() {
-                        if let Some(cid) = state.dragging_clip_outside_to_3d.take() {
-                            let drop_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-                            signals.push(VideoStudioSignal::BindVideoClipTo3D {
-                                clip_id: cid,
-                                target_obj_id: None,
-                                drop_screen_pos: drop_pos,
-                            });
-                        }
-                        state.dragging_clip = None;
-                        state.trimming_left = None;
-                        state.trimming_right = None;
-                        state.dragging_keyframe = None;
-                    } else if lane_resp.clicked() {
-                        if let Some(pos) = lane_resp.interact_pointer_pos() {
-                            let t_click = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
-                            if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs && t_click <= c.end_secs()) {
-                                let cid = c.id;
-                                let obj3d_id = c.is_3d_object_ref();
-                                let is_draw = c.is_drawing_overlay();
-                                project.selected_clip_id = Some(cid);
+                            if let Some((oid, _)) = state.dragging_3d_kf.take() {
+                                if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                    o.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                }
+                            }
+                            if let Some((cid, _)) = state.dragging_keyframe.take() {
+                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                    c.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                }
+                            }
+                            state.dragging_clip = None;
+                            state.drop_preview = None;
+                            state.snap_guide_secs = None;
+                            state.trimming_left = None;
+                            state.trimming_right = None;
+                        } else if lanes_resp.clicked() {
+                            if let Some(pos) = lanes_resp.interact_pointer_pos() {
+                                let t_click = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
                                 let tol = 10.0 / pps;
-                                project.selected_keyframe_idx = c
-                                    .keyframes
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, k)| ((c.start_secs + k.time_secs) - t_click).abs() <= tol)
-                                    .map(|(ki, _)| ki);
-                                if project.selected_keyframe_idx.is_some() {
-                                    state.selected_3d_kf = None;
-                                    state.selected_cam_kf = None;
-                                }
-                                if let Some(oid) = obj3d_id {
-                                    signals.push(VideoStudioSignal::Focus3DObject(oid));
-                                } else if is_draw {
-                                    signals.push(VideoStudioSignal::Focus2DClip(cid));
+                                if let Some(ti) = track_at_y(pos.y) {
+                                    if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs && t_click <= c.end_secs()) {
+                                        let cid = c.id;
+                                        let cs = c.start_secs;
+                                        let obj3d_id = c.is_3d_object_ref();
+                                        let is_2d = c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
+                                        let anim_fi = c.is_anim_frame().map(|(_, fi)| fi);
+                                        project.selected_clip_id = Some(cid);
+
+                                        if let Some(fi) = anim_fi {
+                                            signals.push(VideoStudioSignal::SwitchToAnimFrame(fi));
+                                        }
+                                        if let Some(oid) = obj3d_id {
+                                            let hit_kf = scene_3d.objects.iter().find(|o| o.id == oid).and_then(|o| {
+                                                o.keyframes.iter().enumerate().find(|(_, k)| ((cs + k.time_secs) - t_click).abs() <= tol).map(|(ki, _)| ki)
+                                            });
+                                            state.selected_3d_kf = hit_kf.map(|ki| (oid, ki));
+                                            state.selected_cam_kf = None;
+                                            project.selected_keyframe_idx = None;
+                                            signals.push(VideoStudioSignal::Focus3DObject(oid));
+                                        } else {
+                                            project.selected_keyframe_idx = c
+                                                .keyframes
+                                                .iter()
+                                                .enumerate()
+                                                .find(|(_, k)| ((cs + k.time_secs) - t_click).abs() <= tol)
+                                                .map(|(ki, _)| ki);
+                                            if project.selected_keyframe_idx.is_some() {
+                                                state.selected_3d_kf = None;
+                                                state.selected_cam_kf = None;
+                                            }
+                                            if is_2d {
+                                                signals.push(VideoStudioSignal::Focus2DClip(cid));
+                                            } else {
+                                                signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                            }
+                                        }
+                                    } else {
+                                        stop_playback(project, audio_engine);
+                                        project.playhead_secs = t_click;
+                                        project.revision = project.revision.wrapping_add(1);
+                                        scene_3d.camera_view_overridden = false;
+                                    }
                                 } else {
-                                    signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                    stop_playback(project, audio_engine);
+                                    project.playhead_secs = t_click;
+                                    project.revision = project.revision.wrapping_add(1);
+                                    scene_3d.camera_view_overridden = false;
                                 }
-                            } else {
-                                project.playhead_secs = t_click;
-                                project.revision = project.revision.wrapping_add(1);
                             }
                         }
-                    }
+
+                        // ── DRAW CAPCUT DROP PREVIEW, GLOWING NEW-TRACK INSERTION LINE, SNAP GUIDE & RED PLAYHEAD! ──
+                        let ov_p = ui.painter_at(lanes_full_rect);
+                        if let Some((insert_at, tgt_track, prev_s, prev_d, kind)) = state.drop_preview {
+                            let px0 = x0_lane + ((prev_s - scroll) * pps) as f32;
+                            let px1 = x0_lane + ((prev_s + prev_d - scroll) * pps) as f32;
+                            if let Some(ins_idx) = insert_at {
+                                let line_y = if ins_idx == 0 {
+                                    body_rect.min.y + 2.0
+                                } else if ins_idx <= num_tracks {
+                                    (body_rect.min.y + ins_idx as f32 * track_h - state.track_scroll_y - 1.5)
+                                        .clamp(body_rect.min.y + 2.0, body_rect.max.y - 2.0)
+                                } else {
+                                    body_rect.max.y - 2.0
+                                };
+                                ov_p.line_segment(
+                                    [pos2(x0_lane, line_y), pos2(x1_lane, line_y)],
+                                    Stroke::new(3.0, TPX_EMERALD),
+                                );
+                                let kind_lbl = match kind {
+                                    VideoTrackKind::Video => "Video",
+                                    VideoTrackKind::Drawing2D => "2D / Image",
+                                    VideoTrackKind::Object3D => "3D",
+                                    VideoTrackKind::Text => "Text",
+                                    VideoTrackKind::Audio => "Audio",
+                                };
+                                ov_p.text(
+                                    pos2(px0.clamp(x0_lane + 6.0, x1_lane - 140.0), (line_y - 9.0).max(body_rect.min.y + 8.0)),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("+ New {kind_lbl} Track"),
+                                    egui::FontId::proportional(10.0),
+                                    TPX_EMERALD,
+                                );
+                            } else if let Some(ti) = tgt_track {
+                                if let Some((_, r)) = track_lane_rects.iter().find(|(i, _)| *i == ti) {
+                                    let ghost = Rect::from_min_max(
+                                        pos2(px0, r.min.y + 2.0),
+                                        pos2(px1.max(px0 + 12.0), r.max.y - 2.0),
+                                    );
+                                    ov_p.rect_filled(ghost, CornerRadius::same(4), Color32::from_rgba_unmultiplied(30, 238, 118, 55));
+                                    ov_p.rect_stroke(ghost, CornerRadius::same(4), Stroke::new(1.5, TPX_EMERALD), egui::StrokeKind::Inside);
                                 }
                             }
-                        });
+                        }
+                        if let Some(snap_t) = state.snap_guide_secs {
+                            let sx = x0_lane + ((snap_t - scroll) * pps) as f32;
+                            if sx >= x0_lane && sx <= x1_lane {
+                                ov_p.line_segment([pos2(sx, body_rect.min.y), pos2(sx, body_rect.max.y)], Stroke::new(1.5, TPX_MINT));
+                            }
+                        }
+                        let ph_x = x0_lane + ((project.playhead_secs - scroll) * pps) as f32;
+                        if ph_x >= x0_lane && ph_x <= x1_lane {
+                            ov_p.line_segment([pos2(ph_x, body_rect.min.y), pos2(ph_x, body_rect.max.y)], Stroke::new(1.8, Color32::from_rgb(255, 85, 105)));
+                        }
+
+                        // ── DEDICATED CAPCUT VERTICAL SCROLLBAR (Right Edge of Tracks) ──
+                        let vp_sc = ui.painter_at(vscroll_rect);
+                        vp_sc.rect_filled(vscroll_rect, 4.0, Color32::from_rgb(18, 22, 24));
+                        let v_resp = ui.interact(vscroll_rect, ui.id().with("tcs_tl_vscroll"), Sense::click_and_drag());
+                        if max_scroll_y > 1.0 {
+                            let thumb_frac = (body_h / content_h).clamp(0.14, 1.0);
+                            let thumb_h = (body_h * thumb_frac).max(20.0);
+                            let avail_y = (body_h - thumb_h).max(1.0);
+                            let thumb_y = vscroll_rect.min.y + (state.track_scroll_y / max_scroll_y) * avail_y;
+                            let thumb_r = Rect::from_min_size(pos2(vscroll_rect.min.x + 2.0, thumb_y), vec2(vscroll_w - 4.0, thumb_h));
+                            vp_sc.rect_filled(thumb_r, 3.0, if v_resp.hovered() || v_resp.dragged() { TPX_EMERALD } else { Color32::from_rgb(78, 96, 92) });
+                            if v_resp.drag_started() {
+                                if let Some(p) = v_resp.interact_pointer_pos() {
+                                    state.dragging_v_scroll = Some((p.y, state.track_scroll_y));
+                                }
+                            } else if v_resp.dragged() {
+                                if let (Some(p), Some((sy0, s0))) = (v_resp.interact_pointer_pos(), state.dragging_v_scroll) {
+                                    state.track_scroll_y = (s0 + ((p.y - sy0) / avail_y) * max_scroll_y).clamp(0.0, max_scroll_y);
+                                }
+                            } else if v_resp.drag_stopped() {
+                                state.dragging_v_scroll = None;
+                            } else if v_resp.clicked() {
+                                if let Some(p) = v_resp.interact_pointer_pos() {
+                                    let f = ((p.y - vscroll_rect.min.y - thumb_h * 0.5) / avail_y).clamp(0.0, 1.0);
+                                    state.track_scroll_y = f * max_scroll_y;
+                                }
+                            }
+                        }
 
                         if let Some(i) = del_track {
                             project.remove_track(i);
@@ -1274,21 +1515,43 @@ pub fn render_unified_timeline_dock(
                             project.move_track(a, b);
                         }
 
-                        // Bottom scroll & helpful unified timeline hint
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Scroll:").size(9.5).weak());
-                            let max_s = unified_dur.max(15.0);
-                            ui.add(DragValue::new(&mut project.scroll_secs).range(0.0..=max_s).speed(0.2).suffix("s"));
-                            ui.label(
-                                RichText::new(if show_3d {
-                                    "Unified Timeline: 2D Cels + 3D Keyframes + Video/Audio · Drag Video UP onto 3D Cube · Click/drag diamonds · Del/Entf deletes"
-                                } else {
-                                    "Unified Timeline: Drop MP4/MKV/MOV/AVI/GIF/Audio directly (no FFmpeg needed!) · Double-click Audio for Audacity Pop-Out · Del/Entf deletes"
-                                })
-                                .weak()
-                                .size(9.5),
-                            );
-                        });
+                        // ── DEDICATED CAPCUT HORIZONTAL SCROLLBAR (Bottom of Lanes) ──
+                        let (hbar_row, _) = ui.allocate_exact_size(vec2(total_w, hscroll_h), Sense::hover());
+                        let hbar_rect = Rect::from_min_size(pos2(hbar_row.min.x + header_w, hbar_row.min.y + 2.0), vec2(lane_w, hscroll_h - 3.0));
+                        let hp = ui.painter_at(hbar_row);
+                        hp.text(
+                            pos2(hbar_row.min.x + 4.0, hbar_row.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Wheel: Sideways · Ctrl: Zoom · Shift: Up/Dn",
+                            egui::FontId::proportional(8.8),
+                            Color32::from_rgb(120, 134, 130),
+                        );
+                        hp.rect_filled(hbar_rect, 4.0, Color32::from_rgb(18, 22, 24));
+                        let h_resp = ui.interact(hbar_rect, ui.id().with("tcs_tl_hscroll"), Sense::click_and_drag());
+                        let h_frac = (visible_secs / max_timeline_secs).clamp(0.08, 1.0) as f32;
+                        let h_thumb_w = (hbar_rect.width() * h_frac).max(28.0);
+                        let h_avail_x = (hbar_rect.width() - h_thumb_w).max(1.0);
+                        let h_ratio = if max_scroll_secs > 1e-4 { (project.scroll_secs / max_scroll_secs) as f32 } else { 0.0 };
+                        let h_thumb_x = hbar_rect.min.x + h_ratio * h_avail_x;
+                        let h_thumb_r = Rect::from_min_size(pos2(h_thumb_x, hbar_rect.min.y + 1.5), vec2(h_thumb_w, hbar_rect.height() - 3.0));
+                        hp.rect_filled(h_thumb_r, 3.5, if h_resp.hovered() || h_resp.dragged() { TPX_EMERALD } else { Color32::from_rgb(82, 102, 98) });
+                        if h_resp.drag_started() {
+                            if let Some(p) = h_resp.interact_pointer_pos() {
+                                state.dragging_h_scroll = Some((p.x, project.scroll_secs));
+                            }
+                        } else if h_resp.dragged() {
+                            if let (Some(p), Some((sx0, s0))) = (h_resp.interact_pointer_pos(), state.dragging_h_scroll) {
+                                let delta_secs = ((p.x - sx0) / h_avail_x) as f64 * max_scroll_secs;
+                                project.scroll_secs = (s0 + delta_secs).clamp(0.0, max_scroll_secs);
+                            }
+                        } else if h_resp.drag_stopped() {
+                            state.dragging_h_scroll = None;
+                        } else if h_resp.clicked() {
+                            if let Some(p) = h_resp.interact_pointer_pos() {
+                                let f = ((p.x - hbar_rect.min.x - h_thumb_w * 0.5) / h_avail_x).clamp(0.0, 1.0) as f64;
+                                project.scroll_secs = f * max_scroll_secs;
+                            }
+                        }
                     },
                 );
 
@@ -1516,6 +1779,33 @@ pub fn render_video_clip_inspector_contents(
                             .add(egui::Slider::new(&mut clip.z_offset, -4.0..=4.0).text("Z Offset"))
                             .on_hover_text("+Z = closer/front, -Z = further/back (overrides track Z order!)")
                             .changed();
+                        if show_3d {
+                            ui.separator();
+                            ui.label(RichText::new("3D World Space Transform (Drag RGB Gizmo on Canvas!)").strong().size(10.5).color(Color32::from_rgb(205, 130, 255)));
+                            let mut t3_ch = false;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Pos:").size(10.0));
+                                t3_ch |= ui.add(DragValue::new(&mut clip.pos_3d[0]).speed(0.05).prefix("X:")).changed();
+                                t3_ch |= ui.add(DragValue::new(&mut clip.pos_3d[1]).speed(0.05).prefix("Y:")).changed();
+                                t3_ch |= ui.add(DragValue::new(&mut clip.pos_3d[2]).speed(0.05).prefix("Z:")).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Rot:").size(10.0));
+                                t3_ch |= ui.add(DragValue::new(&mut clip.rot_3d_deg[0]).speed(1.0).prefix("X:")).changed();
+                                t3_ch |= ui.add(DragValue::new(&mut clip.rot_3d_deg[1]).speed(1.0).prefix("Y:")).changed();
+                                t3_ch |= ui.add(DragValue::new(&mut clip.rot_3d_deg[2]).speed(1.0).prefix("Z:")).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Scl:").size(10.0));
+                                t3_ch |= ui.add(DragValue::new(&mut clip.scale_3d[0]).range(0.05..=15.0).speed(0.03).prefix("X:")).changed();
+                                t3_ch |= ui.add(DragValue::new(&mut clip.scale_3d[1]).range(0.05..=15.0).speed(0.03).prefix("Y:")).changed();
+                                t3_ch |= ui.add(DragValue::new(&mut clip.scale_3d[2]).range(0.05..=15.0).speed(0.03).prefix("Z:")).changed();
+                            });
+                            if t3_ch {
+                                clip.auto_keyframe_if_animated(ph, state.default_kf_easing);
+                                dirty = true;
+                            }
+                        }
                         ui.horizontal(|ui| {
                             dirty |= ui.checkbox(&mut clip.flip_h, "Flip H").changed();
                             dirty |= ui.checkbox(&mut clip.flip_v, "Flip V").changed();
@@ -1536,6 +1826,9 @@ pub fn render_video_clip_inspector_contents(
                             clip.rotation_deg = 0.0;
                             clip.opacity = 1.0;
                             clip.z_offset = 0.0;
+                            clip.pos_3d = [0.0, 0.0, 0.0];
+                            clip.rot_3d_deg = [0.0, 0.0, 0.0];
+                            clip.scale_3d = [1.0, 1.0, 1.0];
                             clip.perspective_3d = false;
                             clip.auto_keyframe_if_animated(ph, state.default_kf_easing);
                             dirty = true;

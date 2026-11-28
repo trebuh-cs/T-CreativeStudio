@@ -1217,6 +1217,9 @@ fn test_v200_unified_3d_keyframes_video_on_cube_bezier_curves_and_unlimited_trac
         scale: 0.5,
         rotation_deg: 0.0,
         opacity: 1.0,
+        pos_3d: [0.0, 0.0, 0.0],
+        rot_3d_deg: [0.0, 0.0, 0.0],
+        scale_3d: [1.0, 1.0, 1.0],
         easing: CurveEasing::CubicBezier([0.42, 0.0, 0.58, 1.0]),
     });
     clip.keyframes.push(ClipKeyframe {
@@ -1226,6 +1229,9 @@ fn test_v200_unified_3d_keyframes_video_on_cube_bezier_curves_and_unlimited_trac
         scale: 1.5,
         rotation_deg: 180.0,
         opacity: 1.0,
+        pos_3d: [0.0, 0.0, 0.0],
+        rot_3d_deg: [0.0, 0.0, 0.0],
+        scale_3d: [1.0, 1.0, 1.0],
         easing: CurveEasing::Linear,
     });
     let (mid_x, _, mid_s, mid_r, _) = clip.eval_transform(1.0);
@@ -1400,10 +1406,13 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
     scene.objects[0].position.z = 0.8;
     let mut ext = ExternalTextures3D::default();
     ext.screen_planes.push(ScreenPlane3D {
+        clip_id: None,
         front: &front_red,
         back: Some(&back_blue),
         back_color: ColorRgba::BLACK,
-        z_world: 0.0,
+        pos_3d: crate::studio3d::Vec3::ZERO,
+        rot_3d_deg: crate::studio3d::Vec3::ZERO,
+        scale_3d: crate::studio3d::Vec3::ONE,
         perspective_3d: false,
         opacity: 1.0,
     });
@@ -1424,6 +1433,31 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
     let r_back = render_scene_3d(&scene, 200, 120, false, &ext);
     let px_back = r_back.get_pixel(100, 60);
     assert!(px_back[2] > 180 && px_back[0] < 80, "Orbiting 180° behind 2D screen must reveal custom BLUE back texture (got {:?})!", px_back);
+
+    // 4. v2.3.0: Clip-Local 3D Keyframes stick to the 3D object clip when dragged,
+    //    CapCut cross-track drag auto-creates tracks, AND `R` / `Ctrl+R` Camera Resets!
+    let cube_id = scene.objects[0].id;
+    let c3d = vp.ensure_3d_object_clip(cube_id, "TPX Cube".into(), 2.0, 4.0);
+    scene.objects[0].position.x = 0.0;
+    scene.objects[0].add_or_update_keyframe(0.0, CurveEasing::Linear);
+    scene.objects[0].position.x = 4.0;
+    scene.objects[0].add_or_update_keyframe(2.0, CurveEasing::Linear);
+    // Move clip from start=2.0s to start=5.0s -> at playhead=6.0s (local_t=1.0s), X MUST be 2.0!
+    assert!(vp.move_clip_to_track_or_insert(c3d, Some(0), None, 5.0));
+    let mut starts = std::collections::HashMap::new();
+    starts.insert(cube_id, vp.clip_start_for_3d_object(cube_id));
+    scene.apply_timeline_time_with_clips(6.0, &starts, false);
+    assert!((scene.objects[0].position.x - 2.0).abs() < 0.05, "3D keyframes MUST stick to clip when moved (got x={})!", scene.objects[0].position.x);
+
+    // Camera R (reset to keyframed camera) vs Ctrl+R (always reset to standard front)!
+    scene.camera.yaw_deg = 45.0;
+    scene.camera.add_or_update_keyframe(0.0, CurveEasing::Linear);
+    scene.camera.yaw_deg = 120.0; // User orbited freely in viewport
+    scene.camera_view_overridden = true;
+    scene.reset_view_to_actual_camera(0.0);
+    assert!((scene.camera.yaw_deg - 45.0).abs() < 0.1, "R must snap viewport back to keyframed camera (45°)!");
+    scene.reset_camera_to_standard();
+    assert!(scene.camera.is_front_default(), "Ctrl+R must ALWAYS reset camera to standard front!");
 }
 
 #[test]

@@ -257,29 +257,32 @@ pub fn render_studio_3d_contents(
                             dirty |= ui.selectable_value(&mut scene.shading, s, s.name()).changed();
                         }
                     });
-                if ui.small_button("Front").on_hover_text("Standard Front View (+Z forward, -Z back, distortion-free 2D screen)").clicked() {
-                    scene.camera.reset_front();
-                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
+                if ui.small_button("Cam (R)").on_hover_text("Reset viewport work camera back to the actual keyframed camera (R)").clicked() {
+                    scene.reset_view_to_actual_camera(playhead);
                     dirty = true;
                 }
-                if ui.small_button("3D Orbit").on_hover_text("Angle camera into 3D space to see 2D screen + 3D objects in depth").clicked() {
+                if ui.small_button("Front").on_hover_text("Reset camera to standard front view (+Z forward, -Z back) (Ctrl+R)").clicked() {
+                    scene.reset_camera_to_standard();
+                    dirty = true;
+                }
+                if ui.small_button("3D Orbit").on_hover_text("Angle viewport work camera into 3D space (press R to snap back!)").clicked() {
                     scene.camera.orthographic = false;
                     scene.camera.yaw_deg = 28.0;
                     scene.camera.pitch_deg = 14.0;
-                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
+                    scene.camera_view_overridden = true;
                     dirty = true;
                 }
                 if ui.small_button("Back 180°").on_hover_text("Orbit directly behind the 2D screen to view its custom Back-Side Texture!").clicked() {
                     scene.camera.orthographic = false;
                     scene.camera.yaw_deg = 180.0;
                     scene.camera.pitch_deg = 0.0;
-                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
+                    scene.camera_view_overridden = true;
                     dirty = true;
                 }
                 if ui.small_button("Top").clicked() {
                     scene.camera.yaw_deg = 0.0;
                     scene.camera.pitch_deg = 84.0;
-                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
+                    scene.camera_view_overridden = true;
                     dirty = true;
                 }
                 dirty |= ui.checkbox(&mut scene.show_grid, "Grid").changed();
@@ -530,7 +533,12 @@ pub fn render_studio_3d_contents(
                     }
 
                     Inspector3DTab::Animate => {
-                        ui.label(RichText::new(format!("3D Animation Keyframes @ {:.2}s", playhead)).strong().color(TPX_EMERALD));
+                        let sel_clip_start = scene
+                            .selected_obj_id
+                            .map(|oid| video_project.clip_start_for_3d_object(oid))
+                            .unwrap_or(0.0);
+                        let local_t = (playhead - sel_clip_start).max(0.0);
+                        ui.label(RichText::new(format!("3D Animation Keyframes @ local {:.2}s (clip +{:.2}s)", local_t, sel_clip_start)).strong().color(TPX_EMERALD));
                         ui.horizontal_wrapped(|ui| {
                             let def_e = scene.default_easing;
                             if ui
@@ -541,20 +549,21 @@ pub fn render_studio_3d_contents(
                                 .clicked()
                             {
                                 if let Some(obj) = scene.selected_object_mut() {
-                                    obj.add_or_update_keyframe(playhead, def_e);
+                                    obj.add_or_update_keyframe(local_t, def_e);
                                     dirty = true;
                                 }
                             }
-                            if ui.small_button("Spin 360°").on_hover_text("Insert smooth 360° Y-rotation keyframes!").clicked() {
-                                scene.add_spin_360_preset(playhead, 3.0);
+                            if ui.small_button("Spin 360°").on_hover_text("Insert smooth 360° Y-rotation keyframes (sticks to clip!)").clicked() {
+                                scene.add_spin_360_preset(local_t, 3.0);
                                 dirty = true;
                             }
-                            if ui.small_button("Float Bob").on_hover_text("Insert smooth floating bob + tilt keyframes!").clicked() {
-                                scene.add_float_bob_preset(playhead, 2.5);
+                            if ui.small_button("Float Bob").on_hover_text("Insert smooth floating bob + tilt keyframes (sticks to clip!)").clicked() {
+                                scene.add_float_bob_preset(local_t, 2.5);
                                 dirty = true;
                             }
                             if ui.small_button("+ Cam KF").on_hover_text("Keyframe current 3D camera angle at playhead!").clicked() {
                                 scene.camera.add_or_update_keyframe(playhead, def_e);
+                                scene.camera_view_overridden = false;
                                 dirty = true;
                             }
                         });
@@ -565,9 +574,9 @@ pub fn render_studio_3d_contents(
                             let active_kf = state
                                 .selected_kf_idx
                                 .filter(|&i| i < obj.keyframes.len())
-                                .or_else(|| obj.keyframes.iter().rposition(|k| k.time_secs <= playhead + 0.05));
+                                .or_else(|| obj.keyframes.iter().rposition(|k| k.time_secs <= local_t + 0.05));
                             if let Some(ki) = active_kf {
-                                ui.label(RichText::new(format!("Curve from KF #{} ({:.2}s) -> Next:", ki + 1, obj.keyframes[ki].time_secs)).size(10.5));
+                                ui.label(RichText::new(format!("Curve from KF #{} (+{:.2}s) -> Next:", ki + 1, obj.keyframes[ki].time_secs)).size(10.5));
                                 if render_curve_editor(ui, "s3d_kf_curve", &mut obj.keyframes[ki].easing) {
                                     dirty = true;
                                 }
@@ -582,7 +591,7 @@ pub fn render_studio_3d_contents(
                                     ui.horizontal(|ui| {
                                         let sel = state.selected_kf_idx == Some(i);
                                         if ui
-                                            .selectable_label(sel, RichText::new(format!("#{}: {:.2}s · Rot({:.0},{:.0},{:.0}) · {}", i + 1, k.time_secs, k.rotation_deg.x, k.rotation_deg.y, k.rotation_deg.z, k.easing.name())).size(9.8))
+                                            .selectable_label(sel, RichText::new(format!("#{}: +{:.2}s · Rot({:.0},{:.0},{:.0}) · {}", i + 1, k.time_secs, k.rotation_deg.x, k.rotation_deg.y, k.rotation_deg.z, k.easing.name())).size(9.8))
                                             .clicked()
                                         {
                                             state.selected_kf_idx = Some(i);
@@ -601,13 +610,18 @@ pub fn render_studio_3d_contents(
                         if show_default_curve {
                             ui.label(RichText::new("Motion Curve for New 3D Keyframes:").size(10.5).weak());
                             render_curve_editor(ui, "s3d_default_curve", &mut scene.default_easing);
-                        } else {
+                        } else if scene.selected_object().is_none() {
                             ui.label(RichText::new("Select a 3D object to animate its keyframes.").weak());
                         }
                     }
 
                     _ => {
                         let def_ease = scene.default_easing;
+                        let sel_clip_start = scene
+                            .selected_obj_id
+                            .map(|oid| video_project.clip_start_for_3d_object(oid))
+                            .unwrap_or(0.0);
+                        let local_t = (playhead - sel_clip_start).max(0.0);
                         let mut open_tex_req: Option<(u64, String, Surface)> = None;
                         let Some(obj) = scene.selected_object_mut() else {
                             ui.label(RichText::new("Select a 3D object above.").weak());
@@ -636,7 +650,7 @@ pub fn render_studio_3d_contents(
                                     tr_changed |= ui.add(DragValue::new(&mut obj.scale.z).range(0.05..=25.0).speed(0.05).prefix("Z:")).changed();
                                 });
                                 if tr_changed {
-                                    obj.auto_keyframe_if_animated(playhead, def_ease);
+                                    obj.auto_keyframe_if_animated(local_t, def_ease);
                                     dirty = true;
                                 }
                                 ui.separator();

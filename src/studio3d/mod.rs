@@ -9,8 +9,8 @@ use crate::engine::{keyframes::CurveEasing, ColorRgba, Surface};
 
 pub use mesh::{Mesh3D, Modifier3D, Primitive3D, Vec3};
 pub use renderer::{
-    pick_gizmo_handle, project_axis_screen_dir, project_world_to_norm, raycast_scene,
-    render_scene_3d, GizmoHandle,
+    pick_gizmo_handle_at, project_axis_screen_dir, project_world_to_norm,
+    raycast_scene, render_scene_3d, GizmoHandle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,24 +428,45 @@ impl Camera3D {
     }
 }
 
-/// A 2D Canvas, Drawing, or Video plane placed at its exact world Z depth inside the unified 3D Space!
+/// A 2D Canvas, Drawing, Image, Text, or Video plane placed freely in unified 3D World Space!
 pub struct ScreenPlane3D<'a> {
+    pub clip_id: Option<u64>,
     pub front: &'a Surface,
     pub back: Option<&'a Surface>,
     pub back_color: ColorRgba,
-    pub z_world: f32,
+    /// Full 3D world-space transform (X, Y, Z where Z = track_base_z + z_offset + pos_3d.z)!
+    pub pos_3d: Vec3,
+    pub rot_3d_deg: Vec3,
+    pub scale_3d: Vec3,
     pub perspective_3d: bool,
     pub opacity: f32,
+}
+
+impl<'a> ScreenPlane3D<'a> {
+    /// True when the plane is flat at origin (no 3D translation/rotation/scale and `!perspective_3d`)
+    /// so the straight-front camera can take the distortion-free pixel-perfect Z-buffer fast path!
+    pub fn is_flat_screen_locked(&self) -> bool {
+        !self.perspective_3d
+            && self.pos_3d.x.abs() < 1e-4
+            && self.pos_3d.y.abs() < 1e-4
+            && self.rot_3d_deg.x.abs() < 1e-3
+            && self.rot_3d_deg.y.abs() < 1e-3
+            && self.rot_3d_deg.z.abs() < 1e-3
+            && (self.scale_3d.x - 1.0).abs() < 1e-4
+            && (self.scale_3d.y - 1.0).abs() < 1e-4
+    }
 }
 
 /// External live texture & unified Z-depth plane context passed into the 3D renderer!
 pub struct ExternalTextures3D<'a> {
     pub video_frames: HashMap<u64, Surface>,
     pub layer_surfaces: HashMap<u64, &'a Surface>,
-    /// 2D Canvas / Video / Drawing planes embedded in 3D space at their track Z depths!
+    /// 2D Canvas / Video / Drawing planes embedded in 3D space with full 3D transforms!
     pub screen_planes: Vec<ScreenPlane3D<'a>>,
     /// Per-3D-object active visibility & track base Z from the Unified Timeline (`obj_id -> base_z`).
     pub active_obj_base_z: Option<HashMap<u64, f32>>,
+    /// Optional override world position for the Blender Move+Rotate+Scale gizmo (used when moving ANY 2D/Video/Image clip in 3D space!).
+    pub gizmo_override_pos: Option<Vec3>,
     /// Fast adaptive interactive resolution while dragging/orbiting/playing!
     pub interactive_fast: bool,
 }
@@ -457,6 +478,7 @@ impl<'a> Default for ExternalTextures3D<'a> {
             layer_surfaces: HashMap::new(),
             screen_planes: Vec::new(),
             active_obj_base_z: None,
+            gizmo_override_pos: None,
             interactive_fast: false,
         }
     }
@@ -468,6 +490,9 @@ pub struct Scene3D {
     pub objects: Vec<Object3D>,
     pub lights: Vec<Light3D>,
     pub camera: Camera3D,
+    /// True while the user is freely orbiting/panning/zooming the 3D viewport work camera without overwriting keyframes!
+    /// Pressing `R` or disabling 3D resets straight back to the actual keyframed camera (and `Ctrl+R` resets to standard front)!
+    pub camera_view_overridden: bool,
     pub shading: ShadingMode,
     pub gizmo_mode: GizmoMode3D,
     pub show_grid: bool,
@@ -501,7 +526,7 @@ impl Default for Scene3D {
 #[allow(dead_code)]
 impl Scene3D {
     pub fn new_starter() -> Self {
-        // Sleek floating TPX Emerald Cube starting slightly in front (+Z = 0.6) of the Z=0 2D Screen!
+        // Sleek floating TPX Emerald Cube starting slightly in front (+Z = 0.65) of the Z=0 2D Screen!
         let mut cube = Object3D::from_primitive(1, Primitive3D::Cube, Vec3::new(0.0, 0.0, 0.65));
         cube.name = "TPX Cube".into();
         cube.rotation_deg = Vec3::new(14.0, 28.0, 0.0);
@@ -535,6 +560,7 @@ impl Scene3D {
             objects: vec![cube],
             lights: vec![sun, rim_bulb],
             camera: Camera3D::default(),
+            camera_view_overridden: false,
             shading: ShadingMode::LitTextured,
             gizmo_mode: GizmoMode3D::All,
             show_grid: true,
@@ -555,6 +581,31 @@ impl Scene3D {
             next_id: 20,
             revision: 1,
         }
+    }
+
+    /// Reset the viewport work camera back to the **actual keyframed camera** at `playhead_secs`
+    /// (or standard front camera if no camera keyframes exist)! Triggered by `R` or disabling 3D!
+    pub fn reset_view_to_actual_camera(&mut self, playhead_secs: f64) {
+        self.camera_view_overridden = false;
+        if !self.camera.keyframes.is_empty() {
+            let eval_cam = self.camera.eval_at(playhead_secs);
+            self.camera.target = eval_cam.target;
+            self.camera.yaw_deg = eval_cam.yaw_deg;
+            self.camera.pitch_deg = eval_cam.pitch_deg;
+            self.camera.distance = eval_cam.distance;
+            self.camera.orthographic = false;
+        } else {
+            self.camera.reset_front();
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Always reset the camera to the **standard front-facing position** (`Ctrl+R` / `Strg+R`)!
+    pub fn reset_camera_to_standard(&mut self) {
+        self.camera.reset_front();
+        // Keep the standard view active until playhead moves or user presses `R` to snap back to keyframes
+        self.camera_view_overridden = !self.camera.keyframes.is_empty();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn add_primitive(&mut self, kind: Primitive3D) -> u64 {
@@ -630,20 +681,28 @@ impl Scene3D {
         self.objects.iter_mut().find(|o| o.id == id)
     }
 
-    /// Synchronize every keyframed 3D object & camera to `time_secs` smoothly!
-    pub fn apply_timeline_time(&mut self, time_secs: f64) {
+    /// Synchronize every keyframed 3D object (using clip-local time so keyframes stick to the object!)
+    /// and optionally the 3D camera (skipped while user is freely orbiting the viewport work camera)!
+    pub fn apply_timeline_time_with_clips(
+        &mut self,
+        playhead_secs: f64,
+        obj_clip_starts: &HashMap<u64, f64>,
+        eval_camera: bool,
+    ) {
         let mut changed = false;
         for obj in &mut self.objects {
             if !obj.keyframes.is_empty() {
-                let (p, r, s) = obj.eval_transform_at(time_secs);
+                let start = obj_clip_starts.get(&obj.id).copied().unwrap_or(0.0);
+                let local_t = (playhead_secs - start).max(0.0);
+                let (p, r, s) = obj.eval_transform_at(local_t);
                 obj.position = p;
                 obj.rotation_deg = r;
                 obj.scale = s;
                 changed = true;
             }
         }
-        if !self.camera.keyframes.is_empty() {
-            let eval_cam = self.camera.eval_at(time_secs);
+        if eval_camera && !self.camera_view_overridden && !self.camera.keyframes.is_empty() {
+            let eval_cam = self.camera.eval_at(playhead_secs);
             self.camera.target = eval_cam.target;
             self.camera.yaw_deg = eval_cam.yaw_deg;
             self.camera.pitch_deg = eval_cam.pitch_deg;
@@ -653,6 +712,11 @@ impl Scene3D {
         if changed {
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    /// Synchronize every keyframed 3D object & camera to `time_secs` smoothly!
+    pub fn apply_timeline_time(&mut self, time_secs: f64) {
+        self.apply_timeline_time_with_clips(time_secs, &HashMap::new(), true);
     }
 
     /// Quick 1-click preset: add smooth 360° spin keyframes to the selected 3D object!

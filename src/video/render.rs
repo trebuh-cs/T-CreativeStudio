@@ -279,6 +279,28 @@ fn sample_clip_source(
 
     match &clip.source {
         VideoClipSource::Image(s) | VideoClipSource::DrawingOverlay(s) => Some((**s).clone()),
+        VideoClipSource::AnimFrame { doc_id, frame_idx } => {
+            let doc = ctx.documents.iter().find(|d| d.id == *doc_id).or_else(|| ctx.documents.first())?;
+            if *frame_idx == doc.animation.current_frame {
+                let non_3d: Vec<crate::engine::Layer> = doc
+                    .layers
+                    .iter()
+                    .filter(|l| !l.is_scene3d() && !l.is_video() && l.visible)
+                    .cloned()
+                    .collect();
+                Some(Compositor::flatten(&non_3d, doc.width, doc.height))
+            } else if let Some(fr) = doc.animation.frames.get(*frame_idx) {
+                let non_3d: Vec<crate::engine::Layer> = fr
+                    .layers
+                    .iter()
+                    .filter(|l| !l.is_scene3d() && !l.is_video() && l.visible)
+                    .cloned()
+                    .collect();
+                Some(Compositor::flatten(&non_3d, doc.width, doc.height))
+            } else {
+                None
+            }
+        }
         VideoClipSource::StreamingVideo(handle) => Some((*handle.sample_frame_fast(src_t)).clone()),
         VideoClipSource::FrameSequence { frames, source_fps } => {
             if frames.is_empty() {
