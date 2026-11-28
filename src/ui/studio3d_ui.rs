@@ -6,8 +6,8 @@ use image::ImageReader;
 use crate::effects::procedural::{generate_procedural_texture, ProceduralTexKind};
 use crate::engine::{ColorRgba, Surface};
 use crate::studio3d::{
-    GizmoMode3D, LightKind, Mesh3D, Modifier3D, Primitive3D, Scene3D, ShadingMode,
-    TextureSource3D, Vec3,
+    GizmoHandle, GizmoMode3D, LightKind, Mesh3D, Modifier3D, Primitive3D, Scene3D,
+    ScreenBackTexture, ShadingMode, TextureSource3D, Vec3,
 };
 use crate::video::{VideoClip, VideoProject};
 
@@ -53,8 +53,12 @@ pub enum Studio3DSignal {
     SyncLinkedTexturesFrom2D,
     /// Extrudes the currently selected SVG Logo Studio shape straight into a 3D mesh!
     ExtrudeActiveSvgLogo,
-    /// Focus/Select the 3D Scene layer in the 2D Layer Stack!
+    /// Focus/Select 3D editing mode on the unified canvas!
     Select3DLayerInDoc,
+    /// Newly added 3D object -> automatically gets a duration stretch on the Unified Timeline!
+    ObjectAdded { obj_id: u64, name: String },
+    /// Deleted 3D object -> remove its stretch from the Unified Timeline!
+    ObjectDeleted(u64),
 }
 
 pub struct Studio3DUiState {
@@ -62,8 +66,9 @@ pub struct Studio3DUiState {
     pub add_prim: Primitive3D,
     pub proc_tex_kind: ProceduralTexKind,
     pub proc_tex_scale: f32,
-    /// Active 3D gizmo drag state on the unified canvas!
-    pub active_gizmo_axis: Option<crate::studio3d::GizmoAxis>,
+    /// Active Blender-style 3D gizmo drag handle (Move / Rotate / Scale) on the unified canvas!
+    pub active_gizmo_handle: Option<GizmoHandle>,
+    pub gizmo_last_norm: Option<(f32, f32)>,
     pub selected_kf_idx: Option<usize>,
 }
 
@@ -74,7 +79,8 @@ impl Default for Studio3DUiState {
             add_prim: Primitive3D::Cube,
             proc_tex_kind: ProceduralTexKind::VoronoiCrystals,
             proc_tex_scale: 6.0,
-            active_gizmo_axis: None,
+            active_gizmo_handle: None,
+            gizmo_last_norm: None,
             selected_kf_idx: None,
         }
     }
@@ -166,7 +172,9 @@ pub fn render_studio_3d_contents(
                     )
                     .clicked()
                 {
-                    scene.add_primitive(state.add_prim);
+                    let oid = scene.add_primitive(state.add_prim);
+                    let oname = scene.objects.iter().find(|o| o.id == oid).map(|o| o.name.clone()).unwrap_or_else(|| "3D Object".into());
+                    signals.push(Studio3DSignal::ObjectAdded { obj_id: oid, name: oname });
                     signals.push(Studio3DSignal::Select3DLayerInDoc);
                 }
                 if ui.small_button("+ SVG->3D").on_hover_text("Extrude active SVG Logo shape into 3D!").clicked() {
@@ -181,7 +189,8 @@ pub fn render_studio_3d_contents(
                         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Mesh").to_string();
                         match Mesh3D::import_obj(&path) {
                             Ok(mesh) => {
-                                scene.add_custom_mesh(name.clone(), mesh, ColorRgba::WHITE);
+                                let oid = scene.add_custom_mesh(name.clone(), mesh, ColorRgba::WHITE);
+                                signals.push(Studio3DSignal::ObjectAdded { obj_id: oid, name: name.clone() });
                                 signals.push(Studio3DSignal::Toast(format!("Imported 3D mesh '{name}'!")));
                             }
                             Err(e) => signals.push(Studio3DSignal::Toast(e)),
@@ -248,27 +257,91 @@ pub fn render_studio_3d_contents(
                             dirty |= ui.selectable_value(&mut scene.shading, s, s.name()).changed();
                         }
                     });
-                if ui.small_button("Persp").clicked() {
-                    scene.camera.orthographic = false;
-                    scene.camera.yaw_deg = 32.0;
-                    scene.camera.pitch_deg = 20.0;
+                if ui.small_button("Front").on_hover_text("Standard Front View (+Z forward, -Z back, distortion-free 2D screen)").clicked() {
+                    scene.camera.reset_front();
+                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
                     dirty = true;
                 }
-                if ui.small_button("Front").clicked() {
-                    scene.camera.yaw_deg = 0.0;
+                if ui.small_button("3D Orbit").on_hover_text("Angle camera into 3D space to see 2D screen + 3D objects in depth").clicked() {
+                    scene.camera.orthographic = false;
+                    scene.camera.yaw_deg = 28.0;
+                    scene.camera.pitch_deg = 14.0;
+                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
+                    dirty = true;
+                }
+                if ui.small_button("Back 180°").on_hover_text("Orbit directly behind the 2D screen to view its custom Back-Side Texture!").clicked() {
+                    scene.camera.orthographic = false;
+                    scene.camera.yaw_deg = 180.0;
                     scene.camera.pitch_deg = 0.0;
+                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
                     dirty = true;
                 }
                 if ui.small_button("Top").clicked() {
                     scene.camera.yaw_deg = 0.0;
                     scene.camera.pitch_deg = 84.0;
+                    scene.camera.auto_keyframe_if_animated(playhead, scene.default_easing);
                     dirty = true;
                 }
                 dirty |= ui.checkbox(&mut scene.show_grid, "Grid").changed();
-                dirty |= ui.checkbox(&mut scene.transparent_bg, "Alpha").on_hover_text("Transparent background so 2D & Video layers show behind!").changed();
+                dirty |= ui.checkbox(&mut scene.show_2d_screen_in_3d, "2D Screen").on_hover_text("Show your 2D canvas & video layers inside 3D space (orbit 360° around front & back!)").changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
+                ui.label(RichText::new("Screen Back:").size(9.8).color(TPX_MINT));
+                let back_label = match &scene.screen_back_texture {
+                    ScreenBackTexture::SolidColor(_) => "Solid Color".to_string(),
+                    ScreenBackTexture::MirrorFront => "Mirror Front".to_string(),
+                    ScreenBackTexture::CustomImage(_) => "Custom Image".to_string(),
+                    ScreenBackTexture::LiveVideoClip(id) => format!("Video #{id}"),
+                    ScreenBackTexture::Live2DLayer(id) => format!("2D Layer #{id}"),
+                };
+                ComboBox::from_id_salt("s3d_screen_back_tex")
+                    .width(106.0)
+                    .selected_text(back_label)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(matches!(scene.screen_back_texture, ScreenBackTexture::SolidColor(_)), "Solid Color").clicked() {
+                            scene.screen_back_texture = ScreenBackTexture::SolidColor(scene.screen_back_color);
+                            dirty = true;
+                        }
+                        if ui.selectable_label(matches!(scene.screen_back_texture, ScreenBackTexture::MirrorFront), "Mirror Front").clicked() {
+                            scene.screen_back_texture = ScreenBackTexture::MirrorFront;
+                            dirty = true;
+                        }
+                        for vc in video_project.clips.iter().filter(|c| !c.is_audio_only() && c.is_3d_object_ref().is_none()) {
+                            if ui.selectable_label(matches!(scene.screen_back_texture, ScreenBackTexture::LiveVideoClip(id) if id == vc.id), format!("Video: {}", vc.name)).clicked() {
+                                scene.screen_back_texture = ScreenBackTexture::LiveVideoClip(vc.id);
+                                dirty = true;
+                            }
+                        }
+                        for (lid, lname) in layer_list {
+                            if ui.selectable_label(matches!(scene.screen_back_texture, ScreenBackTexture::Live2DLayer(id) if id == *lid), format!("Layer: {lname}")).clicked() {
+                                scene.screen_back_texture = ScreenBackTexture::Live2DLayer(*lid);
+                                dirty = true;
+                            }
+                        }
+                    });
+                let mut bc = scene.screen_back_color.to_egui();
+                if ui.color_edit_button_srgba(&mut bc).on_hover_text("Back-of-screen color").changed() {
+                    scene.screen_back_color = ColorRgba::new(bc.r(), bc.g(), bc.b(), 255);
+                    if matches!(scene.screen_back_texture, ScreenBackTexture::SolidColor(_)) {
+                        scene.screen_back_texture = ScreenBackTexture::SolidColor(scene.screen_back_color);
+                    }
+                    dirty = true;
+                }
+                if ui.small_button("Img...").on_hover_text("Load custom image for the BACK of the 2D screen!").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()
+                    {
+                        if let Ok(img) = ImageReader::open(&p).and_then(|r| r.decode().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
+                            scene.screen_back_texture = ScreenBackTexture::CustomImage(Surface::from_rgba_image(img.to_rgba8()));
+                            dirty = true;
+                        }
+                    }
+                }
             });
             ui.label(
-                RichText::new("On Canvas (3D Layer active): LMB Drag Gizmo · RMB Orbit · Shift+RMB Pan · Del/Entf Deletes")
+                RichText::new("On Canvas (3D Focus): LMB Drag Move/Rot/Scale Gizmos · RMB Orbit 360° · Shift+RMB Pan · Auto-Keyframes when >=1 KF!")
                     .weak()
                     .size(9.2),
             );
@@ -359,6 +432,7 @@ pub fn render_studio_3d_contents(
                 if scene.selected_obj_id == Some(id) {
                     scene.selected_obj_id = scene.objects.last().map(|o| o.id);
                 }
+                signals.push(Studio3DSignal::ObjectDeleted(id));
                 dirty = true;
             }
             if let Some(id) = dup_id {
@@ -369,8 +443,10 @@ pub fn render_studio_3d_contents(
                     copy.id = nid;
                     copy.name = format!("{} Copy", copy.name);
                     copy.position.x += 0.9;
+                    let cname = copy.name.clone();
                     scene.objects.push(copy);
                     scene.selected_obj_id = Some(nid);
+                    signals.push(Studio3DSignal::ObjectAdded { obj_id: nid, name: cname });
                     dirty = true;
                 }
             }
@@ -531,6 +607,7 @@ pub fn render_studio_3d_contents(
                     }
 
                     _ => {
+                        let def_ease = scene.default_easing;
                         let mut open_tex_req: Option<(u64, String, Surface)> = None;
                         let Some(obj) = scene.selected_object_mut() else {
                             ui.label(RichText::new("Select a 3D object above.").weak());
@@ -539,24 +616,29 @@ pub fn render_studio_3d_contents(
                         match state.inspector_tab {
                             Inspector3DTab::Transform => {
                                 ui.text_edit_singleline(&mut obj.name);
-                                ui.label(RichText::new("Position").strong().size(11.0));
+                                let mut tr_changed = false;
+                                ui.label(RichText::new("Position (+Z = Front, -Z = Back)").strong().size(11.0));
                                 ui.horizontal(|ui| {
-                                    dirty |= ui.add(DragValue::new(&mut obj.position.x).speed(0.05).prefix("X:")).changed();
-                                    dirty |= ui.add(DragValue::new(&mut obj.position.y).speed(0.05).prefix("Y:")).changed();
-                                    dirty |= ui.add(DragValue::new(&mut obj.position.z).speed(0.05).prefix("Z:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.position.x).speed(0.05).prefix("X:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.position.y).speed(0.05).prefix("Y:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.position.z).speed(0.05).prefix("Z:")).changed();
                                 });
                                 ui.label(RichText::new("Rotation (deg)").strong().size(11.0));
                                 ui.horizontal(|ui| {
-                                    dirty |= ui.add(DragValue::new(&mut obj.rotation_deg.x).speed(1.0).prefix("X:")).changed();
-                                    dirty |= ui.add(DragValue::new(&mut obj.rotation_deg.y).speed(1.0).prefix("Y:")).changed();
-                                    dirty |= ui.add(DragValue::new(&mut obj.rotation_deg.z).speed(1.0).prefix("Z:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.rotation_deg.x).speed(1.0).prefix("X:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.rotation_deg.y).speed(1.0).prefix("Y:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.rotation_deg.z).speed(1.0).prefix("Z:")).changed();
                                 });
                                 ui.label(RichText::new("Scale").strong().size(11.0));
                                 ui.horizontal(|ui| {
-                                    dirty |= ui.add(DragValue::new(&mut obj.scale.x).range(0.05..=25.0).speed(0.05).prefix("X:")).changed();
-                                    dirty |= ui.add(DragValue::new(&mut obj.scale.y).range(0.05..=25.0).speed(0.05).prefix("Y:")).changed();
-                                    dirty |= ui.add(DragValue::new(&mut obj.scale.z).range(0.05..=25.0).speed(0.05).prefix("Z:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.scale.x).range(0.05..=25.0).speed(0.05).prefix("X:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.scale.y).range(0.05..=25.0).speed(0.05).prefix("Y:")).changed();
+                                    tr_changed |= ui.add(DragValue::new(&mut obj.scale.z).range(0.05..=25.0).speed(0.05).prefix("Z:")).changed();
                                 });
+                                if tr_changed {
+                                    obj.auto_keyframe_if_animated(playhead, def_ease);
+                                    dirty = true;
+                                }
                                 ui.separator();
                                 ui.label(RichText::new(format!("{} verts · {} tris", obj.cached_mesh.vertices.len(), obj.cached_mesh.indices.len())).weak().size(10.0));
                                 ui.horizontal(|ui| {

@@ -1,12 +1,13 @@
-# T-CreativeStudio v2.0.0 (TPX)
+# T-CreativeStudio v2.2.0 (TPX)
 
-**T-CreativeStudio** is an ultra-fast, native Rust **Unified Single-Canvas Creative Suite** for Windows combining **2D Painting & Photo Editing**, **SVG Logo Design**, **2D Frame Animation**, **CapCut-Style Unlimited-Track Video Editing**, **Blender-Lite Keyframed 3D Modeling**, and an **Audacity-Grade Pop-Out Audio Studio**—all sharing **ONE live canvas & layer stack**!
+**T-CreativeStudio** is an ultra-fast, native Rust **Unified Single-Canvas Creative Suite** for Windows combining **2D Painting & Photo Editing**, **SVG Logo Design**, **2D Frame Animation**, **CapCut-Style Unlimited-Track Video Editing**, **Blender-Lite 3D World-Space Editing**, and an **Audacity-Grade Pop-Out Audio Studio**—all sharing **ONE live canvas, ONE unified timeline & true 3D Z-depth compositing**!
 
 Instead of 4 separate apps squashed into tabs, the top-bar triggers (**`2D` | `Video` | `3D` | `Audio`**, or `Alt+1..4`) are **independent ON/OFF overlays**:
-- Draw a 2D animation -> click **`Video`** -> drop a video right in front of or **between** your 2D layers without hiding a single 2D tool!
-- Click **`3D`** -> add a 3D Cube -> **drag a video clip from the timeline directly onto the 3D Cube** so the live video plays on the spinning 3D cube in front of your 2D animation!
-- Double-click any audio clip (or click **`Audio`**) to open the **Audacity Pop-Out Window** for Dynamic Spectral Noise Reduction & EQ, then click **Apply Changes Back to Timeline Clip**.
-- Press **`Del` / `Entf`** anywhere there's a delete action (2D selections, SVG shapes, Timeline clips/keyframes, 3D objects, Audio ranges).
+- **Instant Streaming MP4/MKV Import (< 75 ms!)**: Drop or import 1-minute+ HD/4K `.mp4`, `.mkv`, `.mov`, `.webm`, or `.wmv` videos instantly via native Windows Media Foundation streaming (ZERO FFmpeg required, 48-frame LRU cache, background worker decode + async audio extraction!).
+- **2D Project Scene in 3D World Space**: The default 3D camera faces straight front (`+Z` forward, `-Z` back) with true Z-buffer intersection so 3D objects dynamically pass **in front of, through, and behind** your videos and 2D layers during runtime! Orbit 360° around your 2D screen and customize its **Back-Side Texture** (Solid Color, Mirror Front, Custom Image, Live Video Clip, or Live 2D Layer)!
+- **Master Unified Timeline**: No hardcoded `"Video 1 (Main)"` clutter—add unlimited reorderable `Video`, `2D Draw`, `3D Track`, `Text`, and `Audio` tracks in any Z-order, with strict non-overlapping tracks, stretchable 1-frame transparent **Drawing Overlays** on top of video, 3D Object duration stretches, and **Auto-Keyframe** recording!
+- **Simultaneous Blender-Accurate Gizmos & Focus Isolation**: Move, Rotate, and Scale (`All M+R+S`) at the exact same time with screen-projected axis vectors & orbital rings. Clicking a 3D object focuses 3D; picking any 2D paint tool or 2D clip strictly isolates 2D so nothing accidentally moves 3D!
+- **Shortcuts & Laser-Precise `Del` / `Entf`**: `Left`/`,` (1 frame back), `Right`/`.` (1 frame forward), `Alt+N` (new 2D frame), `Alt+D` (duplicate 2D frame), and pressing `Del`/`Entf` on a selected keyframe deletes **only that keyframe**, never the whole object!
 
 ---
 

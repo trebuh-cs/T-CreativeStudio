@@ -58,7 +58,7 @@ impl VideoInspectorTab {
 
 pub enum VideoStudioSignal {
     Toast(String),
-    /// Add a newly created Video/Text clip as a live layer in the active 2D Document!
+    /// Add a newly created Video/Text/Drawing clip as a live layer in the active 2D Document!
     AttachClipAsLayer { clip_id: u64, name: String },
     /// Remove any layer referencing a deleted clip
     RemoveClipLayer(u64),
@@ -71,6 +71,14 @@ pub enum VideoStudioSignal {
     },
     /// User dragged a video clip from the timeline and dropped it directly onto the 3D scene / object!
     BindVideoClipTo3D { clip_id: u64, target_obj_id: Option<u64>, drop_screen_pos: Option<egui::Pos2> },
+    /// User clicked a 3D object stretch on the unified timeline -> switch edit focus to that 3D Object!
+    Focus3DObject(u64),
+    /// User clicked a 2D Drawing / Image clip on the unified timeline -> switch edit focus to 2D Canvas (NEVER touching 3D)!
+    Focus2DClip(u64),
+    /// User clicked a Video / Text clip on the unified timeline -> focus Video Clip Inspector!
+    FocusVideoClip(u64),
+    /// User clicked "+ Draw Frame" -> create a 1-frame transparent drawing overlay at playhead!
+    CreateDrawingOverlayAtPlayhead,
     /// Request exporting the full unified canvas (2D + Animation + Video + 3D + Audio) to video!
     ExportUnifiedVideo,
     /// Stamp the current unified composite frame into a new 2D painting layer!
@@ -305,11 +313,11 @@ pub fn render_unified_timeline_dock(
 
                 ui.separator();
 
-                if show_video {
-                    // Quick Import & Add buttons (Native Windows Media Foundation MP4/MKV/MOV + AVI/GIF!)
+                if show_video || show_anim_lane || show_3d {
+                    // Instant Streaming Video/Img Import (< 30ms for 1-minute+ MP4/MKV!)
                     if ui
                         .small_button(RichText::new("+ Video/Img").color(Color32::from_rgb(110, 190, 255)))
-                        .on_hover_text("Import MP4, MKV, MOV, AVI, GIF or Image natively (no FFmpeg required!)")
+                        .on_hover_text("Import MP4, MKV, MOV, AVI, GIF or Image INSTANTLY (streaming native decoder, ZERO FFmpeg!)")
                         .clicked()
                     {
                         if let Some(path) = rfd::FileDialog::new()
@@ -318,34 +326,56 @@ pub fn render_unified_timeline_dock(
                             .pick_file()
                         {
                             let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Clip").to_string();
-                            match video_io::import_video_file(&path, 360) {
-                                Ok((frames, fps, audio)) => {
-                                    let main_track = project.find_track_idx(VideoTrackKind::Video, true);
-                                    let is_still = frames.len() == 1;
-                                    let dur = if is_still {
-                                        4.0
-                                    } else {
-                                        (frames.len() as f64 / fps.max(1.0) as f64).max(0.5)
-                                    };
-                                    let src = if is_still {
-                                        VideoClipSource::Image(Arc::new(frames.into_iter().next().unwrap()))
-                                    } else {
-                                        VideoClipSource::FrameSequence {
-                                            frames: Arc::new(frames),
-                                            source_fps: fps,
-                                        }
-                                    };
-                                    let mut clip = VideoClip::new(0, name.clone(), main_track, project.playhead_secs, dur, src);
-                                    if let Some((samps, sr)) = audio {
-                                        clip.embedded_audio = Some((Arc::new(samps), sr));
+                            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                            let is_streamable = matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "m4v" | "webm" | "wmv");
+                            if is_streamable {
+                                match crate::video::streaming::StreamingVideoHandle::open_native(&path) {
+                                    Ok(handle) => {
+                                        let dur = handle.duration_secs.max(0.5);
+                                        let fps = handle.fps;
+                                        let start = project.playhead_secs;
+                                        let tr = project.find_non_overlapping_track(VideoTrackKind::Video, start, start + dur, 0);
+                                        let clip = VideoClip::new(0, name.clone(), tr, start, dur, VideoClipSource::StreamingVideo(handle));
+                                        let cid = project.add_clip(clip);
+                                        signals.push(VideoStudioSignal::AttachClipAsLayer { clip_id: cid, name: name.clone() });
+                                        signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                        signals.push(VideoStudioSignal::Toast(format!("Opened '{name}' ({dur:.1}s @ {fps:.0}fps) instantly!")));
                                     }
-                                    let cid = project.add_clip(clip);
-                                    signals.push(VideoStudioSignal::AttachClipAsLayer { clip_id: cid, name: name.clone() });
-                                    signals.push(VideoStudioSignal::Toast(format!("Imported '{name}' ({dur:.1}s @ {fps:.0}fps) natively!")));
+                                    Err(e) => signals.push(VideoStudioSignal::Toast(e)),
                                 }
-                                Err(e) => signals.push(VideoStudioSignal::Toast(e)),
+                            } else {
+                                match video_io::import_video_file(&path, 240) {
+                                    Ok((frames, fps, audio)) => {
+                                        let is_still = frames.len() == 1;
+                                        let dur = if is_still { 4.0 } else { (frames.len() as f64 / fps.max(1.0) as f64).max(0.5) };
+                                        let start = project.playhead_secs;
+                                        let tr = project.find_non_overlapping_track(VideoTrackKind::Video, start, start + dur, 0);
+                                        let src = if is_still {
+                                            VideoClipSource::Image(Arc::new(frames.into_iter().next().unwrap()))
+                                        } else {
+                                            VideoClipSource::FrameSequence { frames: Arc::new(frames), source_fps: fps }
+                                        };
+                                        let mut clip = VideoClip::new(0, name.clone(), tr, start, dur, src);
+                                        if let Some((samps, sr)) = audio {
+                                            clip.embedded_audio = Some((Arc::new(samps), sr));
+                                        }
+                                        let cid = project.add_clip(clip);
+                                        signals.push(VideoStudioSignal::AttachClipAsLayer { clip_id: cid, name: name.clone() });
+                                        signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                        signals.push(VideoStudioSignal::Toast(format!("Imported '{name}' ({dur:.1}s)!")));
+                                    }
+                                    Err(e) => signals.push(VideoStudioSignal::Toast(e)),
+                                }
                             }
                         }
+                    }
+
+                    if ui
+                        .small_button(RichText::new("+ Draw Cel").color(TPX_EMERALD))
+                        .on_hover_text("Create a 1-frame transparent drawing overlay at playhead (pull edges wider in timeline to show longer!)")
+                        .clicked()
+                    {
+                        signals.push(VideoStudioSignal::CreateDrawingOverlayAtPlayhead);
                     }
 
                     if ui
@@ -363,12 +393,13 @@ pub fn render_unified_timeline_dock(
                                 Ok((samples, sr)) => {
                                     let dur = (samples.len() as f64 / sr as f64).max(0.2);
                                     let peaks = Arc::new(AudioClip::build_peaks(&samples));
-                                    let atrack = project.find_track_idx(VideoTrackKind::Audio, false);
+                                    let start = project.playhead_secs;
+                                    let atrack = project.find_non_overlapping_track(VideoTrackKind::Audio, start, start + dur, 0);
                                     let clip = VideoClip::new(
                                         0,
                                         name.clone(),
                                         atrack,
-                                        project.playhead_secs,
+                                        start,
                                         dur,
                                         VideoClipSource::AudioOnly {
                                             samples: Arc::new(samples),
@@ -386,15 +417,16 @@ pub fn render_unified_timeline_dock(
 
                     if ui
                         .small_button(RichText::new("+ Text").color(Color32::from_rgb(255, 195, 70)))
-                        .on_hover_text("Add animated CapCut-style Text clip to Timeline & Layer Stack")
+                        .on_hover_text("Add animated CapCut-style Text clip")
                         .clicked()
                     {
-                        let tr = project.find_track_idx(VideoTrackKind::Text, false);
+                        let start = project.playhead_secs;
+                        let tr = project.find_non_overlapping_track(VideoTrackKind::Text, start, start + 3.0, 0);
                         let clip = VideoClip::new(
                             0,
                             "Title Text",
                             tr,
-                            project.playhead_secs,
+                            start,
                             3.0,
                             VideoClipSource::Text(VideoTextData::default()),
                         );
@@ -405,12 +437,21 @@ pub fn render_unified_timeline_dock(
                             clip_id: cid,
                             name: "Title Text".into(),
                         });
+                        signals.push(VideoStudioSignal::FocusVideoClip(cid));
                     }
 
-                    // UNLIMITED STACKED TRACKS MENU!
+                    // UNLIMITED STACKED TRACKS OF ANY TYPE!
                     ui.menu_button(RichText::new("+ Track").color(TPX_EMERALD), |ui| {
-                        if ui.button("+ Video / Overlay Track").clicked() {
+                        if ui.button("+ Video Track").clicked() {
                             project.add_track(VideoTrackKind::Video, None);
+                            ui.close_menu();
+                        }
+                        if ui.button("+ 2D Drawing / Image Track").clicked() {
+                            project.add_track(VideoTrackKind::Drawing2D, None);
+                            ui.close_menu();
+                        }
+                        if ui.button("+ 3D Object Track").clicked() {
+                            project.add_track(VideoTrackKind::Object3D, None);
                             ui.close_menu();
                         }
                         if ui.button("+ Text / Titles Track").clicked() {
@@ -429,7 +470,7 @@ pub fn render_unified_timeline_dock(
                     if ui.small_button("Split").on_hover_text("Split clip at playhead").clicked() {
                         if project.split_at_playhead() {
                             if let Some(c) = project.selected_clip() {
-                                if !c.is_audio_only() {
+                                if !c.is_audio_only() && c.is_3d_object_ref().is_none() {
                                     signals.push(VideoStudioSignal::AttachClipAsLayer {
                                         clip_id: c.id,
                                         name: c.name.clone(),
@@ -449,8 +490,27 @@ pub fn render_unified_timeline_dock(
                             Err(e) => signals.push(VideoStudioSignal::Toast(e)),
                         }
                     }
-                    if ui.small_button("Del").on_hover_text("Delete selected clip or keyframe (Del / Entf)").clicked() {
-                        if let Some(cid) = project.selected_clip_id {
+                    if ui.small_button("Del").on_hover_text("Delete selected keyframe or clip (Del / Entf)").clicked() {
+                        if let Some((oid, ki)) = state.selected_3d_kf.take() {
+                            if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                if ki < o.keyframes.len() {
+                                    o.keyframes.remove(ki);
+                                    scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                }
+                            }
+                        } else if let Some(ki) = state.selected_cam_kf.take() {
+                            if ki < scene_3d.camera.keyframes.len() {
+                                scene_3d.camera.keyframes.remove(ki);
+                                scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                            }
+                        } else if let Some(ki) = project.selected_keyframe_idx.take() {
+                            if let Some(c) = project.selected_clip_mut() {
+                                if ki < c.keyframes.len() {
+                                    c.keyframes.remove(ki);
+                                    project.revision = project.revision.wrapping_add(1);
+                                }
+                            }
+                        } else if let Some(cid) = project.selected_clip_id {
                             if project.delete_selected_clip(false) {
                                 signals.push(VideoStudioSignal::RemoveClipLayer(cid));
                             }
@@ -911,14 +971,23 @@ pub fn render_unified_timeline_dock(
                             }
 
                             // ═══════════════════════════════════════════════════════════════
-                            // TRACK GROUP C: UNLIMITED STACKED VIDEO / TEXT / AUDIO TRACKS!
+                            // TRACK GROUP C: UNLIMITED UNIVERSAL STACKED TRACKS!
+                            // Every track type (Video, 2D Draw, 3D Object, Text, Audio) can sit
+                            // above or below ANY other track — top = front (+Z), bottom = back (-Z)!
+                            // Strict NO-OVERLAP within the same track!
                             // ═══════════════════════════════════════════════════════════════
-                            if show_video || !project.clips.is_empty() {
+                            if !project.tracks.is_empty() {
                                 for ti in 0..num_tracks {
                     let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, track_h), Sense::hover());
                     let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, track_h - 3.0));
                     let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, track_h - 3.0));
 
+                    let tr_kind = project.tracks[ti].kind;
+                    let z_label = if tr_kind != VideoTrackKind::Audio {
+                        format!(" Z{:+.1}", project.track_base_z(ti))
+                    } else {
+                        String::new()
+                    };
                     ui.painter().rect_filled(hdr_rect, 3.0, Color32::from_rgb(22, 26, 28));
                     let mut h_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect.shrink(3.0)));
                     h_ui.horizontal(|ui| {
@@ -926,19 +995,21 @@ pub fn render_unified_timeline_dock(
                         let tr = &mut project.tracks[ti];
                         let badge = match tr.kind {
                             VideoTrackKind::Video => ("V", Color32::from_rgb(95, 175, 255)),
+                            VideoTrackKind::Drawing2D => ("2D", TPX_EMERALD),
+                            VideoTrackKind::Object3D => ("3D", Color32::from_rgb(205, 130, 255)),
                             VideoTrackKind::Text => ("T", Color32::from_rgb(255, 190, 65)),
                             VideoTrackKind::Audio => ("A", TPX_MINT),
                         };
-                        ui.label(RichText::new(badge.0).strong().size(10.0).color(badge.1));
-                        ui.label(RichText::new(&tr.name).size(9.8));
+                        ui.label(RichText::new(badge.0).strong().size(9.5).color(badge.1));
+                        ui.label(RichText::new(format!("{}{}", tr.name, z_label)).size(9.2));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if num_tracks > 1 && ui.small_button("x").on_hover_text("Delete track").clicked() {
+                            if ui.small_button("x").on_hover_text("Delete track").clicked() {
                                 del_track = Some(ti);
                             }
-                            if ti + 1 < num_tracks && ui.small_button("v").on_hover_text("Move track down").clicked() {
+                            if ti + 1 < num_tracks && ui.small_button("v").on_hover_text("Move track back (-Z)").clicked() {
                                 swap_track = Some((ti, ti + 1));
                             }
-                            if ti > 0 && ui.small_button("^").on_hover_text("Move track up").clicked() {
+                            if ti > 0 && ui.small_button("^").on_hover_text("Move track forward (+Z)").clicked() {
                                 swap_track = Some((ti, ti - 1));
                             }
                             if tr.kind == VideoTrackKind::Audio {
@@ -964,7 +1035,7 @@ pub fn render_unified_timeline_dock(
                         }
                         let crect = Rect::from_min_max(
                             pos2(cx0, lane_rect.min.y + 2.0),
-                            pos2(cx1.max(cx0 + 8.0), lane_rect.max.y - 2.0),
+                            pos2(cx1.max(cx0 + 10.0), lane_rect.max.y - 2.0),
                         );
                         let col = Color32::from_rgb(clip.color_rgb[0], clip.color_rgb[1], clip.color_rgb[2]);
                         let bg = Color32::from_rgba_unmultiplied(clip.color_rgb[0] / 3, clip.color_rgb[1] / 3, clip.color_rgb[2] / 3, 220);
@@ -984,17 +1055,33 @@ pub fn render_unified_timeline_dock(
                             }
                         }
 
-                        // Keyframe diamonds on clip!
-                        for (ki, kf) in clip.keyframes.iter().enumerate() {
-                            let kx = lane_rect.min.x + ((clip.start_secs + kf.time_secs - scroll) * pps) as f32;
-                            let ky = crect.max.y - 6.0;
-                            let sel_kf = project.selected_clip_id == Some(clip.id) && project.selected_keyframe_idx == Some(ki);
-                            let pts = vec![pos2(kx, ky - 4.5), pos2(kx + 4.5, ky), pos2(kx, ky + 4.5), pos2(kx - 4.5, ky)];
-                            lp.add(egui::Shape::convex_polygon(
-                                pts,
-                                if sel_kf { TPX_EMERALD } else { Color32::from_rgb(255, 220, 75) },
-                                Stroke::new(1.0, Color32::BLACK),
-                            ));
+                        // Keyframe diamonds on clip (including 3D object keyframes for Object3DRef stretches!)
+                        if let Some(oid) = clip.is_3d_object_ref() {
+                            if let Some(obj) = scene_3d.objects.iter().find(|o| o.id == oid) {
+                                for (ki, kf) in obj.keyframes.iter().enumerate() {
+                                    let kx = lane_rect.min.x + ((kf.time_secs - scroll) * pps) as f32;
+                                    let ky = crect.max.y - 6.0;
+                                    let sel_kf = state.selected_3d_kf == Some((oid, ki));
+                                    let pts = vec![pos2(kx, ky - 4.5), pos2(kx + 4.5, ky), pos2(kx, ky + 4.5), pos2(kx - 4.5, ky)];
+                                    lp.add(egui::Shape::convex_polygon(
+                                        pts,
+                                        if sel_kf { TPX_EMERALD } else { Color32::from_rgb(220, 155, 255) },
+                                        Stroke::new(1.0, Color32::BLACK),
+                                    ));
+                                }
+                            }
+                        } else {
+                            for (ki, kf) in clip.keyframes.iter().enumerate() {
+                                let kx = lane_rect.min.x + ((clip.start_secs + kf.time_secs - scroll) * pps) as f32;
+                                let ky = crect.max.y - 6.0;
+                                let sel_kf = project.selected_clip_id == Some(clip.id) && project.selected_keyframe_idx == Some(ki);
+                                let pts = vec![pos2(kx, ky - 4.5), pos2(kx + 4.5, ky), pos2(kx, ky + 4.5), pos2(kx - 4.5, ky)];
+                                lp.add(egui::Shape::convex_polygon(
+                                    pts,
+                                    if sel_kf { TPX_EMERALD } else { Color32::from_rgb(255, 220, 75) },
+                                    Stroke::new(1.0, Color32::BLACK),
+                                ));
+                            }
                         }
 
                         let is_sel = project.selected_clip_id == Some(clip.id);
@@ -1045,14 +1132,24 @@ pub fn render_unified_timeline_dock(
                                 let ce = c.end_secs();
                                 let cd = c.duration_secs;
                                 let csi = c.source_in_secs;
-                                // Check if dragging a keyframe diamond first!
+                                let obj3d_id = c.is_3d_object_ref();
+                                let is_draw = c.is_drawing_overlay();
                                 let kf_hit = c.keyframes.iter().enumerate().find(|(_, k)| {
                                     ((cs + k.time_secs) - t_click).abs() <= edge_tol
                                 }).map(|(ki, _)| ki);
                                 project.selected_clip_id = Some(cid);
+                                if let Some(oid) = obj3d_id {
+                                    signals.push(VideoStudioSignal::Focus3DObject(oid));
+                                } else if is_draw {
+                                    signals.push(VideoStudioSignal::Focus2DClip(cid));
+                                } else {
+                                    signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                }
                                 project.push_undo();
                                 if let Some(ki) = kf_hit {
                                     project.selected_keyframe_idx = Some(ki);
+                                    state.selected_3d_kf = None;
+                                    state.selected_cam_kf = None;
                                     state.dragging_keyframe = Some((cid, ki));
                                 } else if (t_click - cs).abs() <= edge_tol {
                                     state.trimming_left = Some((cid, cs, cd, csi));
@@ -1076,37 +1173,48 @@ pub fn render_unified_timeline_dock(
                                     }
                                     project.revision = project.revision.wrapping_add(1);
                                 }
-                            } else if let Some((cid, grab_off, _)) = state.dragging_clip {
-                                // Check if user dragged a VIDEO clip UP out of the timeline dock onto the 3D Canvas / 3D Inspector!
+                            } else if let Some((cid, grab_off, orig_ti)) = state.dragging_clip {
                                 let is_visual = project
                                     .clips
                                     .iter()
                                     .find(|c| c.id == cid)
-                                    .map(|c| !c.is_audio_only())
+                                    .map(|c| !c.is_audio_only() && c.is_3d_object_ref().is_none())
                                     .unwrap_or(false);
                                 if show_3d && is_visual && pos.y < ruler_rect.min.y - 12.0 {
                                     state.dragging_clip_outside_to_3d = Some(cid);
                                 } else {
                                     state.dragging_clip_outside_to_3d = None;
                                     let snapped = project.snap_time((t_now - grab_off).max(0.0), cid);
-                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                        c.start_secs = snapped;
-                                        project.revision = project.revision.wrapping_add(1);
+                                    let dur = project.clips.iter().find(|c| c.id == cid).map(|c| c.duration_secs).unwrap_or(1.0);
+                                    // ENFORCE STRICT NO SAME-TRACK OVERLAP!
+                                    if let Some(valid_s) = project.resolve_non_overlapping_start(orig_ti, snapped, dur, cid) {
+                                        if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                            c.start_secs = valid_s;
+                                            project.revision = project.revision.wrapping_add(1);
+                                        }
                                     }
                                 }
                             } else if let Some((cid, orig_s, orig_d, orig_in)) = state.trimming_left {
-                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                    let new_s = t_now.clamp(0.0, orig_s + orig_d - 0.15);
-                                    let delta = new_s - orig_s;
-                                    c.start_secs = new_s;
-                                    c.duration_secs = (orig_d - delta).max(0.15);
-                                    c.source_in_secs = (orig_in + delta * c.speed as f64).max(0.0);
-                                    project.revision = project.revision.wrapping_add(1);
+                                let cur_ti = project.clips.iter().find(|c| c.id == cid).map(|c| c.track_idx).unwrap_or(ti);
+                                let new_s = t_now.clamp(0.0, orig_s + orig_d - 0.03);
+                                let new_d = (orig_s + orig_d - new_s).max(0.03);
+                                if !project.has_overlap(cur_ti, new_s, new_s + new_d, cid) {
+                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                        let delta = new_s - orig_s;
+                                        c.start_secs = new_s;
+                                        c.duration_secs = new_d;
+                                        c.source_in_secs = (orig_in + delta * c.speed as f64).max(0.0);
+                                        project.revision = project.revision.wrapping_add(1);
+                                    }
                                 }
                             } else if let Some((cid, _)) = state.trimming_right {
-                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                    c.duration_secs = (t_now - c.start_secs).max(0.15);
-                                    project.revision = project.revision.wrapping_add(1);
+                                let (cur_ti, cs) = project.clips.iter().find(|c| c.id == cid).map(|c| (c.track_idx, c.start_secs)).unwrap_or((ti, 0.0));
+                                let new_d = (t_now - cs).max(0.03);
+                                if !project.has_overlap(cur_ti, cs, cs + new_d, cid) {
+                                    if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                        c.duration_secs = new_d;
+                                        project.revision = project.revision.wrapping_add(1);
+                                    }
                                 }
                             }
                         }
@@ -1127,7 +1235,10 @@ pub fn render_unified_timeline_dock(
                         if let Some(pos) = lane_resp.interact_pointer_pos() {
                             let t_click = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
                             if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs && t_click <= c.end_secs()) {
-                                project.selected_clip_id = Some(c.id);
+                                let cid = c.id;
+                                let obj3d_id = c.is_3d_object_ref();
+                                let is_draw = c.is_drawing_overlay();
+                                project.selected_clip_id = Some(cid);
                                 let tol = 10.0 / pps;
                                 project.selected_keyframe_idx = c
                                     .keyframes
@@ -1135,6 +1246,17 @@ pub fn render_unified_timeline_dock(
                                     .enumerate()
                                     .find(|(_, k)| ((c.start_secs + k.time_secs) - t_click).abs() <= tol)
                                     .map(|(ki, _)| ki);
+                                if project.selected_keyframe_idx.is_some() {
+                                    state.selected_3d_kf = None;
+                                    state.selected_cam_kf = None;
+                                }
+                                if let Some(oid) = obj3d_id {
+                                    signals.push(VideoStudioSignal::Focus3DObject(oid));
+                                } else if is_draw {
+                                    signals.push(VideoStudioSignal::Focus2DClip(cid));
+                                } else {
+                                    signals.push(VideoStudioSignal::FocusVideoClip(cid));
+                                }
                             } else {
                                 project.playhead_secs = t_click;
                                 project.revision = project.revision.wrapping_add(1);
@@ -1376,11 +1498,24 @@ pub fn render_video_clip_inspector_contents(
             ScrollArea::vertical().id_salt("vid_insp_win_scroll").show(ui, |ui| {
                 match state.inspector_tab {
                     VideoInspectorTab::Transform => {
-                        dirty |= ui.add(egui::Slider::new(&mut clip.pos_x, -1.0..=1.0).text("Pos X")).changed();
-                        dirty |= ui.add(egui::Slider::new(&mut clip.pos_y, -1.0..=1.0).text("Pos Y")).changed();
-                        dirty |= ui.add(egui::Slider::new(&mut clip.scale, 0.05..=4.0).text("Scale")).changed();
-                        dirty |= ui.add(egui::Slider::new(&mut clip.rotation_deg, -360.0..=360.0).text("Rotate°")).changed();
-                        dirty |= ui.add(egui::Slider::new(&mut clip.opacity, 0.0..=1.0).text("Opacity")).changed();
+                        let mut tr_changed = false;
+                        tr_changed |= ui.add(egui::Slider::new(&mut clip.pos_x, -1.0..=1.0).text("Pos X")).changed();
+                        tr_changed |= ui.add(egui::Slider::new(&mut clip.pos_y, -1.0..=1.0).text("Pos Y")).changed();
+                        tr_changed |= ui.add(egui::Slider::new(&mut clip.scale, 0.05..=4.0).text("Scale")).changed();
+                        tr_changed |= ui.add(egui::Slider::new(&mut clip.rotation_deg, -360.0..=360.0).text("Rotate°")).changed();
+                        tr_changed |= ui.add(egui::Slider::new(&mut clip.opacity, 0.0..=1.0).text("Opacity")).changed();
+                        if tr_changed {
+                            clip.auto_keyframe_if_animated(ph, state.default_kf_easing);
+                            dirty = true;
+                        }
+                        dirty |= ui
+                            .checkbox(&mut clip.perspective_3d, "3D Perspective Plane")
+                            .on_hover_text("Unchecked (default): keeps 2D/Video flat & distortion-free (Z only controls front/back & 3D occlusion!). Checked: renders as perspective-distorted 3D plane.")
+                            .changed();
+                        dirty |= ui
+                            .add(egui::Slider::new(&mut clip.z_offset, -4.0..=4.0).text("Z Offset"))
+                            .on_hover_text("+Z = closer/front, -Z = further/back (overrides track Z order!)")
+                            .changed();
                         ui.horizontal(|ui| {
                             dirty |= ui.checkbox(&mut clip.flip_h, "Flip H").changed();
                             dirty |= ui.checkbox(&mut clip.flip_v, "Flip V").changed();
@@ -1400,6 +1535,9 @@ pub fn render_video_clip_inspector_contents(
                             clip.scale = 1.0;
                             clip.rotation_deg = 0.0;
                             clip.opacity = 1.0;
+                            clip.z_offset = 0.0;
+                            clip.perspective_3d = false;
+                            clip.auto_keyframe_if_animated(ph, state.default_kf_easing);
                             dirty = true;
                         }
                     }

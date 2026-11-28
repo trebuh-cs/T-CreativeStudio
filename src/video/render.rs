@@ -278,7 +278,8 @@ fn sample_clip_source(
     };
 
     match &clip.source {
-        VideoClipSource::Image(s) => Some((**s).clone()),
+        VideoClipSource::Image(s) | VideoClipSource::DrawingOverlay(s) => Some((**s).clone()),
+        VideoClipSource::StreamingVideo(handle) => Some((*handle.sample_frame_fast(src_t)).clone()),
         VideoClipSource::FrameSequence { frames, source_fps } => {
             if frames.is_empty() {
                 return None;
@@ -287,6 +288,7 @@ fn sample_clip_source(
             let idx = ((src_t * fps).floor() as usize) % frames.len();
             Some(frames[idx].clone())
         }
+        VideoClipSource::Object3DRef { .. } => None,
         VideoClipSource::LiveDocument { doc_id } => {
             let doc = ctx.documents.iter().find(|d| d.id == *doc_id).or_else(|| ctx.documents.first())?;
             Some(doc.composite.clone())

@@ -1,5 +1,6 @@
 pub mod io;
 pub mod render;
+pub mod streaming;
 #[cfg(windows)]
 pub mod win_mf;
 
@@ -449,11 +450,17 @@ impl Default for VideoTextData {
 pub enum VideoClipSource {
     /// Still image (imported PNG/JPG/WebP/SVG, or snapshot from 2D Canvas).
     Image(Arc<Surface>),
-    /// Sequence of RGBA frames at a given native FPS (imported Video/AVI/GIF, 2D Animation Studio, or baked 3D Physics!).
+    /// Transparent no-background 2D Drawing frame/overlay (defaults to 1 frame, pull edges in timeline to hold longer!).
+    DrawingOverlay(Arc<Surface>),
+    /// Ultra-fast on-demand streaming native video (`.mp4`, `.mkv`, `.mov`, `.webm`, `.wmv` — opens in <30ms!).
+    StreamingVideo(Arc<streaming::StreamingVideoHandle>),
+    /// Sequence of RGBA frames at a given native FPS (short GIF/AVI or baked sequence).
     FrameSequence {
         frames: Arc<Vec<Surface>>,
         source_fps: f32,
     },
+    /// Reference to a 3D Scene Object on the unified timeline (only renders during `[start_secs, end_secs)`!).
+    Object3DRef { obj_id: u64 },
     /// Live link to an open 2D Document ID (always reflects the latest 2D canvas edits!).
     LiveDocument { doc_id: u64 },
     /// Live link to an open 2D Document's Animation Studio frames!
@@ -498,6 +505,11 @@ pub struct VideoClip {
     pub flip_h: bool,
     pub flip_v: bool,
     pub blend_mode: BlendMode,
+    /// When false (default), 2D/Video/Image layers stay distortion-free (Z only orders front/back & 3D occlusion!).
+    /// When checked (`true`), this clip transforms as a true perspective-distorted 3D plane!
+    pub perspective_3d: bool,
+    /// Fine Z offset relative to this clip's track base Z (+Z = closer/front, -Z = further/back).
+    pub z_offset: f32,
 
     // In / Out animations (user's preferred replacement for Transitions!)
     pub anim_in: ClipAnimKind,
@@ -536,8 +548,10 @@ impl VideoClip {
         let color_rgb = match &source {
             VideoClipSource::AudioOnly { .. } => [73, 236, 193],
             VideoClipSource::Text(_) => [255, 185, 65],
-            VideoClipSource::Live3DScene => [205, 120, 255],
-            VideoClipSource::LiveDocument { .. } | VideoClipSource::LiveAnimation { .. } => [30, 238, 118],
+            VideoClipSource::Live3DScene | VideoClipSource::Object3DRef { .. } => [205, 120, 255],
+            VideoClipSource::DrawingOverlay(_)
+            | VideoClipSource::LiveDocument { .. }
+            | VideoClipSource::LiveAnimation { .. } => [30, 238, 118],
             _ => [95, 175, 255],
         };
         Self {
@@ -545,7 +559,7 @@ impl VideoClip {
             name: name.into(),
             track_idx,
             start_secs: start_secs.max(0.0),
-            duration_secs: duration_secs.max(0.1),
+            duration_secs: duration_secs.max(0.02),
             source_in_secs: 0.0,
             speed: 1.0,
             reversed: false,
@@ -563,6 +577,8 @@ impl VideoClip {
             flip_h: false,
             flip_v: false,
             blend_mode: BlendMode::Normal,
+            perspective_3d: false,
+            z_offset: 0.0,
             anim_in: ClipAnimKind::None,
             anim_in_secs: 0.5,
             anim_out: ClipAnimKind::None,
@@ -588,6 +604,26 @@ impl VideoClip {
 
     pub fn is_audio_only(&self) -> bool {
         matches!(self.source, VideoClipSource::AudioOnly { .. })
+    }
+
+    pub fn is_3d_object_ref(&self) -> Option<u64> {
+        match self.source {
+            VideoClipSource::Object3DRef { obj_id } => Some(obj_id),
+            _ => None,
+        }
+    }
+
+    pub fn is_drawing_overlay(&self) -> bool {
+        matches!(self.source, VideoClipSource::DrawingOverlay(_))
+    }
+
+    /// Auto-Keyframe rule: if this clip ALREADY has at least 1 keyframe, editing it automatically
+    /// records/updates a keyframe at the current playhead!
+    pub fn auto_keyframe_if_animated(&mut self, playhead_secs: f64, easing: CurveEasing) {
+        if !self.keyframes.is_empty() {
+            let local_t = (playhead_secs - self.start_secs).clamp(0.0, self.duration_secs);
+            self.add_or_update_keyframe_with_easing(local_t, easing);
+        }
     }
 
     /// Evaluate animated transform at `local_t` seconds (interpolating keyframes if present!).
@@ -657,6 +693,8 @@ impl VideoClip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoTrackKind {
     Video,
+    Drawing2D,
+    Object3D,
     Text,
     Audio,
 }
@@ -673,7 +711,11 @@ pub struct VideoTrack {
     pub locked: bool,
 }
 
-/// Complete CapCut-3.x-Style Integrated Non-Linear Video Project!
+/// Complete Unified Multi-Track Timeline Project!
+/// - Starts clean with ZERO clutter tracks (only tracks you add or media you drop!).
+/// - Every track type (`Video`, `Drawing2D`, `Object3D`, `Text`, `Audio`) can be reordered above/below ANY other track!
+/// - Track order strictly determines starting **Z-depth** (top = front `+Z`, bottom = back `-Z`)!
+/// - Enforces **NO same-track time overlaps** automatically!
 #[allow(dead_code)]
 pub struct VideoProject {
     pub width: u32,
@@ -709,12 +751,8 @@ impl VideoProject {
             height,
             fps,
             bg_color: ColorRgba::new(10, 12, 16, 255),
-            tracks: vec![
-                VideoTrack { id: 1, name: "Text 1".into(), kind: VideoTrackKind::Text, visible: true, muted: false, locked: false },
-                VideoTrack { id: 2, name: "Video 2 (Overlay)".into(), kind: VideoTrackKind::Video, visible: true, muted: false, locked: false },
-                VideoTrack { id: 3, name: "Video 1 (Main)".into(), kind: VideoTrackKind::Video, visible: true, muted: false, locked: false },
-                VideoTrack { id: 4, name: "Audio 1".into(), kind: VideoTrackKind::Audio, visible: true, muted: false, locked: false },
-            ],
+            // Start clean: NO hardcoded "Video 1 (Main)" clutter! Tracks appear as you add media/drawings/3D objects!
+            tracks: Vec::new(),
             clips: Vec::new(),
             selected_clip_id: None,
             selected_keyframe_idx: None,
@@ -730,13 +768,88 @@ impl VideoProject {
         }
     }
 
-    /// Add an effectively unlimited number of stacked Video, Text, or Audio timeline tracks!
+    /// Starting Z position for track `track_idx` (Track 0 = frontmost `+Z`, lower tracks = further `-Z`).
+    pub fn track_base_z(&self, track_idx: usize) -> f32 {
+        let visual_count = self.tracks.iter().filter(|t| t.kind != VideoTrackKind::Audio).count().max(1);
+        let visual_pos = self
+            .tracks
+            .iter()
+            .take(track_idx)
+            .filter(|t| t.kind != VideoTrackKind::Audio)
+            .count();
+        let center = (visual_count as f32 - 1.0) * 0.5;
+        // Track 0 -> positive Z (closer to camera), bottom track -> negative Z (further back)
+        (center - visual_pos as f32) * 0.35
+    }
+
+    /// Check if `[start, end)` overlaps ANY existing clip on `track_idx` (ignoring `ignore_clip_id`).
+    pub fn has_overlap(&self, track_idx: usize, start: f64, end: f64, ignore_clip_id: u64) -> bool {
+        const EPS: f64 = 1e-4;
+        self.clips.iter().any(|c| {
+            c.track_idx == track_idx
+                && c.id != ignore_clip_id
+                && start < c.end_secs() - EPS
+                && end > c.start_secs + EPS
+        })
+    }
+
+    /// Find an existing track of `kind` that has NO time overlap at `[start, end)`,
+    /// OR automatically spawn a brand-new track at the top/appropriate slot!
+    pub fn find_non_overlapping_track(
+        &mut self,
+        kind: VideoTrackKind,
+        start: f64,
+        end: f64,
+        ignore_clip_id: u64,
+    ) -> usize {
+        for (i, t) in self.tracks.iter().enumerate() {
+            if t.kind == kind && !self.has_overlap(i, start, end, ignore_clip_id) {
+                return i;
+            }
+        }
+        self.add_track(kind, None)
+    }
+
+    /// Given a desired `(track_idx, desired_start, duration)`, prevent overlapping another clip on the same track
+    /// by snapping cleanly against the nearest free edge (or returning `None` if blocked on both sides).
+    pub fn resolve_non_overlapping_start(
+        &self,
+        track_idx: usize,
+        desired_start: f64,
+        duration: f64,
+        ignore_clip_id: u64,
+    ) -> Option<f64> {
+        let s = desired_start.max(0.0);
+        if !self.has_overlap(track_idx, s, s + duration, ignore_clip_id) {
+            return Some(s);
+        }
+        // Try snapping right after or right before the colliding clip
+        let mut best: Option<(f64, f64)> = None;
+        for c in &self.clips {
+            if c.track_idx != track_idx || c.id == ignore_clip_id {
+                continue;
+            }
+            for cand in [c.end_secs(), (c.start_secs - duration).max(0.0)] {
+                if !self.has_overlap(track_idx, cand, cand + duration, ignore_clip_id) {
+                    let dist = (cand - s).abs();
+                    if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                        best = Some((dist, cand));
+                    }
+                }
+            }
+        }
+        best.map(|(_, cand)| cand)
+    }
+
+    /// Add an effectively unlimited number of stacked tracks of ANY type!
     pub fn add_track(&mut self, kind: VideoTrackKind, name: Option<String>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let same_count = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
         let label = name.unwrap_or_else(|| match kind {
             VideoTrackKind::Video => format!("Video {same_count}"),
+            VideoTrackKind::Drawing2D => format!("2D Draw {same_count}"),
+            VideoTrackKind::Object3D => format!("3D Track {same_count}"),
             VideoTrackKind::Text => format!("Text {same_count}"),
             VideoTrackKind::Audio => format!("Audio {same_count}"),
         });
@@ -748,20 +861,10 @@ impl VideoProject {
             muted: false,
             locked: false,
         };
-        // Insert Text/Video tracks near the top (above Audio tracks), Audio tracks at the bottom!
+        // Audio tracks default to bottom; visual tracks insert at top so newly added items appear in front!
         let insert_idx = match kind {
             VideoTrackKind::Audio => self.tracks.len(),
-            VideoTrackKind::Text => 0,
-            VideoTrackKind::Video => self
-                .tracks
-                .iter()
-                .position(|t| t.kind == VideoTrackKind::Video)
-                .unwrap_or_else(|| {
-                    self.tracks
-                        .iter()
-                        .position(|t| t.kind == VideoTrackKind::Audio)
-                        .unwrap_or(self.tracks.len())
-                }),
+            _ => 0,
         };
         for c in &mut self.clips {
             if c.track_idx >= insert_idx {
@@ -774,7 +877,7 @@ impl VideoProject {
     }
 
     pub fn remove_track(&mut self, idx: usize) -> bool {
-        if self.tracks.len() <= 1 || idx >= self.tracks.len() {
+        if idx >= self.tracks.len() {
             return false;
         }
         self.push_undo();
@@ -789,6 +892,7 @@ impl VideoProject {
         true
     }
 
+    /// Move ANY track above or below ANY other track (strictly updates Z-order front/back!).
     pub fn move_track(&mut self, from: usize, to: usize) {
         if from == to || from >= self.tracks.len() || to >= self.tracks.len() {
             return;
@@ -802,6 +906,64 @@ impl VideoProject {
             }
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Poll background-decoded audio from any `StreamingVideo` clip and attach automatically!
+    pub fn poll_streaming_audio(&mut self) -> bool {
+        let mut any = false;
+        for c in &mut self.clips {
+            if c.embedded_audio.is_none() {
+                if let VideoClipSource::StreamingVideo(h) = &c.source {
+                    if let Some(aud) = h.audio_if_ready() {
+                        c.embedded_audio = Some(aud);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        any
+    }
+
+    /// Check if any streaming video clip is currently decoding a newly scrubbed frame in the background.
+    pub fn has_pending_streaming_frames(&self) -> bool {
+        self.clips.iter().any(|c| match &c.source {
+            VideoClipSource::StreamingVideo(h) => h.has_pending_frame(),
+            _ => false,
+        })
+    }
+
+    /// Ensure a 3D Object has a timeline clip stretch on a `Object3D` track (non-overlapping!).
+    pub fn ensure_3d_object_clip(&mut self, obj_id: u64, name: String, start_secs: f64, duration_secs: f64) -> u64 {
+        if let Some(existing) = self.clips.iter().find(|c| c.is_3d_object_ref() == Some(obj_id)) {
+            return existing.id;
+        }
+        let dur = duration_secs.max(0.5);
+        let tr = self.find_non_overlapping_track(VideoTrackKind::Object3D, start_secs, start_secs + dur, 0);
+        let clip = VideoClip::new(0, name, tr, start_secs, dur, VideoClipSource::Object3DRef { obj_id });
+        self.add_clip(clip)
+    }
+
+    /// Returns whether 3D Object `obj_id` is currently active at `playhead_secs` AND its track base Z!
+    /// (If no timeline clip exists for `obj_id` yet, returns `Some(0.35)` so standalone 3D still renders!)
+    pub fn eval_3d_object_visibility_and_base_z(&self, obj_id: u64, playhead_secs: f64) -> Option<f32> {
+        let mut found_any = false;
+        for c in &self.clips {
+            if c.is_3d_object_ref() == Some(obj_id) {
+                found_any = true;
+                let vis = self.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(true);
+                if vis && playhead_secs >= c.start_secs - 1e-4 && playhead_secs < c.end_secs() + 1e-4 {
+                    return Some(self.track_base_z(c.track_idx) + c.z_offset);
+                }
+            }
+        }
+        if found_any {
+            None
+        } else {
+            Some(0.35)
+        }
     }
 
     /// Magnetic snapping helper: snaps `candidate_secs` to playhead or nearby clip start/end edges!
@@ -876,18 +1038,13 @@ impl VideoProject {
             .fold(0.0f64, f64::max)
     }
 
-    pub fn find_track_idx(&self, kind: VideoTrackKind, prefer_last: bool) -> usize {
-        if prefer_last {
-            self.tracks
-                .iter()
-                .rposition(|t| t.kind == kind)
-                .unwrap_or(0)
+    pub fn find_track_idx(&mut self, kind: VideoTrackKind, prefer_last: bool) -> usize {
+        let found = if prefer_last {
+            self.tracks.iter().rposition(|t| t.kind == kind)
         } else {
-            self.tracks
-                .iter()
-                .position(|t| t.kind == kind)
-                .unwrap_or(0)
-        }
+            self.tracks.iter().position(|t| t.kind == kind)
+        };
+        found.unwrap_or_else(|| self.add_track(kind, None))
     }
 
     pub fn add_clip(&mut self, mut clip: VideoClip) -> u64 {

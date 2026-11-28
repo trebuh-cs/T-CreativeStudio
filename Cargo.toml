@@ -36,6 +36,8 @@ symphonia = { version = "0.5", features = ["mp3", "ogg", "vorbis", "flac", "wav"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_Media_MediaFoundation",
 ] }
 

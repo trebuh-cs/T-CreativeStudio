@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{keyframes::CurveEasing, ColorRgba, Surface};
 
 pub use mesh::{Mesh3D, Modifier3D, Primitive3D, Vec3};
-pub use renderer::{pick_gizmo_axis, raycast_scene, render_scene_3d, GizmoAxis};
+pub use renderer::{
+    pick_gizmo_handle, project_axis_screen_dir, project_world_to_norm, raycast_scene,
+    render_scene_3d, GizmoHandle,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShadingMode {
@@ -37,19 +40,38 @@ impl ShadingMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoMode3D {
+    /// Simultaneous Move Arrows + Rotate Rings + Scale Cubes (Blender combined transform gizmo!)
+    All,
     Move,
     Rotate,
     Scale,
 }
 
 impl GizmoMode3D {
-    pub const ALL: [Self; 3] = [Self::Move, Self::Rotate, Self::Scale];
+    pub const ALL: [Self; 4] = [Self::All, Self::Move, Self::Rotate, Self::Scale];
     pub fn name(self) -> &'static str {
         match self {
+            Self::All => "All (M+R+S)",
             Self::Move => "Move (G)",
             Self::Rotate => "Rotate (R)",
             Self::Scale => "Scale (S)",
         }
+    }
+}
+
+/// Customizable Back-Side Texture for the 2D Project Screen when orbiting 180° behind it in 3D space!
+#[derive(Clone)]
+pub enum ScreenBackTexture {
+    SolidColor(ColorRgba),
+    MirrorFront,
+    CustomImage(Surface),
+    LiveVideoClip(u64),
+    Live2DLayer(u64),
+}
+
+impl Default for ScreenBackTexture {
+    fn default() -> Self {
+        Self::SolidColor(ColorRgba::new(24, 34, 38, 255))
     }
 }
 
@@ -218,6 +240,14 @@ impl Object3D {
         }
     }
 
+    /// Auto-Keyframe rule: if this 3D Object ALREADY has >= 1 keyframe, ANY edit automatically
+    /// adds/updates a keyframe at the current unified timeline playhead!
+    pub fn auto_keyframe_if_animated(&mut self, playhead_secs: f64, easing: CurveEasing) {
+        if !self.keyframes.is_empty() {
+            self.add_or_update_keyframe(playhead_secs, easing);
+        }
+    }
+
     /// Evaluate animated `(position, rotation_deg, scale)` at `time_secs` using per-keyframe `CurveEasing`!
     pub fn eval_transform_at(&self, time_secs: f64) -> (Vec3, Vec3, Vec3) {
         if self.keyframes.is_empty() {
@@ -307,12 +337,14 @@ pub struct Camera3D {
 
 impl Default for Camera3D {
     fn default() -> Self {
+        // Standard Front-Facing 3D Room:
+        // +Z = straight forward (toward camera), -Z = straight back, +X = right, +Y = up!
         Self {
-            target: Vec3::new(0.0, 0.3, 0.0),
-            yaw_deg: 32.0,
-            pitch_deg: 20.0,
-            distance: 4.8,
-            fov_deg: 46.0,
+            target: Vec3::ZERO,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            distance: 5.0,
+            fov_deg: 45.0,
             orthographic: false,
             keyframes: Vec::new(),
         }
@@ -320,6 +352,28 @@ impl Default for Camera3D {
 }
 
 impl Camera3D {
+    pub fn is_front_default(&self) -> bool {
+        self.yaw_deg.abs() < 0.05
+            && self.pitch_deg.abs() < 0.05
+            && self.target.x.abs() < 1e-3
+            && self.target.y.abs() < 1e-3
+            && !self.orthographic
+    }
+
+    pub fn reset_front(&mut self) {
+        self.target = Vec3::ZERO;
+        self.yaw_deg = 0.0;
+        self.pitch_deg = 0.0;
+        self.distance = 5.0;
+        self.orthographic = false;
+    }
+
+    pub fn auto_keyframe_if_animated(&mut self, playhead_secs: f64, easing: CurveEasing) {
+        if !self.keyframes.is_empty() {
+            self.add_or_update_keyframe(playhead_secs, easing);
+        }
+    }
+
     pub fn add_or_update_keyframe(&mut self, time_secs: f64, easing: CurveEasing) {
         let t = time_secs.max(0.0);
         let kf = CameraKeyframe3D {
@@ -374,11 +428,26 @@ impl Camera3D {
     }
 }
 
-/// External live texture lookup table passed into the 3D renderer so live Video clips
-/// and live 2D layers map directly onto 3D faces at full quality!
+/// A 2D Canvas, Drawing, or Video plane placed at its exact world Z depth inside the unified 3D Space!
+pub struct ScreenPlane3D<'a> {
+    pub front: &'a Surface,
+    pub back: Option<&'a Surface>,
+    pub back_color: ColorRgba,
+    pub z_world: f32,
+    pub perspective_3d: bool,
+    pub opacity: f32,
+}
+
+/// External live texture & unified Z-depth plane context passed into the 3D renderer!
 pub struct ExternalTextures3D<'a> {
     pub video_frames: HashMap<u64, Surface>,
     pub layer_surfaces: HashMap<u64, &'a Surface>,
+    /// 2D Canvas / Video / Drawing planes embedded in 3D space at their track Z depths!
+    pub screen_planes: Vec<ScreenPlane3D<'a>>,
+    /// Per-3D-object active visibility & track base Z from the Unified Timeline (`obj_id -> base_z`).
+    pub active_obj_base_z: Option<HashMap<u64, f32>>,
+    /// Fast adaptive interactive resolution while dragging/orbiting/playing!
+    pub interactive_fast: bool,
 }
 
 impl<'a> Default for ExternalTextures3D<'a> {
@@ -386,11 +455,14 @@ impl<'a> Default for ExternalTextures3D<'a> {
         Self {
             video_frames: HashMap::new(),
             layer_surfaces: HashMap::new(),
+            screen_planes: Vec::new(),
+            active_obj_base_z: None,
+            interactive_fast: false,
         }
     }
 }
 
-/// Complete Unified Blender-Lite 3D Scene (renders transparently right inside the 2D Layer Stack!).
+/// Complete Unified Blender-Lite 3D Scene (renders directly with unified Z-depth across 2D, Video & 3D!).
 #[allow(dead_code)]
 pub struct Scene3D {
     pub objects: Vec<Object3D>,
@@ -399,8 +471,13 @@ pub struct Scene3D {
     pub shading: ShadingMode,
     pub gizmo_mode: GizmoMode3D,
     pub show_grid: bool,
-    /// True by default so the 3D scene composites cleanly IN FRONT OF or BETWEEN 2D & Video layers!
+    /// True by default so 3D composites cleanly over 2D/Video (switches to 3D space sky when orbiting!).
     pub transparent_bg: bool,
+    /// Embed the 2D project screen & video layers right inside 3D space (orbit 360° around front & back!).
+    pub show_2d_screen_in_3d: bool,
+    /// Customizable texture shown on the **BACK** of the 2D screen when you orbit the camera behind it!
+    pub screen_back_texture: ScreenBackTexture,
+    pub screen_back_color: ColorRgba,
     pub sky_top: ColorRgba,
     pub sky_bottom: ColorRgba,
     pub ambient_sky: ColorRgba,
@@ -424,11 +501,11 @@ impl Default for Scene3D {
 #[allow(dead_code)]
 impl Scene3D {
     pub fn new_starter() -> Self {
-        // Sleek floating TPX Emerald Cube centered cleanly (transparent BG so it composites over 2D & Video!)
-        let mut cube = Object3D::from_primitive(1, Primitive3D::Cube, Vec3::new(0.0, 0.3, 0.0));
+        // Sleek floating TPX Emerald Cube starting slightly in front (+Z = 0.6) of the Z=0 2D Screen!
+        let mut cube = Object3D::from_primitive(1, Primitive3D::Cube, Vec3::new(0.0, 0.0, 0.65));
         cube.name = "TPX Cube".into();
-        cube.rotation_deg = Vec3::new(16.0, 32.0, 0.0);
-        cube.scale = Vec3::new(1.35, 1.35, 1.35);
+        cube.rotation_deg = Vec3::new(14.0, 28.0, 0.0);
+        cube.scale = Vec3::new(1.15, 1.15, 1.15);
         cube.material.base_color = ColorRgba::TPX_EMERALD;
         cube.material.metallic = 0.22;
         cube.material.roughness = 0.26;
@@ -459,9 +536,12 @@ impl Scene3D {
             lights: vec![sun, rim_bulb],
             camera: Camera3D::default(),
             shading: ShadingMode::LitTextured,
-            gizmo_mode: GizmoMode3D::Move,
+            gizmo_mode: GizmoMode3D::All,
             show_grid: true,
             transparent_bg: true,
+            show_2d_screen_in_3d: true,
+            screen_back_texture: ScreenBackTexture::default(),
+            screen_back_color: ColorRgba::new(26, 38, 44, 255),
             sky_top: ColorRgba::new(16, 24, 30, 255),
             sky_bottom: ColorRgba::new(8, 10, 14, 255),
             ambient_sky: ColorRgba::new(190, 220, 235, 255),

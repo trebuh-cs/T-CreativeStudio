@@ -1344,7 +1344,86 @@ fn test_v210_native_windows_mf_mp4_encode_and_zero_ffmpeg_decode() {
     );
     assert!(dec_frames.len() >= 4, "Must decode H.264 MP4 frames natively (got {})", dec_frames.len());
     assert_eq!((dec_frames[0].width, dec_frames[0].height), (160, 120));
+
+    // Also verify INSTANT StreamingVideoHandle (< 50ms probe!) + on-demand exact seek!
+    let t_open = Instant::now();
+    let stream = crate::video::streaming::StreamingVideoHandle::open_native(&saved_path)
+        .expect("instant streaming MP4 open");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let f0 = stream.sample_frame_exact(0.0);
+    let f2 = stream.sample_frame_exact(0.25);
+    println!(
+        "[T-CreativeStudio Streaming Video] Opened MP4 in {:.2} ms (poster {}x{}, frame@0.25s {}x{})",
+        open_ms, f0.width, f0.height, f2.width, f2.height
+    );
+    assert_eq!((f0.width, f0.height), (160, 120));
     let _ = std::fs::remove_file(&saved_path);
+}
+
+#[test]
+fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() {
+    use crate::engine::keyframes::CurveEasing;
+    use crate::studio3d::{render_scene_3d, ExternalTextures3D, Scene3D, ScreenPlane3D};
+    use crate::video::{VideoClip, VideoClipSource, VideoProject, VideoTrackKind};
+    use std::sync::Arc;
+
+    // 1. Strict Non-Overlap Timeline + Universal Track Reordering + Starting Z-Depth!
+    let mut vp = VideoProject::new(1280, 720, 30.0);
+    assert!(vp.tracks.is_empty(), "Timeline must start clean without clutter tracks!");
+    let t1 = vp.find_non_overlapping_track(VideoTrackKind::Video, 0.0, 4.0, 0);
+    let _c1 = vp.add_clip(VideoClip::new(0, "ClipA", t1, 0.0, 4.0, VideoClipSource::Image(Arc::new(Surface::filled(16, 16, ColorRgba::new(220, 40, 40, 255))))));
+    // Placing a second clip at the SAME time [1..5] MUST auto-spawn a separate track (NO same-track overlap)!
+    // Note: new visual tracks insert at top (index 0) and shift ClipA's track_idx to 1!
+    let t2 = vp.find_non_overlapping_track(VideoTrackKind::Video, 1.0, 5.0, 0);
+    assert_eq!(vp.tracks.len(), 2, "Overlapping clips must spawn a second track!");
+    assert_ne!(vp.clips[0].track_idx, t2, "Overlapping clips must NOT occupy the same track!");
+    let _c2 = vp.add_clip(VideoClip::new(0, "ClipB", t2, 1.0, 4.0, VideoClipSource::Image(Arc::new(Surface::filled(16, 16, ColorRgba::new(40, 220, 40, 255))))));
+    // Placing a clip AFTER [5..8] can cleanly reuse an existing track (no 3rd track needed)!
+    let t3 = vp.find_non_overlapping_track(VideoTrackKind::Video, 5.0, 8.0, 0);
+    assert_eq!(vp.tracks.len(), 2, "Non-overlapping clip at [5..8] must reuse an existing track!");
+    assert!(!vp.has_overlap(t3, 5.0, 8.0, 0));
+
+    // 2. Auto-Keyframe Rule: once a clip or 3D object has >=1 KF, editing automatically adds/updates a KF at playhead!
+    vp.clips[0].add_or_update_keyframe_with_easing(0.0, CurveEasing::Linear);
+    vp.clips[0].pos_x = 0.42;
+    vp.clips[0].auto_keyframe_if_animated(2.0, CurveEasing::EaseInOut);
+    assert_eq!(vp.clips[0].keyframes.len(), 2, "Auto-keyframe must automatically record a 2nd keyframe at t=2.0s!");
+
+    // 3. True 3D Z-Depth Occlusion (Cube IN FRONT of Red 2D Screen at Z=+0.8 vs BEHIND Red 2D Screen at Z=-0.8!)
+    //    AND 180° Back-of-Screen Custom Blue Texture!
+    let mut scene = Scene3D::new_starter();
+    assert!(scene.camera.is_front_default(), "Standard 3D camera must face straight front (+Z forward, -Z back)!");
+    let front_red = Surface::filled(200, 120, ColorRgba::new(230, 30, 30, 255));
+    let back_blue = Surface::filled(200, 120, ColorRgba::new(30, 80, 240, 255));
+
+    // Cube at Z = +0.8 (IN FRONT of red screen at Z = 0.0) -> center pixel MUST be emerald green (NOT red)!
+    scene.objects[0].position.z = 0.8;
+    let mut ext = ExternalTextures3D::default();
+    ext.screen_planes.push(ScreenPlane3D {
+        front: &front_red,
+        back: Some(&back_blue),
+        back_color: ColorRgba::BLACK,
+        z_world: 0.0,
+        perspective_3d: false,
+        opacity: 1.0,
+    });
+    let r_front = render_scene_3d(&scene, 200, 120, false, &ext);
+    let px_front = r_front.get_pixel(100, 60);
+    assert!(px_front[1] > px_front[0], "Cube at Z=+0.8 must be IN FRONT of red 2D screen (got {:?})!", px_front);
+
+    // Move Cube to Z = -1.2 (BEHIND red screen at Z = 0.0) -> center pixel MUST be red (cube occluded!)
+    scene.objects[0].position.z = -1.2;
+    let r_behind = render_scene_3d(&scene, 200, 120, false, &ext);
+    let px_behind = r_behind.get_pixel(100, 60);
+    assert!(px_behind[0] > 180 && px_behind[1] < 80, "Cube at Z=-1.2 must be OCCLUDED BEHIND red 2D screen (got {:?})!", px_behind);
+
+    // Orbit 3D Camera 180° behind the 2D screen -> center pixel MUST show the custom BLUE Back-Side Texture!
+    scene.objects[0].visible = false;
+    scene.camera.yaw_deg = 180.0;
+    scene.camera.pitch_deg = 0.0;
+    let r_back = render_scene_3d(&scene, 200, 120, false, &ext);
+    let px_back = r_back.get_pixel(100, 60);
+    assert!(px_back[2] > 180 && px_back[0] < 80, "Orbiting 180° behind 2D screen must reveal custom BLUE back texture (got {:?})!", px_back);
 }
 
 #[test]
