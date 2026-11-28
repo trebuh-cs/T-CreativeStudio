@@ -188,6 +188,78 @@ fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (px - cx).hypot(py - cy)
 }
 
+/// Raycast a single double-sided 2D/Video/Image `ScreenPlane3D` transformed by `(pos_3d, rot_3d_deg, scale_3d)`.
+/// Returns `Some((hit_distance, [u, v]))` in `[0..1] x [0..1]` so you can BOTH click-to-select ANY 2D/Video plane
+/// in 3D space AND paint directly onto moved/rotated/zoomed 2D canvases pixel-accurately under your cursor!
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_plane_uv(
+    scene: &Scene3D,
+    nx: f32,
+    ny: f32,
+    aspect: f32,
+    pos_3d: Vec3,
+    rot_3d_deg: Vec3,
+    scale_3d: Vec3,
+    flat_locked: bool,
+) -> Option<(f32, [f32; 2])> {
+    if scene.camera.is_front_default() && flat_locked {
+        if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
+            return Some(((5.0 - pos_3d.z).max(0.05), [nx, ny]));
+        }
+        return None;
+    }
+
+    let (ray_o, ray_d) = scene.camera.screen_ray(nx, ny, aspect);
+    let base_dist = 5.0f32;
+    let screen_half_h = base_dist * (scene.camera.fov_deg.to_radians() * 0.5).tan();
+    let screen_half_w = screen_half_h * aspect;
+    let model = Mat4::trs(pos_3d, rot_3d_deg, scale_3d);
+
+    let verts = [
+        (model.transform_point(Vec3::new(-screen_half_w, screen_half_h, 0.0)), [0.0f32, 0.0]),
+        (model.transform_point(Vec3::new(screen_half_w, screen_half_h, 0.0)), [1.0, 0.0]),
+        (model.transform_point(Vec3::new(screen_half_w, -screen_half_h, 0.0)), [1.0, 1.0]),
+        (model.transform_point(Vec3::new(-screen_half_w, -screen_half_h, 0.0)), [0.0, 1.0]),
+    ];
+
+    let mut best: Option<(f32, [f32; 2])> = None;
+    for &[i0, i1, i2] in &[[0usize, 2, 1], [0, 3, 2]] {
+        let (v0, uv0) = verts[i0];
+        let (v1, uv1) = verts[i1];
+        let (v2, uv2) = verts[i2];
+        let e1 = v1.sub(v0);
+        let e2 = v2.sub(v0);
+        let h = ray_d.cross(e2);
+        let a = e1.dot(h);
+        if a.abs() < 1e-6 {
+            continue;
+        }
+        let f = 1.0 / a;
+        let s = ray_o.sub(v0);
+        let u = f * s.dot(h);
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = s.cross(e1);
+        let v = f * ray_d.dot(q);
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = f * e2.dot(q);
+        if t > 0.05 && best.map(|(bd, _)| t < bd).unwrap_or(true) {
+            let w = 1.0 - u - v;
+            best = Some((
+                t,
+                [
+                    uv0[0] * w + uv1[0] * u + uv2[0] * v,
+                    uv0[1] * w + uv1[1] * u + uv2[1] * v,
+                ],
+            ));
+        }
+    }
+    best
+}
+
 /// Cast a camera ray from normalized viewport coordinates `nx, ny in [0..1]` into the 3D scene!
 /// Respects active timeline Z-offsets (`active_obj_base_z`) so raycasts match rendered 3D objects 1:1!
 pub fn raycast_scene(scene: &Scene3D, nx: f32, ny: f32, aspect: f32) -> Option<RayHit3D> {

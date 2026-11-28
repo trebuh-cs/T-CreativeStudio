@@ -766,14 +766,33 @@ fn render_export_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
             });
 
             ui.separator();
+            let mut do_export_video = false;
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Export...").strong().color(TPX_EMERALD)).clicked() {
+                if ui.button(RichText::new("Export Image...").strong().color(TPX_EMERALD)).clicked() {
                     do_export = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Export Video (MP4 / AVI / GIF)...")
+                                .strong()
+                                .color(Color32::from_rgb(12, 20, 16)),
+                        )
+                        .fill(TPX_EMERALD),
+                    )
+                    .clicked()
+                {
+                    do_export_video = true;
                 }
                 if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
             });
+            if do_export_video {
+                app.export_dialog = None;
+                app.export_unified_video();
+                return;
+            }
         });
 
     if do_export {

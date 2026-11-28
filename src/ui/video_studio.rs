@@ -229,7 +229,7 @@ pub fn render_unified_timeline_dock(
         .resizable(true)
         .default_height(262.0)
         .min_height(185.0)
-        .max_height(480.0)
+        .max_height(680.0)
         .frame(
             egui::Frame::side_top_panel(ctx.style().as_ref())
                 .inner_margin(egui::Margin::symmetric(8, 5)),
@@ -705,15 +705,20 @@ pub fn render_unified_timeline_dock(
             ui.add_space(2.0);
 
             // 2. SPLIT BODY: Unified CapCut Multi-Track Timeline (Left) + Optional Inline Bezier Curve Drawer (Right)
+            // Capture the REAL remaining panel height BEFORE `horizontal_top` (which resets `available_height` to 18px)!
+            let body_avail_h = ui.available_height().max(115.0);
             let curve_w = if state.show_curve_drawer { 244.0 } else { 0.0 };
             let full_avail = ui.available_width();
             let tracks_panel_w = (full_avail - curve_w - if state.show_curve_drawer { 12.0 } else { 0.0 }).max(320.0);
 
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
-                    vec2(tracks_panel_w, ui.available_height().max(115.0)),
+                    vec2(tracks_panel_w, body_avail_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        let item_sy = ui.spacing().item_spacing.y;
+                        let overhead_h = 20.0 + if show_3d { 23.0 + item_sy } else { 0.0 } + 14.0 + item_sy * 2.0 + 4.0;
+                        let fixed_body_h = (body_avail_h - overhead_h).max(60.0);
                         let header_w = 192.0f32;
                         let vscroll_w = 11.0f32;
                         let track_h = 38.0f32;
@@ -856,7 +861,7 @@ pub fn render_unified_timeline_dock(
 
                         // ── UNIFIED CAPCUT TRACK STACK WITH DRAG-TO-TRACK + AUTO-CREATE + VERTICAL & HORIZONTAL SCROLLBARS! ──
                         let hscroll_h = 14.0f32;
-                        let body_h = (ui.available_height() - hscroll_h - 4.0).max(74.0);
+                        let body_h = fixed_body_h;
                         let (body_rect, _) = ui.allocate_exact_size(vec2(total_w, body_h), Sense::hover());
 
                         let tracks_clip_rect = Rect::from_min_size(
@@ -1559,7 +1564,7 @@ pub fn render_unified_timeline_dock(
                 if state.show_curve_drawer {
                     ui.separator();
                     ui.allocate_ui_with_layout(
-                        vec2(curve_w, ui.available_height().max(115.0)),
+                        vec2(curve_w, body_avail_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.label(RichText::new("Keyframe Motion Curve").strong().size(10.5).color(Color32::from_rgb(205, 130, 255)));

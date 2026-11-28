@@ -1139,6 +1139,7 @@ fn test_v100_video_editor_timeline_in_out_anim_detach_audio_and_avi_roundtrip() 
     let rctx = VideoRenderContext {
         documents: &docs,
         render_3d_frame: None,
+        exact_streaming: false,
     };
     let mut frames = Vec::new();
     for i in 0..8 {
@@ -1259,6 +1260,7 @@ fn test_v200_unified_3d_keyframes_video_on_cube_bezier_curves_and_unlimited_trac
     let rctx = VideoRenderContext {
         documents: &[],
         render_3d_frame: None,
+        exact_streaming: false,
     };
     let vid_surf = render_single_clip_surface(&vproj.clips[0], 0.6, 320, 180, &rctx);
     let mut vlayer = Layer::new_video_layer("Live Video", 320, 180, cid);
@@ -1477,6 +1479,30 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
     let px_center = r_moved.get_pixel(100, 60);
     assert_eq!(px_center[3], 255, "Moved 3D plane must render opaque 3D background so NO ghost immovable duplicate bleeds through!");
     assert!(px_center[0] < 60, "Center must be dark 3D studio sky, NOT the red plane that was moved away (got {:?})!", px_center);
+
+    // 6. v2.4.0 Regression Check:
+    //    (a) Scrolling 3D camera out (`distance = 10.0`) MUST make `is_front_default() == false` so 2D images zoom out WITH 3D objects!
+    //    (b) `raycast_plane_uv` MUST accurately hit a moved/tilted 2D canvas plane in 3D space for ray-mapped painting!
+    scene.camera.reset_front();
+    assert!(scene.camera.is_front_default());
+    scene.camera.distance = 10.0;
+    assert!(!scene.camera.is_front_default(), "Zooming 3D camera out must zoom 2D images AND 3D objects together!");
+    let r_zoomed = render_scene_3d(&scene, 200, 120, false, &ext);
+    let corner_px = r_zoomed.get_pixel(5, 5);
+    assert!(corner_px[0] < 60, "Zooming 3D camera out must shrink the red 2D screen away from corners (got {:?})!", corner_px);
+
+    let uv_hit = crate::studio3d::raycast_plane_uv(
+        &scene,
+        0.5,
+        0.5,
+        200.0 / 120.0,
+        crate::studio3d::Vec3::ZERO,
+        crate::studio3d::Vec3::new(0.0, 25.0, 0.0),
+        crate::studio3d::Vec3::ONE,
+        false,
+    );
+    let (_, uv) = uv_hit.expect("Ray through center must hit tilted 2D plane!");
+    assert!((uv[0] - 0.5).abs() < 0.03 && (uv[1] - 0.5).abs() < 0.03, "Center ray must hit center UV (0.5, 0.5), got {:?}!", uv);
 }
 
 #[test]

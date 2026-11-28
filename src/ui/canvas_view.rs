@@ -127,11 +127,43 @@ fn render_viewport(
     let center = view_rect.center() + vec2(pan[0], pan[1]);
     let canvas_rect = Rect::from_center_size(center, vec2(canvas_w, canvas_h));
 
+    // Precompute active 3D paint plane transform so 2D tools can ray-map strokes pixel-accurately onto moved/tilted/zoomed 3D planes!
+    let paint_plane_3d = if !app.edit_focus_3d {
+        app.active_paint_plane_3d_transform()
+    } else {
+        None
+    };
+    let aspect_2d = doc_w as f32 / doc_h.max(1) as f32;
+    let scene_3d_cam_snapshot = if paint_plane_3d.is_some() {
+        Some(app.scene_3d.camera.clone())
+    } else {
+        None
+    };
+
     let screen_to_canvas = |p: Pos2| -> [f32; 2] {
-        [
-            (p.x - canvas_rect.min.x) / zoom,
-            (p.y - canvas_rect.min.y) / zoom,
-        ]
+        let raw_x = (p.x - canvas_rect.min.x) / zoom;
+        let raw_y = (p.y - canvas_rect.min.y) / zoom;
+        if let (Some((pos3, rot3, scl3, flat_locked)), Some(cam)) = (&paint_plane_3d, &scene_3d_cam_snapshot) {
+            if !cam.is_front_default() || !flat_locked {
+                let nx = raw_x / doc_w.max(1) as f32;
+                let ny = raw_y / doc_h.max(1) as f32;
+                let mut tmp_scene = crate::studio3d::Scene3D::new_starter();
+                tmp_scene.camera = cam.clone();
+                if let Some((_, uv)) = crate::studio3d::raycast_plane_uv(
+                    &tmp_scene,
+                    nx,
+                    ny,
+                    aspect_2d,
+                    *pos3,
+                    *rot3,
+                    *scl3,
+                    *flat_locked,
+                ) {
+                    return [uv[0] * doc_w as f32, uv[1] * doc_h as f32];
+                }
+            }
+        }
+        [raw_x, raw_y]
     };
     let canvas_to_screen = |c: [f32; 2]| -> Pos2 {
         pos2(canvas_rect.min.x + c[0] * zoom, canvas_rect.min.y + c[1] * zoom)
@@ -366,12 +398,12 @@ fn render_viewport(
     }
 
     // Scroll-wheel:
-    // - When 3D is toggled ON (without Ctrl), scroll smoothly dollies the 3D Camera IN / OUT!
-    // - Otherwise (2D mode or Ctrl+Scroll), scroll zooms the 2D canvas anchored at cursor!
+    // - When 3D is toggled ON (and NOT in Flat 2D Edit mode, without Ctrl), scroll smoothly dollies the 3D Camera IN / OUT!
+    // - Otherwise (2D mode, Flat 2D Edit, or Ctrl+Scroll), scroll zooms the 2D canvas anchored at cursor!
     if response.hovered() {
         let (scroll, ctrl_held) = ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl || i.modifiers.command));
         if scroll.abs() > 0.1 {
-            if app.show_3d_overlay && !ctrl_held {
+            if app.show_3d_overlay && !app.flat_edit_2d && !ctrl_held {
                 let factor = (1.0 - scroll * 0.0024).clamp(0.72, 1.38);
                 app.scene_3d.camera.distance = (app.scene_3d.camera.distance * factor).clamp(0.6, 60.0);
                 app.scene_3d.camera_view_overridden = true;
@@ -403,6 +435,7 @@ fn render_viewport(
             let delta = response.drag_delta();
             if let Some(doc) = app.active_doc_mut() {
                 doc.viewport.target_pan = None;
+                doc.viewport.target_pan = None;
                 doc.viewport.pan[0] += delta.x;
                 doc.viewport.pan[1] += delta.y;
             }
@@ -429,6 +462,122 @@ fn render_viewport(
         &canvas_to_screen,
         zoom,
     );
+
+    // Zero-Friction Floating Canvas Mode Pill (Top-Center of Viewport whenever 3D or Flat 2D Edit is active!)
+    // Always shows in plain English whether your next click moves 3D gizmos OR paints on a 2D target, with 1-click switches!
+    if app.show_3d_overlay || app.flat_edit_2d {
+        let mode_pill_pos = pos2(view_rect.center().x, view_rect.min.y + 8.0);
+        egui::Area::new(egui::Id::new("tcs_canvas_mode_pill"))
+            .fixed_pos(mode_pill_pos)
+            .pivot(egui::Align2::CENTER_TOP)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(15, 20, 24, 232))
+                    .stroke(Stroke::new(
+                        1.2,
+                        if app.flat_edit_2d {
+                            TPX_MINT
+                        } else if app.edit_focus_3d {
+                            Color32::from_rgb(205, 130, 255)
+                        } else {
+                            TPX_EMERALD
+                        },
+                    ))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if app.flat_edit_2d {
+                                let tgt = app.active_paint_target_name();
+                                ui.label(
+                                    RichText::new(format!("Flat 2D Edit: {tgt}"))
+                                        .strong()
+                                        .size(10.5)
+                                        .color(TPX_MINT),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Back to 3D Space")
+                                                .strong()
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(12, 20, 16)),
+                                        )
+                                        .fill(Color32::from_rgb(205, 130, 255)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.flat_edit_2d = false;
+                                    app.edit_focus_3d = true;
+                                    app.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                                }
+                            } else if app.edit_focus_3d {
+                                let target_lbl = if let Some(cid) = app.active_3d_clip_id {
+                                    app.video_project
+                                        .clips
+                                        .iter()
+                                        .find(|c| c.id == cid)
+                                        .map(|c| c.name.clone())
+                                        .unwrap_or_else(|| "Plane".into())
+                                } else {
+                                    app.scene_3d
+                                        .selected_object()
+                                        .map(|o| o.name.clone())
+                                        .unwrap_or_else(|| "3D Scene".into())
+                                };
+                                ui.label(
+                                    RichText::new(format!("3D Gizmo: {target_lbl}"))
+                                        .strong()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(205, 130, 255)),
+                                );
+                                if ui
+                                    .small_button(RichText::new("Paint 2D (B)").color(TPX_EMERALD))
+                                    .on_hover_text("Paint directly onto the selected 2D Canvas / Image (auto ray-mapped in 3D!)")
+                                    .clicked()
+                                {
+                                    actions.push(AppAction::SelectTool(ToolId::Paintbrush));
+                                }
+                                if ui
+                                    .small_button(RichText::new("Edit Flat 2D").color(TPX_MINT))
+                                    .on_hover_text("Temporarily view 2D Canvas flat & 1:1 full-screen for detailed drawing/selections")
+                                    .clicked()
+                                {
+                                    app.flat_edit_2d = true;
+                                    app.edit_focus_3d = false;
+                                    app.focus_paintable_2d_target();
+                                    app.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                                }
+                            } else {
+                                let tgt = app.active_paint_target_name();
+                                ui.label(
+                                    RichText::new(format!("Drawing on: {tgt} (3D Ray-Mapped)"))
+                                        .strong()
+                                        .size(10.5)
+                                        .color(TPX_EMERALD),
+                                );
+                                if ui
+                                    .small_button(RichText::new("3D Gizmo").color(Color32::from_rgb(205, 130, 255)))
+                                    .on_hover_text("Switch back to 3D Move/Rotate/Scale Gizmos")
+                                    .clicked()
+                                {
+                                    app.edit_focus_3d = true;
+                                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                                }
+                                if ui
+                                    .small_button(RichText::new("Edit Flat 2D").color(TPX_MINT))
+                                    .on_hover_text("Temporarily view 2D Canvas flat & 1:1 full-screen")
+                                    .clicked()
+                                {
+                                    app.flat_edit_2d = true;
+                                    app.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                                }
+                            }
+                        });
+                    });
+            });
+    }
 
     // Animated Floating Toast Pill at bottom-center of canvas!
     draw_animated_toast(ctx, &painter, app, view_rect);
@@ -691,7 +840,7 @@ fn handle_tool_input(
     // LIVE DIRECT 3D INTERACTION ON THE UNIFIED CANVAS — ONLY when `edit_focus_3d` is active!
     // Supports moving/rotating/scaling BOTH 3D Objects AND ANY Timeline Clip (2D Image, Drawing, Video, Text) freely in 3D space!
     // Clicking ANY 2D paint tool switches `edit_focus_3d = false` so 2D painting NEVER accidentally touches 3D!
-    let is_3d_layer_active = app.show_3d_overlay && app.edit_focus_3d;
+    let is_3d_layer_active = app.show_3d_overlay && app.edit_focus_3d && !app.flat_edit_2d;
     if is_3d_layer_active {
         let (doc_w, doc_h) = app
             .active_doc()
@@ -768,18 +917,76 @@ fn handle_tool_input(
                 }) {
                     app.studio3d_ui.active_gizmo_handle = Some(handle);
                     app.studio3d_ui.gizmo_last_norm = Some((nx, ny));
-                } else if let Some(hit) = crate::studio3d::renderer::raycast_scene_with_z(
-                    &app.scene_3d,
-                    nx,
-                    ny,
-                    aspect,
-                    Some(&active_z_map),
-                ) {
-                    app.active_3d_clip_id = None;
-                    app.scene_3d.selected_obj_id = Some(hit.object_id);
-                    app.docked_inspector_focus_3d = true;
-                    app.studio3d_ui.active_gizmo_handle = None;
-                    app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                } else {
+                    // Raycast BOTH all 3D Objects AND all active 2D/Image/Video/Drawing planes in 3D space!
+                    // Select whichever one is CLOSEST to the camera under the cursor!
+                    let hit_obj = crate::studio3d::renderer::raycast_scene_with_z(
+                        &app.scene_3d,
+                        nx,
+                        ny,
+                        aspect,
+                        Some(&active_z_map),
+                    );
+                    let mut best_plane: Option<(u64, f32)> = None;
+                    for clip in &app.video_project.clips {
+                        if clip.is_audio_only() || clip.is_3d_object_ref().is_some() {
+                            continue;
+                        }
+                        let tr_vis = app.video_project.tracks.get(clip.track_idx).map(|t| t.visible).unwrap_or(true);
+                        if !tr_vis || ph < clip.start_secs - 1e-4 || ph >= clip.end_secs() + 1e-4 {
+                            continue;
+                        }
+                        let lt = (ph - clip.start_secs).max(0.0);
+                        let (p3, r3, s3) = clip.eval_transform_3d(lt);
+                        let zw = app.video_project.track_base_z(clip.track_idx) + clip.z_offset + p3[2];
+                        let pos = crate::studio3d::Vec3::new(p3[0], p3[1], zw);
+                        let rot = crate::studio3d::Vec3::new(r3[0], r3[1], r3[2]);
+                        let scl = crate::studio3d::Vec3::new(s3[0], s3[1], s3[2]);
+                        let flat_locked = !clip.perspective_3d
+                            && pos.x.abs() < 1e-4
+                            && pos.y.abs() < 1e-4
+                            && rot.x.abs() < 1e-3
+                            && rot.y.abs() < 1e-3
+                            && rot.z.abs() < 1e-3
+                            && (scl.x - 1.0).abs() < 1e-4
+                            && (scl.y - 1.0).abs() < 1e-4;
+                        if let Some((dist, _uv)) = crate::studio3d::raycast_plane_uv(
+                            &app.scene_3d,
+                            nx,
+                            ny,
+                            aspect,
+                            pos,
+                            rot,
+                            scl,
+                            flat_locked,
+                        ) {
+                            if best_plane.map(|(_, bd)| dist < bd).unwrap_or(true) {
+                                best_plane = Some((clip.id, dist));
+                            }
+                        }
+                    }
+
+                    let pick_plane = match (hit_obj, best_plane) {
+                        (Some(ho), Some((cid, pd))) => {
+                            if pd + 0.02 < ho.distance { Some(cid) } else { None }
+                        }
+                        (None, Some((cid, _))) => Some(cid),
+                        _ => None,
+                    };
+
+                    if let Some(cid) = pick_plane {
+                        app.active_3d_clip_id = Some(cid);
+                        app.video_project.selected_clip_id = Some(cid);
+                        app.docked_inspector_focus_3d = false;
+                        app.studio3d_ui.active_gizmo_handle = None;
+                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    } else if let Some(hit) = hit_obj {
+                        app.active_3d_clip_id = None;
+                        app.scene_3d.selected_obj_id = Some(hit.object_id);
+                        app.docked_inspector_focus_3d = true;
+                        app.studio3d_ui.active_gizmo_handle = None;
+                        app.scene_3d.revision = app.scene_3d.revision.wrapping_add(1);
+                    }
                 }
             }
         } else if resp.dragged() {

@@ -134,6 +134,7 @@ pub enum AppAction {
     OpenSpriteSheetDialog,
     ExportAnimationGif,
     ExportAnimationPngSeq,
+    ExportUnifiedVideo,
     QuickAutoLevel,
     QuickBlackAndWhite,
     QuickInvertColors,
@@ -166,6 +167,11 @@ pub struct PaintItApp {
     /// When `Some(cid)` while 3D is ON, the on-canvas Blender Move+Rotate+Scale gizmo moves/rotates/scales
     /// that 2D Image / Drawing / Video / Text timeline clip freely in 3D world space!
     pub active_3d_clip_id: Option<u64>,
+    /// When `true`, temporarily shows the active 2D Canvas / Image flat & 1:1 full-screen for detailed 2D editing,
+    /// then snaps right back into full 3D space when turned off!
+    pub flat_edit_2d: bool,
+    /// True while exporting final MP4/AVI/GIF frames (forces exact synchronous streaming video decode!).
+    pub exporting_exact_video: bool,
     /// True while dragging a 3D gizmo or orbiting camera (enables fast 0.68x adaptive 3D preview, snapping to 100% on release!)
     pub is_3d_interacting: bool,
     /// Active transparent 2D Drawing Overlay clip ID being painted on top of video!
@@ -320,6 +326,8 @@ impl PaintItApp {
             docked_inspector_focus_3d: true,
             edit_focus_3d: false,
             active_3d_clip_id: None,
+            flat_edit_2d: false,
+            exporting_exact_video: false,
             is_3d_interacting: false,
             active_drawing_clip_id: None,
             show_command_palette: false,
@@ -2287,6 +2295,10 @@ impl PaintItApp {
                         self.set_toast(m);
                     }
                 }
+                AppAction::ExportUnifiedVideo => {
+                    self.commit_interactive();
+                    self.export_unified_video();
+                }
                 AppAction::QuickAutoLevel => self.apply_instant_adjustment("Auto-Level", adjustments::auto_level),
                 AppAction::QuickBlackAndWhite => {
                     self.apply_instant_adjustment("Black and White", adjustments::black_and_white)
@@ -2344,10 +2356,9 @@ impl PaintItApp {
                     }
                 }
                 AppAction::SelectTool(tool) => {
-                    // Clicking ANY 2D paint/drawing/selection tool strictly switches focus BACK to 2D Canvas
-                    // so NOTHING you do touches any 3D object or 3D camera!
+                    // Clicking ANY 2D paint/drawing/selection tool switches cleanly to 2D editing on the
+                    // active target (2D Canvas, selected Image clip, or selected Drawing Overlay) — ZERO surprise layers!
                     self.edit_focus_3d = false;
-                    self.active_3d_clip_id = None;
                     let is_draw_tool = matches!(
                         tool,
                         ToolId::Paintbrush
@@ -2363,13 +2374,7 @@ impl PaintItApp {
                             | ToolId::Gradient
                     );
                     if is_draw_tool {
-                        let on_non_paintable = self
-                            .active_doc()
-                            .map(|d| d.active_layer_ref().is_video() || d.active_layer_ref().is_scene3d())
-                            .unwrap_or(false);
-                        if on_non_paintable {
-                            self.create_drawing_overlay_at_playhead();
-                        }
+                        self.focus_paintable_2d_target();
                     }
                     if tool != self.active_tool {
                         self.commit_interactive();
@@ -2386,14 +2391,7 @@ impl PaintItApp {
                 }
                 AppAction::SelectBrushPreset(preset) => {
                     self.edit_focus_3d = false;
-                    self.active_3d_clip_id = None;
-                    let on_non_paintable = self
-                        .active_doc()
-                        .map(|d| d.active_layer_ref().is_video() || d.active_layer_ref().is_scene3d())
-                        .unwrap_or(false);
-                    if on_non_paintable {
-                        self.create_drawing_overlay_at_playhead();
-                    }
+                    self.focus_paintable_2d_target();
                     if preset.is_eraser() {
                         self.tool_settings.eraser_preset = preset;
                         self.active_tool = ToolId::Eraser;
@@ -2852,14 +2850,153 @@ impl PaintItApp {
         updated
     }
 
+    /// Zero-friction smart router: picks the exact paintable 2D layer for whatever timeline item is currently selected!
+    /// - `DrawingOverlay` -> edits that `Draw #<cid>` clip directly
+    /// - Imported `Image` clip -> edits that image directly (via synced backing `Draw #<cid>` layer!)
+    /// - `Video` clip -> creates/focuses a 1-frame transparent `DrawingOverlay` on top of the video
+    /// - `2D Canvas` / `AnimFrame` / `3D Object` / none -> selects your real paintable 2D layer (`Background` / raster layer) with ZERO surprise junk layers!
+    pub fn focus_paintable_2d_target(&mut self) {
+        let sel_cid = self.active_3d_clip_id.or(self.video_project.selected_clip_id);
+        let clip_info = sel_cid.and_then(|cid| {
+            self.video_project.clips.iter().find(|c| c.id == cid).map(|c| {
+                let kind = match &c.source {
+                    VideoClipSource::DrawingOverlay(_) => 1u8,
+                    VideoClipSource::Image(s) => {
+                        let _ = s;
+                        2u8
+                    }
+                    VideoClipSource::StreamingVideo(_) | VideoClipSource::FrameSequence { .. } => 3u8,
+                    VideoClipSource::AnimFrame { .. } => 4u8,
+                    _ => 0u8,
+                };
+                (cid, kind)
+            })
+        });
+
+        match clip_info {
+            Some((cid, 1)) => {
+                // DrawingOverlay clip -> focus its `Draw #<cid>` layer
+                self.active_drawing_clip_id = Some(cid);
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    if let Some(idx) = doc.layers.iter().position(|l| l.name == format!("Draw #{cid}")) {
+                        doc.active_layer = idx;
+                        return;
+                    }
+                }
+            }
+            Some((cid, 2)) => {
+                // Imported Image clip -> ensure a synced backing `Draw #<cid>` layer containing the image's exact pixels!
+                let img_surf = self.video_project.clips.iter().find(|c| c.id == cid).and_then(|c| {
+                    if let VideoClipSource::Image(s) = &c.source {
+                        Some((**s).clone())
+                    } else {
+                        None
+                    }
+                });
+                self.active_drawing_clip_id = Some(cid);
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    if let Some(idx) = doc.layers.iter().position(|l| l.name == format!("Draw #{cid}")) {
+                        doc.active_layer = idx;
+                        return;
+                    }
+                    if let Some(surf) = img_surf {
+                        let resized = if surf.width != doc.width || surf.height != doc.height {
+                            surf.resize(doc.width, doc.height, crate::engine::ResampleMethod::Bilinear)
+                        } else {
+                            surf
+                        };
+                        let mut layer = Layer::from_surface(format!("Draw #{cid}"), resized);
+                        layer.visible = false; // Rendered inside 3D Scene / Video clip (never double-composited!)
+                        doc.layers.push(layer);
+                        doc.active_layer = doc.layers.len() - 1;
+                        return;
+                    }
+                }
+            }
+            Some((_, 3)) => {
+                // Immutable Video clip -> create/focus a 1-frame transparent Drawing Overlay on top!
+                self.create_drawing_overlay_at_playhead();
+                return;
+            }
+            _ => {
+                // `2D Canvas` (`AnimFrame`), `3D Object`, or nothing selected -> switch straight to your real 2D raster layer!
+                self.active_drawing_clip_id = None;
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    if let Some(idx) = doc.layers.iter().rposition(|l| {
+                        !l.is_scene3d() && !l.is_video() && !l.name.starts_with("Draw #")
+                    }) {
+                        doc.active_layer = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Plain-English label for what the user is currently transforming or painting on (shown in the top Canvas Mode Pill!).
+    pub fn active_paint_target_name(&self) -> String {
+        if let Some(cid) = self.active_drawing_clip_id {
+            if let Some(c) = self.video_project.clips.iter().find(|c| c.id == cid) {
+                return c.name.clone();
+            }
+        }
+        if let Some(doc) = self.active_doc() {
+            let l = doc.active_layer_ref();
+            if !l.is_scene3d() && !l.is_video() {
+                return l.name.clone();
+            }
+        }
+        "2D Canvas".into()
+    }
+
+    /// Returns the 3D world transform `(pos_3d, rot_3d_deg, scale_3d, flat_locked)` of the currently targeted 2D/Image/Drawing plane
+    /// so 2D tools can ray-map strokes pixel-accurately onto moved/tilted/zoomed 3D planes!
+    pub fn active_paint_plane_3d_transform(
+        &self,
+    ) -> Option<(crate::studio3d::Vec3, crate::studio3d::Vec3, crate::studio3d::Vec3, bool)> {
+        if self.flat_edit_2d {
+            return None;
+        }
+        let doc = self.active_doc()?;
+        let has_vis_3d = doc.layers.iter().any(|l| l.is_scene3d() && l.visible);
+        if !has_vis_3d || !self.scene_3d.show_2d_screen_in_3d {
+            return None;
+        }
+        let ph = self.video_project.playhead_secs;
+        let clip = if let Some(cid) = self.active_drawing_clip_id {
+            self.video_project.clips.iter().find(|c| c.id == cid)
+        } else {
+            // Find the active `AnimFrame` (`2D Canvas`) clip for this document
+            self.video_project.clips.iter().find(|c| {
+                matches!(c.source, VideoClipSource::AnimFrame { doc_id, .. } if doc_id == doc.id)
+                    && ph >= c.start_secs - 1e-4
+                    && ph < c.end_secs() + 1e-4
+            })
+        }?;
+        let local_t = (ph - clip.start_secs).max(0.0);
+        let (p3, r3, s3) = clip.eval_transform_3d(local_t);
+        let z_w = self.video_project.track_base_z(clip.track_idx) + clip.z_offset + p3[2];
+        let pos = crate::studio3d::Vec3::new(p3[0], p3[1], z_w);
+        let rot = crate::studio3d::Vec3::new(r3[0], r3[1], r3[2]);
+        let scl = crate::studio3d::Vec3::new(s3[0], s3[1], s3[2]);
+        let flat_locked = !clip.perspective_3d
+            && pos.x.abs() < 1e-4
+            && pos.y.abs() < 1e-4
+            && rot.x.abs() < 1e-3
+            && rot.y.abs() < 1e-3
+            && rot.z.abs() < 1e-3
+            && (scl.x - 1.0).abs() < 1e-4
+            && (scl.y - 1.0).abs() < 1e-4;
+        Some((pos, rot, scl, flat_locked))
+    }
+
     /// Synchronize ALL dynamic Unified layers (`Video`, `DrawingOverlay`, and **Unified Z-Buffered 3D World Space**)!
     /// - 2D canvas & video planes sit in 3D world space at their track-ordered Z depths (`+Z` front, `-Z` back)!
-    /// - When camera is straight-on (`yaw=0, pitch=0`) and `!perspective_3d`: zero perspective distortion, AND 3D cubes
+    /// - When camera is straight-on (`yaw=0, pitch=0, dist=5.0`) and `!perspective_3d`: zero perspective distortion, AND 3D cubes
     ///   smoothly pass IN FRONT OF, THROUGH, and BEHIND videos/images in real time!
-    /// - When camera orbits in 3D space: the 2D screen becomes a real **double-sided 3D plane** with customizable Back-Side Texture!
+    /// - When camera orbits/zooms or planes move in 3D: renders true double-sided 3D planes with customizable Back-Side Texture!
     /// - Cached cleanly -> **0.0 ms idle overhead**!
     pub fn sync_unified_dynamic_layers(&mut self) {
-        // First sync any freshly painted strokes from active `Draw #<cid>` layer into its `DrawingOverlay` clip!
+        // First sync any freshly painted strokes from active `Draw #<cid>` layer back into its `DrawingOverlay` OR `Image` clip!
         if let Some(cid) = self.active_drawing_clip_id {
             let painted_surf = self.active_doc().and_then(|d| {
                 d.layers
@@ -2869,8 +3006,14 @@ impl PaintItApp {
             });
             if let Some((_rev, surf)) = painted_surf {
                 if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
-                    if matches!(c.source, VideoClipSource::DrawingOverlay(_)) {
-                        c.source = VideoClipSource::DrawingOverlay(Arc::new(surf));
+                    match c.source {
+                        VideoClipSource::DrawingOverlay(_) => {
+                            c.source = VideoClipSource::DrawingOverlay(Arc::new(surf));
+                        }
+                        VideoClipSource::Image(_) => {
+                            c.source = VideoClipSource::Image(Arc::new(surf));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2882,15 +3025,17 @@ impl PaintItApp {
         let active_doc_id = doc.id;
         let has_video_layers = doc.layers.iter().any(|l| l.is_video());
         let has_3d_layers = doc.layers.iter().any(|l| l.is_scene3d());
-        let has_visible_3d = doc.layers.iter().any(|l| l.is_scene3d() && l.visible);
+        let has_visible_3d = !self.flat_edit_2d && doc.layers.iter().any(|l| l.is_scene3d() && l.visible);
         let scene3d_owns_unified = has_visible_3d && self.scene_3d.show_2d_screen_in_3d;
-        let has_draw_clips = self.video_project.clips.iter().any(|c| c.is_drawing_overlay());
+        let has_draw_clips = self.video_project.clips.iter().any(|c| {
+            c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_))
+        });
         if !has_video_layers && !has_3d_layers && !has_draw_clips {
             return;
         }
         let doc_w = doc.width;
         let doc_h = doc.height;
-        let show_gizmos_now = self.show_3d_overlay && self.edit_focus_3d;
+        let show_gizmos_now = self.show_3d_overlay && self.edit_focus_3d && !self.flat_edit_2d;
 
         let ph = self.video_project.playhead_secs;
         let quantized_ms = (ph * 1000.0).round() as u64;
@@ -2900,7 +3045,10 @@ impl PaintItApp {
             .filter(|l| !l.is_scene3d() && !l.is_video())
             .fold(0u64, |acc, l| acc.wrapping_add(l.revision).wrapping_add(if l.visible { 1 } else { 0 }));
         let sync_key = (
-            self.video_project.revision.wrapping_add(doc_2d_rev),
+            self.video_project
+                .revision
+                .wrapping_add(doc_2d_rev)
+                .wrapping_add(if self.flat_edit_2d { 99991 } else { 0 }),
             quantized_ms,
             self.scene_3d.revision,
             self.show_3d_overlay,
@@ -2911,8 +3059,26 @@ impl PaintItApp {
         }
         self.last_unified_sync_key = sync_key;
 
+        // If `flat_edit_2d` is active, temporarily clear `LayerKind::Scene3D` surface so the user edits 2D flat & crisp 1:1!
+        if self.flat_edit_2d {
+            if let Some(doc_mut) = self.documents.get_mut(self.active_doc_idx) {
+                for l in &mut doc_mut.layers {
+                    if l.is_scene3d() {
+                        l.surface = Surface::new(doc_w, doc_h);
+                    }
+                    if let Some(cid) = self.active_drawing_clip_id {
+                        if l.name == format!("Draw #{cid}") {
+                            l.visible = true;
+                        }
+                    }
+                }
+                doc_mut.mark_dirty_all();
+            }
+            return;
+        }
+
         // 0. Show/Hide transparent `Draw #<cid>` layers:
-        //    - When `scene3d_owns_unified` is true, `3D Scene` ALREADY renders every `DrawingOverlay` in true 3D Z-space,
+        //    - When `scene3d_owns_unified` is true, `3D Scene` ALREADY renders every `DrawingOverlay` & `Image` in true 3D Z-space,
         //      so keep the raw `Draw #<cid>` layer hidden during 2D compositing (prevents ghost double-draw!).
         //    - In pure 2D mode, show `Draw #<cid>` strictly while playhead is inside its timeline stretch!
         if has_draw_clips {
@@ -2920,7 +3086,7 @@ impl PaintItApp {
                 .video_project
                 .clips
                 .iter()
-                .filter(|c| c.is_drawing_overlay())
+                .filter(|c| c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_)))
                 .map(|c| {
                     let track_vis = self.video_project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(true);
                     let active = !scene3d_owns_unified
@@ -2958,6 +3124,7 @@ impl PaintItApp {
             let rctx = VideoRenderContext {
                 documents: &self.documents,
                 render_3d_frame: None,
+                exact_streaming: self.exporting_exact_video,
             };
             for clip in &self.video_project.clips {
                 if clip.is_audio_only() || clip.is_3d_object_ref().is_some() {
@@ -3013,6 +3180,7 @@ impl PaintItApp {
                 let rctx = VideoRenderContext {
                     documents: &self.documents,
                     render_3d_frame: None,
+                    exact_streaming: self.exporting_exact_video,
                 };
                 // Sample live textures for 3D Objects
                 for obj in &self.scene_3d.objects {
@@ -3358,44 +3526,68 @@ impl PaintItApp {
     }
 
     /// Export the FULL unified creative canvas (2D Painting + 2D Animation + Video Layers + Live 3D Scene + Audio Mixdown)!
+    /// Defaults to **Native Windows H.264 MP4 + AAC Audio (ZERO FFmpeg needed!)**, plus AVI and Animated GIF!
     pub fn export_unified_video(&mut self) {
+        let stem = self
+            .active_doc()
+            .map(|d| d.title.split('.').next().unwrap_or("T-CreativeStudio").to_string())
+            .unwrap_or_else(|| "T-CreativeStudio".into());
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name("T-CreativeStudio_Unified.avi")
-            .add_filter("Video AVI (Pure Rust + Audio)", &["avi"])
-            .add_filter("Video MP4 (H.264 via FFmpeg)", &["mp4"])
+            .set_title("T-CreativeStudio — Export Unified Video (Native MP4 / AVI / GIF)")
+            .set_file_name(format!("{stem}_Video.mp4"))
+            .add_filter("MP4 Video (Native H.264 + Audio — No FFmpeg!)", &["mp4"])
+            .add_filter("AVI Video (Pure Rust MJPEG + Audio)", &["avi"])
             .add_filter("Animated GIF", &["gif"])
             .save_file()
         else {
             return;
         };
-        let dur = self.video_project.total_duration_secs().max(2.0);
+
+        let anim_dur = self
+            .active_doc()
+            .map(|d| d.animation.frames.len() as f64 / d.animation.fps.max(1.0) as f64)
+            .unwrap_or(0.0);
+        let dur = self.video_project.total_duration_secs().max(anim_dur).max(2.0);
         let fps = self.video_project.fps.clamp(12.0, 30.0);
         let total_frames = ((dur * fps as f64).ceil() as usize).clamp(1, 3600);
+
         let saved_ph = self.video_project.playhead_secs;
         let saved_3d_ov = self.show_3d_overlay;
-        // Hide interactive 3D gizmos during final render!
+        let saved_flat = self.flat_edit_2d;
+        let saved_playing = self.video_project.playing;
+        let saved_cam = self.scene_3d.camera.clone();
+        let saved_cam_ov = self.scene_3d.camera_view_overridden;
+
+        // Clean final render state: hide interactive gizmos, exit flat 2D edit, use actual keyframed camera & exact streaming frames!
+        self.video_project.playing = false;
+        self.audio_engine.stop();
         self.show_3d_overlay = false;
+        self.flat_edit_2d = false;
+        self.is_3d_interacting = false;
+        self.exporting_exact_video = true;
+        self.scene_3d.reset_view_to_actual_camera(0.0);
 
         let mut frames = Vec::with_capacity(total_frames);
         for f in 0..total_frames {
             let t = f as f64 / fps as f64;
             self.video_project.playhead_secs = t;
+            self.sync_active_anim_frame_from_playhead(t);
             self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
             self.sync_unified_dynamic_layers();
             if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                if doc.animation.frames.len() > 1 {
-                    let af = ((t * doc.animation.fps.max(1.0) as f64).floor() as usize)
-                        % doc.animation.frames.len();
-                    doc.switch_frame(af);
-                }
                 doc.update_composite();
                 frames.push(doc.composite.clone());
             }
         }
 
-        // Restore editor state
+        // Restore exact editor state
+        self.exporting_exact_video = false;
         self.show_3d_overlay = saved_3d_ov;
+        self.flat_edit_2d = saved_flat;
+        self.video_project.playing = saved_playing;
         self.video_project.playhead_secs = saved_ph;
+        self.scene_3d.camera = saved_cam;
+        self.scene_3d.camera_view_overridden = saved_cam_ov;
         self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
         self.sync_unified_dynamic_layers();
 
@@ -3406,7 +3598,7 @@ impl PaintItApp {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
-            .unwrap_or("avi")
+            .unwrap_or("mp4")
             .to_ascii_lowercase();
         let mix = self.video_project.mixdown_audio(0.0, dur, 44100);
         let res: Result<usize, String> = match ext.as_str() {
@@ -3417,7 +3609,8 @@ impl PaintItApp {
         };
         match res {
             Ok(bytes) => self.set_toast(format!(
-                "Exported Unified Video ({} frames, {:.2} MB)!",
+                "Exported {} ({} frames, {:.2} MB)!",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
                 frames.len(),
                 bytes as f64 / (1024.0 * 1024.0)
             )),

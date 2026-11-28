@@ -9,7 +9,7 @@ use crate::engine::{keyframes::CurveEasing, ColorRgba, Surface};
 
 pub use mesh::{Mesh3D, Modifier3D, Primitive3D, Vec3};
 pub use renderer::{
-    pick_gizmo_handle_at, project_axis_screen_dir, project_world_to_norm,
+    pick_gizmo_handle_at, project_axis_screen_dir, project_world_to_norm, raycast_plane_uv,
     raycast_scene, render_scene_3d, GizmoHandle,
 };
 
@@ -357,6 +357,8 @@ impl Camera3D {
             && self.pitch_deg.abs() < 0.05
             && self.target.x.abs() < 1e-3
             && self.target.y.abs() < 1e-3
+            && self.target.z.abs() < 1e-3
+            && (self.distance - 5.0).abs() < 0.02
             && !self.orthographic
     }
 

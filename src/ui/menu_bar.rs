@@ -76,8 +76,15 @@ fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppActio
                 actions.push(AppAction::SaveAs);
                 ui.close_menu();
             }
-            if ui.button("Smart Export (Live Size Preview)...").clicked() {
+            if ui.button("Smart Export Image (PNG / JPG / WebP / SVG)...").clicked() {
                 actions.push(AppAction::OpenExportDialog);
+                ui.close_menu();
+            }
+            if ui
+                .button(RichText::new("Export Video (MP4 / AVI / GIF)...").strong().color(TPX_EMERALD))
+                .clicked()
+            {
+                actions.push(AppAction::ExportUnifiedVideo);
                 ui.close_menu();
             }
             if ui.button("Export SVG Vector Logo (.svg)...").clicked() {
@@ -988,8 +995,18 @@ fn render_document_strip(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<Ap
         if ui.button("Save").on_hover_text("Save Image (Ctrl+S)").clicked() {
             actions.push(AppAction::Save);
         }
-        if ui.button("Export").on_hover_text("Smart Export with Live File-Size Preview").clicked() {
+        if ui.button("Export").on_hover_text("Smart Export Image (PNG / JPG / WebP / SVG)").clicked() {
             actions.push(AppAction::OpenExportDialog);
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Export Video").strong().color(Color32::from_rgb(12, 20, 16)))
+                    .fill(TPX_EMERALD),
+            )
+            .on_hover_text("Export Unified Video (Native H.264 MP4 + Audio, AVI, or GIF — ZERO FFmpeg needed!)")
+            .clicked()
+        {
+            actions.push(AppAction::ExportUnifiedVideo);
         }
         ui.separator();
         let can_undo = app.active_doc().map(|d| d.history.can_undo()).unwrap_or(false);

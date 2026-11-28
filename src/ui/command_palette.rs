@@ -60,6 +60,7 @@ const ENTRIES: &[PaletteEntry] = &[
     PaletteEntry { title: "Effect: Oil Paint Stylize", category: "Effects", shortcut: "", run: |_, act| act.push(AppAction::OpenEffect(EffectConfig::OilPainting { brush_size: 4, coarseness: 20 })) },
     PaletteEntry { title: "Quick Remove Background (Auto Transparency)", category: "Image", shortcut: "", run: |_, act| act.push(AppAction::QuickRemoveBackground) },
     PaletteEntry { title: "New Image Document...", category: "File", shortcut: "Ctrl+N", run: |_, act| act.push(AppAction::OpenNewDialog) },
+    PaletteEntry { title: "Export Unified Video (Native H.264 MP4 + Audio / AVI / GIF)...", category: "Export", shortcut: "", run: |_, act| act.push(AppAction::ExportUnifiedVideo) },
     PaletteEntry { title: "Smart Export (PNG / JPG / WebP / SVG / TCS)...", category: "Export", shortcut: "", run: |_, act| act.push(AppAction::OpenExportDialog) },
     PaletteEntry { title: "Open Timelapse Player & GIF Export...", category: "Animation", shortcut: "", run: |_, act| act.push(AppAction::OpenTimelapseDialog) },
 ];

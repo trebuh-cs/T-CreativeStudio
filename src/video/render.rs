@@ -14,6 +14,8 @@ use super::{
 pub struct VideoRenderContext<'a> {
     pub documents: &'a [Document],
     pub render_3d_frame: Option<&'a dyn Fn(u32, u32, f64) -> Surface>,
+    /// When `true` (used during final MP4/AVI/GIF export), streaming videos decode exact frames synchronously!
+    pub exact_streaming: bool,
 }
 
 /// Render a single timeline clip at `time_secs` onto a transparent `(out_w x out_h)` layer surface!
@@ -301,7 +303,13 @@ fn sample_clip_source(
                 None
             }
         }
-        VideoClipSource::StreamingVideo(handle) => Some((*handle.sample_frame_fast(src_t)).clone()),
+        VideoClipSource::StreamingVideo(handle) => {
+            if ctx.exact_streaming {
+                Some((*handle.sample_frame_exact(src_t)).clone())
+            } else {
+                Some((*handle.sample_frame_fast(src_t)).clone())
+            }
+        }
         VideoClipSource::FrameSequence { frames, source_fps } => {
             if frames.is_empty() {
                 return None;
