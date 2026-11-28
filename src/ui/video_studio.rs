@@ -93,6 +93,8 @@ pub struct VideoStudioUiState {
     pub show_curve_drawer: bool,
     pub last_tick_time: f64,
     pub default_kf_easing: CurveEasing,
+    /// Explicit user-controlled height of the bottom Unified Timeline dock (prevents egui's auto-shrink feedback loop!).
+    pub panel_height: f32,
     /// Vertical scroll offset (px) for the track stack (controlled via Vertical Scrollbar or Shift+Wheel).
     pub track_scroll_y: f32,
     pub dragging_h_scroll: Option<(f32, f64)>, // (start_mouse_x, start_scroll_secs)
@@ -122,6 +124,7 @@ impl Default for VideoStudioUiState {
             show_curve_drawer: false,
             last_tick_time: 0.0,
             default_kf_easing: CurveEasing::EaseInOut,
+            panel_height: 268.0,
             track_scroll_y: 0.0,
             dragging_h_scroll: None,
             dragging_v_scroll: None,
@@ -225,16 +228,44 @@ pub fn render_unified_timeline_dock(
         }
     }
 
+    let max_panel_h = (ctx.screen_rect().height() * 0.68).clamp(240.0, 680.0);
+    state.panel_height = state.panel_height.clamp(175.0, max_panel_h);
+
     let dock_resp = egui::TopBottomPanel::bottom("tcs_unified_video_timeline")
-        .resizable(true)
-        .default_height(262.0)
-        .min_height(185.0)
-        .max_height(680.0)
+        .resizable(false)
+        .exact_height(state.panel_height)
         .frame(
             egui::Frame::side_top_panel(ctx.style().as_ref())
-                .inner_margin(egui::Margin::symmetric(8, 5)),
+                .inner_margin(egui::Margin {
+                    left: 8,
+                    right: 8,
+                    top: 2,
+                    bottom: 5,
+                }),
         )
         .show(ctx, |ui| {
+            // 0. ROCK-SOLID CUSTOM TOP RESIZE GRIP BAR (100% drift-free — NEVER shrinks on mouse move!)
+            let (grip_rect, grip_resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::drag());
+            if grip_resp.hovered() || grip_resp.dragged() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if grip_resp.dragged() {
+                let dy = grip_resp.drag_delta().y;
+                if dy.abs() > 0.01 {
+                    state.panel_height = (state.panel_height - dy).clamp(175.0, max_panel_h);
+                }
+            }
+            let grip_col = if grip_resp.dragged() {
+                TPX_EMERALD
+            } else if grip_resp.hovered() {
+                TPX_MINT
+            } else {
+                Color32::from_rgb(56, 68, 66)
+            };
+            let pill = Rect::from_center_size(grip_rect.center(), vec2(44.0, 2.5));
+            ui.painter().rect_filled(pill, 2.0, grip_col);
+
             // 1. MASTER UNIFIED TRANSPORT + MEDIA + ANIMATION + TRACKS + CURVES BAR
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
