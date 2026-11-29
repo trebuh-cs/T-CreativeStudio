@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use egui::{
-    pos2, vec2, Color32, ComboBox, Context, CornerRadius, DragValue, Key, Rect, RichText,
+    pos2, vec2, Color32, ComboBox, Context, CornerRadius, DragValue, Rect, RichText,
     ScrollArea, Sense, Stroke, Window,
 };
 
@@ -282,6 +282,7 @@ pub fn render_unified_timeline_dock(
                     project.playhead_secs = 0.0;
                     project.playing = false;
                     audio_engine.stop();
+                    scene_3d.camera_view_overridden = false;
                     project.revision = project.revision.wrapping_add(1);
                     if show_anim_lane {
                         anim_actions.push(TimelineAction::SwitchFrame(0));
@@ -293,6 +294,9 @@ pub fn render_unified_timeline_dock(
                     } else {
                         project.fps as f64
                     };
+                    project.playing = false;
+                    audio_engine.stop();
+                    scene_3d.camera_view_overridden = false;
                     project.playhead_secs = (project.playhead_secs - 1.0 / step_fps).max(0.0);
                     project.revision = project.revision.wrapping_add(1);
                 }
@@ -336,6 +340,9 @@ pub fn render_unified_timeline_dock(
                     } else {
                         project.fps as f64
                     };
+                    project.playing = false;
+                    audio_engine.stop();
+                    scene_3d.camera_view_overridden = false;
                     project.playhead_secs += 1.0 / step_fps;
                     project.revision = project.revision.wrapping_add(1);
                 }
@@ -851,10 +858,18 @@ pub fn render_unified_timeline_dock(
                             }
                             if lresp.drag_started() || lresp.clicked() {
                                 if let Some(pos) = lresp.interact_pointer_pos() {
-                                    let hit = scene_3d.camera.keyframes.iter().enumerate().find_map(|(ki, k)| {
-                                        let kx = lane_rect.min.x + ((k.time_secs - scroll) * pps) as f32;
-                                        ((pos.x - kx).abs() <= 9.0).then_some(ki)
-                                    });
+                                    let hit = scene_3d
+                                        .camera
+                                        .keyframes
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(ki, k)| {
+                                            let kx = lane_rect.min.x + ((k.time_secs - scroll) * pps) as f32;
+                                            let d = (pos.x - kx).abs();
+                                            (d <= 9.0).then_some((ki, d))
+                                        })
+                                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                                        .map(|(ki, _)| ki);
                                     if let Some(ki) = hit {
                                         state.selected_cam_kf = Some(ki);
                                         state.selected_3d_kf = None;
@@ -863,6 +878,7 @@ pub fn render_unified_timeline_dock(
                                             state.dragging_cam_kf = Some(ki);
                                         }
                                     } else if lresp.clicked() {
+                                        state.selected_cam_kf = None;
                                         stop_playback(project, audio_engine);
                                         project.playhead_secs = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
                                         project.revision = project.revision.wrapping_add(1);
@@ -881,8 +897,18 @@ pub fn render_unified_timeline_dock(
                                     }
                                 }
                             }
-                            if lresp.drag_stopped() && state.dragging_cam_kf.take().is_some() {
-                                scene_3d.camera.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                            if lresp.drag_stopped() {
+                                if let Some(old_ki) = state.dragging_cam_kf.take() {
+                                    let moved_t = scene_3d.camera.keyframes.get(old_ki).map(|k| k.time_secs);
+                                    scene_3d.camera.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                    if let Some(mt) = moved_t {
+                                        state.selected_cam_kf = scene_3d
+                                            .camera
+                                            .keyframes
+                                            .iter()
+                                            .position(|k| (k.time_secs - mt).abs() < 1e-6);
+                                    }
+                                }
                             }
                             let ph_x = lane_rect.min.x + ((project.playhead_secs - scroll) * pps) as f32;
                             if ph_x >= lane_rect.min.x && ph_x <= lane_rect.max.x {
@@ -983,10 +1009,13 @@ pub fn render_unified_timeline_dock(
                             let row_rect = Rect::from_min_size(pos2(body_rect.min.x, row_y), vec2(total_w - vscroll_w - 2.0, track_h));
                             let hdr_rect = Rect::from_min_size(row_rect.min, vec2(header_w - 4.0, track_h - 3.0));
                             let lane_rect = Rect::from_min_size(pos2(row_rect.min.x + header_w, row_rect.min.y), vec2(lane_w, track_h - 3.0));
-                            track_lane_rects.push((ti, lane_rect));
 
                             if row_rect.max.y < body_rect.min.y || row_rect.min.y > body_rect.max.y {
                                 continue;
+                            }
+                            let vis_lane = lane_rect.intersect(tracks_clip_rect);
+                            if vis_lane.height() >= 2.0 {
+                                track_lane_rects.push((ti, vis_lane));
                             }
 
                             let tr_kind = project.tracks[ti].kind;
@@ -1182,9 +1211,14 @@ pub fn render_unified_timeline_dock(
                         if lanes_resp.drag_started() {
                             if let Some(pos) = lanes_resp.interact_pointer_pos() {
                                 let t_click = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
-                                let edge_tol = 9.0 / pps;
+                                let kf_tol = 9.0 / pps;
+                                let vis_pad = 2.0 / pps;
+                                let min_vis_dur = 12.0 / pps;
                                 if let Some(ti) = track_at_y(pos.y) {
-                                    if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs - edge_tol && t_click <= c.end_secs() + edge_tol) {
+                                    if let Some(c) = project.clips.iter().find(|c| {
+                                        let vis_end = c.end_secs().max(c.start_secs + min_vis_dur);
+                                        c.track_idx == ti && t_click >= c.start_secs - vis_pad && t_click <= vis_end + vis_pad
+                                    }) {
                                         let cid = c.id;
                                         let cs = c.start_secs;
                                         let ce = c.end_secs();
@@ -1193,16 +1227,33 @@ pub fn render_unified_timeline_dock(
                                         let obj3d_id = c.is_3d_object_ref();
                                         let is_2d = c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
                                         let anim_fi = c.is_anim_frame().map(|(_, fi)| fi);
+                                        // Adaptive edge trim tolerance: middle 50% of even 1-frame cels stays draggable!
+                                        let clip_edge_tol = (8.0 / pps).min(cd * 0.25);
 
-                                        // Check CLIP-LOCAL keyframe diamonds first (both 3D Object & Video/Image/2D clips!)
+                                        // Check CLOSEST CLIP-LOCAL keyframe diamonds first (both 3D Object & Video/Image/2D clips!)
                                         let hit_3d_kf = obj3d_id.and_then(|oid| {
                                             scene_3d.objects.iter().find(|o| o.id == oid).and_then(|o| {
-                                                o.keyframes.iter().enumerate().find(|(_, k)| ((cs + k.time_secs) - t_click).abs() <= edge_tol).map(|(ki, _)| (oid, ki))
+                                                o.keyframes
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter_map(|(ki, k)| {
+                                                        let d = ((cs + k.time_secs) - t_click).abs();
+                                                        (d <= kf_tol).then_some((ki, d))
+                                                    })
+                                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                                    .map(|(ki, _)| (oid, ki))
                                             })
                                         });
-                                        let kf_hit = c.keyframes.iter().enumerate().find(|(_, k)| {
-                                            ((cs + k.time_secs) - t_click).abs() <= edge_tol
-                                        }).map(|(ki, _)| ki);
+                                        let kf_hit = c
+                                            .keyframes
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(ki, k)| {
+                                                let d = ((cs + k.time_secs) - t_click).abs();
+                                                (d <= kf_tol).then_some((ki, d))
+                                            })
+                                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                                            .map(|(ki, _)| ki);
 
                                         project.selected_clip_id = Some(cid);
                                         if let Some(fi) = anim_fi {
@@ -1227,20 +1278,26 @@ pub fn render_unified_timeline_dock(
                                             state.selected_3d_kf = None;
                                             state.selected_cam_kf = None;
                                             state.dragging_keyframe = Some((cid, ki));
-                                        } else if (t_click - cs).abs() <= edge_tol {
+                                        } else if (t_click - cs).abs() <= clip_edge_tol {
                                             state.trimming_left = Some((cid, cs, cd, csi));
-                                        } else if (t_click - ce).abs() <= edge_tol {
+                                        } else if (t_click - ce).abs() <= clip_edge_tol {
                                             state.trimming_right = Some((cid, cd));
                                         } else {
-                                            state.dragging_clip = Some((cid, t_click - cs, ti));
+                                            state.dragging_clip = Some((cid, (t_click - cs).clamp(0.0, cd), ti));
                                         }
                                     } else {
+                                        state.selected_3d_kf = None;
+                                        state.selected_cam_kf = None;
+                                        project.selected_keyframe_idx = None;
                                         stop_playback(project, audio_engine);
                                         project.playhead_secs = t_click;
                                         project.revision = project.revision.wrapping_add(1);
                                         scene_3d.camera_view_overridden = false;
                                     }
                                 } else {
+                                    state.selected_3d_kf = None;
+                                    state.selected_cam_kf = None;
+                                    project.selected_keyframe_idx = None;
                                     stop_playback(project, audio_engine);
                                     project.playhead_secs = t_click;
                                     project.revision = project.revision.wrapping_add(1);
@@ -1299,17 +1356,22 @@ pub fn render_unified_timeline_dock(
                                                 state.snap_guide_secs = Some(snapped);
                                             }
                                             // Compute exact CapCut vertical drop target (same track / other track / gap between tracks / empty space)!
+                                            // Never spawn a spurious new track when dragging horizontally along your own track!
                                             let mut insert_at: Option<usize> = None;
                                             let mut tgt_track: Option<usize> = None;
                                             if track_lane_rects.is_empty() {
                                                 insert_at = Some(0);
                                             } else {
-                                                let first_r = track_lane_rects.first().unwrap().1;
-                                                let last_r = track_lane_rects.last().unwrap().1;
-                                                if pos.y < first_r.min.y + 5.0 {
-                                                    insert_at = Some(0);
-                                                } else if pos.y > last_r.max.y - 4.0 {
-                                                    insert_at = Some(num_tracks);
+                                                let (first_ti, first_r) = track_lane_rects.first().copied().unwrap();
+                                                let (last_ti, last_r) = track_lane_rects.last().copied().unwrap();
+                                                if pos.y < first_r.min.y - 4.0
+                                                    || (first_ti != orig_ti && pos.y < first_r.min.y + 4.0)
+                                                {
+                                                    insert_at = Some(first_ti);
+                                                } else if pos.y > last_r.max.y + 4.0
+                                                    || (last_ti != orig_ti && pos.y > last_r.max.y - 4.0)
+                                                {
+                                                    insert_at = Some((last_ti + 1).min(num_tracks));
                                                 } else {
                                                     for &(ti, r) in &track_lane_rects {
                                                         if pos.y >= r.min.y && pos.y <= r.max.y + 3.0 {
@@ -1354,12 +1416,34 @@ pub fn render_unified_timeline_dock(
                                     let new_s = snapped.clamp(0.0, orig_s + orig_d - 0.03);
                                     let new_d = (orig_s + orig_d - new_s).max(0.03);
                                     if !project.has_overlap(cur_ti, new_s, new_s + new_d, cid) {
+                                        let mut shifted_3d: Option<(u64, f64)> = None;
                                         if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
-                                            let delta = new_s - orig_s;
+                                            let prev_s = c.start_secs;
+                                            let step_delta = new_s - prev_s;
+                                            let total_delta = new_s - orig_s;
                                             c.start_secs = new_s;
                                             c.duration_secs = new_d;
-                                            c.source_in_secs = (orig_in + delta * c.speed as f64).max(0.0);
+                                            // Keep clip-local keyframes anchored in world time during left trim!
+                                            if step_delta.abs() > 1e-7 {
+                                                for kf in &mut c.keyframes {
+                                                    kf.time_secs -= step_delta;
+                                                }
+                                                if let Some(oid) = c.is_3d_object_ref() {
+                                                    shifted_3d = Some((oid, step_delta));
+                                                }
+                                            }
+                                            if !c.reversed {
+                                                c.source_in_secs = (orig_in + total_delta * c.speed as f64).max(0.0);
+                                            }
                                             project.revision = project.revision.wrapping_add(1);
+                                        }
+                                        if let Some((oid, step_delta)) = shifted_3d {
+                                            if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                                for kf in &mut o.keyframes {
+                                                    kf.time_secs -= step_delta;
+                                                }
+                                                scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                            }
                                         }
                                     }
                                 } else if let Some((cid, _)) = state.trimming_right {
@@ -1390,14 +1474,45 @@ pub fn render_unified_timeline_dock(
                                     project.move_clip_to_track_or_insert(cid, insert_at, tgt_track, snapped);
                                 }
                             }
-                            if let Some((oid, _)) = state.dragging_3d_kf.take() {
-                                if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
-                                    o.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                            if let Some((cid, _, _, _)) = state.trimming_left {
+                                // Clamp any keyframes shifted during left trim cleanly into [0..=duration_secs]
+                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                    let d = c.duration_secs;
+                                    for kf in &mut c.keyframes {
+                                        kf.time_secs = kf.time_secs.clamp(0.0, d);
+                                    }
+                                    if let Some(oid) = c.is_3d_object_ref() {
+                                        if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                            for kf in &mut o.keyframes {
+                                                kf.time_secs = kf.time_secs.clamp(0.0, d);
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            if let Some((cid, _)) = state.dragging_keyframe.take() {
+                            if let Some((oid, old_ki)) = state.dragging_3d_kf.take() {
+                                if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                                    let moved_t = o.keyframes.get(old_ki).map(|k| k.time_secs);
+                                    o.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                    if let Some(mt) = moved_t {
+                                        state.selected_3d_kf = o
+                                            .keyframes
+                                            .iter()
+                                            .position(|k| (k.time_secs - mt).abs() < 1e-6)
+                                            .map(|ni| (oid, ni));
+                                    }
+                                }
+                            }
+                            if let Some((cid, old_ki)) = state.dragging_keyframe.take() {
                                 if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
+                                    let moved_t = c.keyframes.get(old_ki).map(|k| k.time_secs);
                                     c.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                    if let Some(mt) = moved_t {
+                                        project.selected_keyframe_idx = c
+                                            .keyframes
+                                            .iter()
+                                            .position(|k| (k.time_secs - mt).abs() < 1e-6);
+                                    }
                                 }
                             }
                             state.dragging_clip = None;
@@ -1409,8 +1524,12 @@ pub fn render_unified_timeline_dock(
                             if let Some(pos) = lanes_resp.interact_pointer_pos() {
                                 let t_click = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
                                 let tol = 10.0 / pps;
+                                let min_vis_dur = 12.0 / pps;
                                 if let Some(ti) = track_at_y(pos.y) {
-                                    if let Some(c) = project.clips.iter().find(|c| c.track_idx == ti && t_click >= c.start_secs && t_click <= c.end_secs()) {
+                                    if let Some(c) = project.clips.iter().find(|c| {
+                                        let vis_end = c.end_secs().max(c.start_secs + min_vis_dur);
+                                        c.track_idx == ti && t_click >= c.start_secs && t_click <= vis_end
+                                    }) {
                                         let cid = c.id;
                                         let cs = c.start_secs;
                                         let obj3d_id = c.is_3d_object_ref();
@@ -1423,23 +1542,33 @@ pub fn render_unified_timeline_dock(
                                         }
                                         if let Some(oid) = obj3d_id {
                                             let hit_kf = scene_3d.objects.iter().find(|o| o.id == oid).and_then(|o| {
-                                                o.keyframes.iter().enumerate().find(|(_, k)| ((cs + k.time_secs) - t_click).abs() <= tol).map(|(ki, _)| ki)
+                                                o.keyframes
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter_map(|(ki, k)| {
+                                                        let d = ((cs + k.time_secs) - t_click).abs();
+                                                        (d <= tol).then_some((ki, d))
+                                                    })
+                                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                                    .map(|(ki, _)| ki)
                                             });
                                             state.selected_3d_kf = hit_kf.map(|ki| (oid, ki));
                                             state.selected_cam_kf = None;
                                             project.selected_keyframe_idx = None;
                                             signals.push(VideoStudioSignal::Focus3DObject(oid));
                                         } else {
+                                            state.selected_3d_kf = None;
+                                            state.selected_cam_kf = None;
                                             project.selected_keyframe_idx = c
                                                 .keyframes
                                                 .iter()
                                                 .enumerate()
-                                                .find(|(_, k)| ((cs + k.time_secs) - t_click).abs() <= tol)
+                                                .filter_map(|(ki, k)| {
+                                                    let d = ((cs + k.time_secs) - t_click).abs();
+                                                    (d <= tol).then_some((ki, d))
+                                                })
+                                                .min_by(|a, b| a.1.total_cmp(&b.1))
                                                 .map(|(ki, _)| ki);
-                                            if project.selected_keyframe_idx.is_some() {
-                                                state.selected_3d_kf = None;
-                                                state.selected_cam_kf = None;
-                                            }
                                             if is_2d {
                                                 signals.push(VideoStudioSignal::Focus2DClip(cid));
                                             } else {
@@ -1447,12 +1576,18 @@ pub fn render_unified_timeline_dock(
                                             }
                                         }
                                     } else {
+                                        state.selected_3d_kf = None;
+                                        state.selected_cam_kf = None;
+                                        project.selected_keyframe_idx = None;
                                         stop_playback(project, audio_engine);
                                         project.playhead_secs = t_click;
                                         project.revision = project.revision.wrapping_add(1);
                                         scene_3d.camera_view_overridden = false;
                                     }
                                 } else {
+                                    state.selected_3d_kf = None;
+                                    state.selected_cam_kf = None;
+                                    project.selected_keyframe_idx = None;
                                     stop_playback(project, audio_engine);
                                     project.playhead_secs = t_click;
                                     project.revision = project.revision.wrapping_add(1);
@@ -1545,7 +1680,28 @@ pub fn render_unified_timeline_dock(
                         }
 
                         if let Some(i) = del_track {
+                            let doomed: Vec<(u64, Option<u64>)> = project
+                                .clips
+                                .iter()
+                                .filter(|c| c.track_idx == i)
+                                .map(|c| (c.id, c.is_3d_object_ref()))
+                                .collect();
                             project.remove_track(i);
+                            for (cid, maybe_oid) in doomed {
+                                signals.push(VideoStudioSignal::RemoveClipLayer(cid));
+                                if let Some(oid) = maybe_oid {
+                                    if state.selected_3d_kf.map(|(o, _)| o) == Some(oid) {
+                                        state.selected_3d_kf = None;
+                                    }
+                                    if !project.clips.iter().any(|c| c.is_3d_object_ref() == Some(oid)) {
+                                        scene_3d.objects.retain(|o| o.id != oid);
+                                        if scene_3d.selected_obj_id == Some(oid) {
+                                            scene_3d.selected_obj_id = scene_3d.objects.last().map(|o| o.id);
+                                        }
+                                        scene_3d.revision = scene_3d.revision.wrapping_add(1);
+                                    }
+                                }
+                            }
                         }
                         if let Some((a, b)) = swap_track {
                             project.move_track(a, b);
@@ -1668,35 +1824,9 @@ pub fn render_unified_timeline_dock(
         }
     }
 
-    // Handle Del / Entf key cleanly across ALL unified timeline items (3D Object KFs, 3D Cam KFs, Video KFs, Video Clips)!
-    let wants_kb = ctx.wants_keyboard_input();
-    let del_pressed = !wants_kb && ctx.input(|i| i.key_pressed(Key::Delete));
-    if del_pressed && dock_resp.response.hovered() {
-        if let Some((oid, ki)) = state.selected_3d_kf.take() {
-            if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
-                if ki < o.keyframes.len() {
-                    o.keyframes.remove(ki);
-                    scene_3d.revision = scene_3d.revision.wrapping_add(1);
-                }
-            }
-        } else if let Some(ki) = state.selected_cam_kf.take() {
-            if ki < scene_3d.camera.keyframes.len() {
-                scene_3d.camera.keyframes.remove(ki);
-                scene_3d.revision = scene_3d.revision.wrapping_add(1);
-            }
-        } else if let Some(ki) = project.selected_keyframe_idx.take() {
-            if let Some(c) = project.selected_clip_mut() {
-                if ki < c.keyframes.len() {
-                    c.keyframes.remove(ki);
-                    project.revision = project.revision.wrapping_add(1);
-                }
-            }
-        } else if let Some(cid) = project.selected_clip_id {
-            if project.delete_selected_clip(false) {
-                signals.push(VideoStudioSignal::RemoveClipLayer(cid));
-            }
-        }
-    }
+    // Centralized `Del / Entf` handling lives in `PaintItApp::handle_shortcuts` so pressing Delete
+    // executes EXACTLY ONCE (never double-deleting both a keyframe and its clip!).
+    let _ = dock_resp;
 }
 
 /// Optional Floating Pop-Out **Video & Keyframe Inspector** (ONLY shown when user clicks `Pop Out` from the docked panel!).
@@ -1797,6 +1927,21 @@ pub fn render_video_clip_inspector_contents(
             ScrollArea::vertical().id_salt("vid_insp_win_scroll").show(ui, |ui| {
                 match state.inspector_tab {
                     VideoInspectorTab::Transform => {
+                        // Sync evaluated animated values into the sliders so editing ONE slider on a keyframed clip
+                        // NEVER snaps the other animated channels back to stale base values!
+                        if !clip.keyframes.is_empty() {
+                            let lt = (ph - clip.start_secs).max(0.0);
+                            let (epx, epy, esc, erot, eop) = clip.eval_transform(lt);
+                            let (ep3, er3, es3) = clip.eval_transform_3d(lt);
+                            clip.pos_x = epx;
+                            clip.pos_y = epy;
+                            clip.scale = esc;
+                            clip.rotation_deg = erot;
+                            clip.opacity = eop;
+                            clip.pos_3d = ep3;
+                            clip.rot_3d_deg = er3;
+                            clip.scale_3d = es3;
+                        }
                         let mut tr_changed = false;
                         tr_changed |= ui.add(egui::Slider::new(&mut clip.pos_x, -1.0..=1.0).text("Pos X")).changed();
                         tr_changed |= ui.add(egui::Slider::new(&mut clip.pos_y, -1.0..=1.0).text("Pos Y")).changed();

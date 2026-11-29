@@ -92,11 +92,15 @@ pub struct AudioStudioUiState {
     pub gen_bpm: f32,
     /// Optional linked timeline clip ID when opened from a Video Timeline audio clip!
     pub linked_timeline_clip_id: Option<u64>,
+    /// True while the Audio Pop-Out window is hovered (prevents global `Del` from also wiping the 2D canvas!).
+    pub window_hovered: bool,
+    /// True when the Audio Pop-Out started the shared `LiveAudioEngine` (prevents fighting Video Timeline playback!).
+    pub owns_engine: bool,
     // Interaction state
     dragging_selection: bool,
     sel_anchor_secs: f64,
     dragging_clip: Option<(usize, u64, f64)>, // (track_idx, clip_id, grab_offset_secs)
-    spectrogram_cache: Option<(u64, TextureHandle)>,
+    spectrogram_cache: Option<((u64, usize), TextureHandle)>,
 }
 
 impl Default for AudioStudioUiState {
@@ -139,6 +143,8 @@ impl Default for AudioStudioUiState {
             gen_amp: 0.5,
             gen_bpm: 120.0,
             linked_timeline_clip_id: None,
+            window_hovered: false,
+            owns_engine: false,
             dragging_selection: false,
             sel_anchor_secs: 0.0,
             dragging_clip: None,
@@ -219,21 +225,27 @@ pub fn render_audio_studio_popout(
         });
 
     // Del / Entf deletes selected audio range or selected audio clip cleanly!
-    if let Some(wr) = win_resp {
-        if wr.response.hovered() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-            if project.selection_secs.is_some() {
-                project.delete_selection(true);
-            } else if let Some(cid) = project.selected_clip_id.take() {
-                project.push_undo();
-                for tr in &mut project.tracks {
-                    tr.clips.retain(|c| c.id != cid);
-                }
+    state.window_hovered = win_resp
+        .as_ref()
+        .map(|wr| wr.response.hovered())
+        .unwrap_or(false);
+    if state.window_hovered && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if project.selection_secs.is_some() {
+            project.delete_selection(true);
+        } else if let Some(cid) = project.selected_clip_id.take() {
+            project.push_undo();
+            for tr in &mut project.tracks {
+                tr.clips.retain(|c| c.id != cid);
             }
         }
     }
 
     if !open {
+        engine.stop_recording();
         engine.stop();
+        state.owns_engine = false;
+        state.linked_timeline_clip_id = None;
+        state.window_hovered = false;
     }
     *open_flag = open;
 }
@@ -247,19 +259,24 @@ pub fn render_audio_studio(
     state: &mut AudioStudioUiState,
     signals: &mut Vec<AudioStudioSignal>,
 ) {
-    // Sync playhead while playing
-    if engine.is_playing() {
+    // Sync playhead ONLY when Audio Studio owns the shared playback engine (never fight Video Timeline!)
+    if engine.is_playing() && state.owns_engine {
         project.playhead_secs = engine.current_time_secs();
         ctx.request_repaint();
-    } else if engine.is_recording() {
-        ctx.request_repaint();
+    } else {
+        if !engine.is_playing() {
+            state.owns_engine = false;
+        }
+        if engine.is_recording() {
+            ctx.request_repaint();
+        }
     }
 
     // 1. TOP TRANSPORT & FILE BAR
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 
-        let playing = engine.is_playing();
+        let playing = engine.is_playing() && state.owns_engine;
         let rec = engine.is_recording();
 
         if ui
@@ -279,6 +296,7 @@ pub fn render_audio_studio(
         {
             if playing {
                 engine.stop();
+                state.owns_engine = false;
             } else {
                 let dur = project.total_duration_secs();
                 if dur > 0.01 {
@@ -298,8 +316,9 @@ pub fn render_audio_studio(
                         (st, dur)
                     };
                     let mix = project.mixdown(start, end);
-                    if let Err(e) = engine.play(mix, project.sample_rate, start) {
-                        signals.push(AudioStudioSignal::Toast(e));
+                    match engine.play(mix, project.sample_rate, start) {
+                        Ok(()) => state.owns_engine = true,
+                        Err(e) => signals.push(AudioStudioSignal::Toast(e)),
                     }
                 } else {
                     signals.push(AudioStudioSignal::Toast(
@@ -647,12 +666,13 @@ fn render_multitrack_timeline(
         t += sec_step;
     }
 
-    // Rebuild spectrogram preview for selected track if enabled
+    // Rebuild spectrogram preview for selected track if enabled (keyed by revision + selected_track!)
     if project.show_spectrogram {
+        let spec_key = (project.revision, project.selected_track);
         let need_rebuild = state
             .spectrogram_cache
             .as_ref()
-            .map(|(rev, _)| *rev != project.revision)
+            .map(|(k, _)| *k != spec_key)
             .unwrap_or(true);
         if need_rebuild {
             let dur = project.total_duration_secs().max(1.0);
@@ -662,7 +682,7 @@ fn render_multitrack_timeline(
             let rgba = compute_spectrogram_rgba(&buf, w, h);
             let ci = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
             let tex = ctx.load_texture("tcs_audio_spec", ci, TextureOptions::LINEAR);
-            state.spectrogram_cache = Some((project.revision, tex));
+            state.spectrogram_cache = Some((spec_key, tex));
         }
     }
 

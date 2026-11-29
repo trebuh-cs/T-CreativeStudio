@@ -814,8 +814,8 @@ pub struct VideoProject {
     pub scroll_secs: f64,
     pub next_id: u64,
     pub revision: u64,
-    undo_stack: Vec<Vec<VideoClip>>,
-    redo_stack: Vec<Vec<VideoClip>>,
+    undo_stack: Vec<(Vec<VideoTrack>, Vec<VideoClip>)>,
+    redo_stack: Vec<(Vec<VideoTrack>, Vec<VideoClip>)>,
 }
 
 impl Default for VideoProject {
@@ -1107,6 +1107,12 @@ impl VideoProject {
             }
         }
         self.tracks.remove(idx);
+        if let Some(sel_id) = self.selected_clip_id {
+            if !self.clips.iter().any(|c| c.id == sel_id) {
+                self.selected_clip_id = self.clips.last().map(|c| c.id);
+                self.selected_keyframe_idx = None;
+            }
+        }
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -1116,6 +1122,7 @@ impl VideoProject {
         if from == to || from >= self.tracks.len() || to >= self.tracks.len() {
             return;
         }
+        self.push_undo();
         self.tracks.swap(from, to);
         for c in &mut self.clips {
             if c.track_idx == from {
@@ -1172,7 +1179,7 @@ impl VideoProject {
         for c in &self.clips {
             if c.is_3d_object_ref() == Some(obj_id) {
                 found_any = true;
-                let vis = self.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(true);
+                let vis = self.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(false);
                 if vis && playhead_secs >= c.start_secs - 1e-4 && playhead_secs < c.end_secs() + 1e-4 {
                     return Some(self.track_base_z(c.track_idx) + c.z_offset);
                 }
@@ -1214,7 +1221,7 @@ impl VideoProject {
     }
 
     pub fn push_undo(&mut self) {
-        self.undo_stack.push(self.clips.clone());
+        self.undo_stack.push((self.tracks.clone(), self.clips.clone()));
         if self.undo_stack.len() > 30 {
             self.undo_stack.remove(0);
         }
@@ -1223,8 +1230,16 @@ impl VideoProject {
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(std::mem::replace(&mut self.clips, prev));
+        if let Some((prev_tracks, prev_clips)) = self.undo_stack.pop() {
+            let cur_tracks = std::mem::replace(&mut self.tracks, prev_tracks);
+            let cur_clips = std::mem::replace(&mut self.clips, prev_clips);
+            self.redo_stack.push((cur_tracks, cur_clips));
+            if let Some(sel_id) = self.selected_clip_id {
+                if !self.clips.iter().any(|c| c.id == sel_id) {
+                    self.selected_clip_id = self.clips.last().map(|c| c.id);
+                    self.selected_keyframe_idx = None;
+                }
+            }
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1233,8 +1248,16 @@ impl VideoProject {
     }
 
     pub fn redo(&mut self) -> bool {
-        if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(std::mem::replace(&mut self.clips, next));
+        if let Some((next_tracks, next_clips)) = self.redo_stack.pop() {
+            let cur_tracks = std::mem::replace(&mut self.tracks, next_tracks);
+            let cur_clips = std::mem::replace(&mut self.clips, next_clips);
+            self.undo_stack.push((cur_tracks, cur_clips));
+            if let Some(sel_id) = self.selected_clip_id {
+                if !self.clips.iter().any(|c| c.id == sel_id) {
+                    self.selected_clip_id = self.clips.last().map(|c| c.id);
+                    self.selected_keyframe_idx = None;
+                }
+            }
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1309,13 +1332,23 @@ impl VideoProject {
         self.push_undo();
         let left_dur = ph - self.clips[idx].start_secs;
         let right_dur = self.clips[idx].duration_secs - left_dur;
+        let speed = self.clips[idx].speed.max(0.1) as f64;
+        let is_rev = self.clips[idx].reversed;
+        let orig_src_in = self.clips[idx].source_in_secs;
         let mut right = self.clips[idx].clone();
         let new_id = self.next_id;
         self.next_id += 1;
         right.id = new_id;
         right.start_secs = ph;
         right.duration_secs = right_dur;
-        right.source_in_secs += left_dur * right.speed.max(0.1) as f64;
+        if is_rev {
+            // Reversed clip plays from high src_t -> low src_t:
+            // Left half plays the LATER source segment, right half plays the EARLIER source segment!
+            self.clips[idx].source_in_secs = orig_src_in + right_dur * speed;
+            right.source_in_secs = orig_src_in;
+        } else {
+            right.source_in_secs = orig_src_in + left_dur * speed;
+        }
         right.name = format!("{} (2)", right.name);
         right.anim_in = ClipAnimKind::None;
         // Shift keyframes into right half
@@ -1356,10 +1389,11 @@ impl VideoProject {
             }
         }
         self.selected_clip_id = self.clips.last().map(|c| c.id);
+        self.selected_keyframe_idx = None;
         true
     }
 
-    /// Duplicate selected clip right after its end!
+    /// Duplicate selected clip right after its end (never overlapping existing clips on that track)!
     pub fn duplicate_selected_clip(&mut self) -> bool {
         let Some(orig) = self.selected_clip().cloned() else {
             return false;
@@ -1367,6 +1401,10 @@ impl VideoProject {
         let mut copy = orig;
         copy.start_secs = copy.end_secs();
         copy.name = format!("{} Copy", copy.name);
+        if self.has_overlap(copy.track_idx, copy.start_secs, copy.end_secs(), 0) {
+            let kind = copy.preferred_track_kind();
+            copy.track_idx = self.find_non_overlapping_track(kind, copy.start_secs, copy.end_secs(), 0);
+        }
         self.add_clip(copy);
         true
     }
@@ -1391,10 +1429,12 @@ impl VideoProject {
         self.clips[idx].audio_muted = true;
         self.clips[idx].embedded_audio = None;
 
-        let audio_track = self.find_track_idx(VideoTrackKind::Audio, false);
+        let audio_track = self.find_non_overlapping_track(VideoTrackKind::Audio, start, start + dur, 0);
         let peaks = Arc::new(crate::audio::AudioClip::build_peaks(&samples));
+        let new_id = self.next_id;
+        self.next_id += 1;
         let mut aclip = VideoClip::new(
-            0,
+            new_id,
             name,
             audio_track,
             start,
@@ -1406,7 +1446,9 @@ impl VideoProject {
             },
         );
         aclip.source_in_secs = src_in;
-        let new_id = self.add_clip(aclip);
+        self.clips.push(aclip);
+        self.selected_clip_id = Some(new_id);
+        self.revision = self.revision.wrapping_add(1);
         Ok(new_id)
     }
 
@@ -1425,10 +1467,11 @@ impl VideoProject {
             if clip.audio_muted || clip.audio_volume <= 0.001 {
                 continue;
             }
-            if let Some(tr) = self.tracks.get(clip.track_idx) {
-                if tr.muted {
-                    continue;
-                }
+            let Some(tr) = self.tracks.get(clip.track_idx) else {
+                continue;
+            };
+            if tr.muted {
+                continue;
             }
             let (samples_arc, clip_sr) = match &clip.source {
                 VideoClipSource::AudioOnly { samples, sample_rate, .. } => (samples, *sample_rate),
@@ -1453,19 +1496,19 @@ impl VideoProject {
 
             for i in i0..i1 {
                 let timeline_t = start_secs + i as f64 / sr;
-                let local_t = timeline_t - clip.start_secs;
+                let local_t = (timeline_t - clip.start_secs).max(0.0);
                 let mut g = clip.audio_volume;
                 if clip.audio_fade_in > 0.005 && local_t < clip.audio_fade_in as f64 {
-                    g *= (local_t / clip.audio_fade_in as f64) as f32;
+                    g *= (local_t / clip.audio_fade_in as f64).clamp(0.0, 1.0) as f32;
                 }
-                let rem = clip.duration_secs - local_t;
+                let rem = (clip.duration_secs - local_t).max(0.0);
                 if clip.audio_fade_out > 0.005 && rem < clip.audio_fade_out as f64 {
-                    g *= (rem / clip.audio_fade_out as f64).max(0.0) as f32;
+                    g *= (rem / clip.audio_fade_out as f64).clamp(0.0, 1.0) as f32;
                 }
                 let src_t = if clip.reversed {
-                    clip.source_in_secs + (clip.duration_secs - local_t) * speed
+                    (clip.source_in_secs + ((clip.duration_secs - local_t) * speed - 1e-4).max(0.0)).max(0.0)
                 } else {
-                    clip.source_in_secs + local_t * speed
+                    (clip.source_in_secs + local_t * speed).max(0.0)
                 };
                 let src_idx = (src_t * clip_sr as f64).round() as isize;
                 if src_idx >= 0 && (src_idx as usize) < src_len {

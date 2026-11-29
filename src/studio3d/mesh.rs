@@ -353,8 +353,9 @@ impl Mesh3D {
                 let b = a + 1;
                 let c = a + stride;
                 let d = c + 1;
-                indices.push([a, c, b]);
-                indices.push([b, c, d]);
+                // Outward-facing CCW winding (matches renderer front-face culling)
+                indices.push([a, b, c]);
+                indices.push([b, d, c]);
             }
         }
         Self { vertices, indices }
@@ -375,8 +376,9 @@ impl Mesh3D {
         }
         for i in 0..segs {
             let b = i * 2;
-            indices.push([b, b + 2, b + 1]);
-            indices.push([b + 1, b + 2, b + 3]);
+            // Outward-facing CCW winding for cylinder wall
+            indices.push([b, b + 1, b + 2]);
+            indices.push([b + 1, b + 3, b + 2]);
         }
         // Top & bottom caps
         let top_c = vertices.len();
@@ -456,8 +458,9 @@ impl Mesh3D {
             for j in 0..minor_segs {
                 let a = i * stride + j;
                 let b = a + stride;
-                indices.push([a, b, a + 1]);
-                indices.push([a + 1, b, b + 1]);
+                // Outward-facing CCW winding
+                indices.push([a, a + 1, b]);
+                indices.push([a + 1, b + 1, b]);
             }
         }
         Self { vertices, indices }

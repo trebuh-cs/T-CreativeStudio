@@ -161,6 +161,9 @@ impl LiveAudioEngine {
                             if frame.len() >= 2 {
                                 frame[0] = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
                                 frame[1] = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                for s in &mut frame[2..] {
+                                    *s = 0;
+                                }
                             } else if frame.len() == 1 {
                                 frame[0] = ((0.5 * (l + r)).clamp(-1.0, 1.0) * 32767.0) as i16;
                             }

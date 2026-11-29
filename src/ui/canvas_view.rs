@@ -147,10 +147,8 @@ fn render_viewport(
             if !cam.is_front_default() || !flat_locked {
                 let nx = raw_x / doc_w.max(1) as f32;
                 let ny = raw_y / doc_h.max(1) as f32;
-                let mut tmp_scene = crate::studio3d::Scene3D::new_starter();
-                tmp_scene.camera = cam.clone();
-                if let Some((_, uv)) = crate::studio3d::raycast_plane_uv(
-                    &tmp_scene,
+                if let Some((_, uv)) = crate::studio3d::raycast_plane_uv_cam(
+                    cam,
                     nx,
                     ny,
                     aspect_2d,
@@ -161,11 +159,32 @@ fn render_viewport(
                 ) {
                     return [uv[0] * doc_w as f32, uv[1] * doc_h as f32];
                 }
+                // Cursor missed the moved/tilted 3D plane: return off-canvas sentinel so painting doesn't streak random pixels!
+                return [-1.0e6, -1.0e6];
             }
         }
         [raw_x, raw_y]
     };
     let canvas_to_screen = |c: [f32; 2]| -> Pos2 {
+        if let (Some((pos3, rot3, scl3, flat_locked)), Some(cam)) = (&paint_plane_3d, &scene_3d_cam_snapshot) {
+            if !cam.is_front_default() || !flat_locked {
+                let uv = [c[0] / doc_w.max(1) as f32, c[1] / doc_h.max(1) as f32];
+                if let Some((nx, ny)) = crate::studio3d::project_plane_uv_to_norm(
+                    cam,
+                    uv,
+                    aspect_2d,
+                    *pos3,
+                    *rot3,
+                    *scl3,
+                    *flat_locked,
+                ) {
+                    return pos2(
+                        canvas_rect.min.x + nx * doc_w as f32 * zoom,
+                        canvas_rect.min.y + ny * doc_h as f32 * zoom,
+                    );
+                }
+            }
+        }
         pos2(canvas_rect.min.x + c[0] * zoom, canvas_rect.min.y + c[1] * zoom)
     };
 
@@ -398,12 +417,16 @@ fn render_viewport(
     }
 
     // Scroll-wheel:
-    // - When 3D is toggled ON (and NOT in Flat 2D Edit mode, without Ctrl), scroll smoothly dollies the 3D Camera IN / OUT!
+    // - When 3D is toggled ON (on a doc with a visible 3D scene, NOT in Flat 2D Edit, without Ctrl), scroll dollies 3D Camera IN / OUT!
     // - Otherwise (2D mode, Flat 2D Edit, or Ctrl+Scroll), scroll zooms the 2D canvas anchored at cursor!
     if response.hovered() {
         let (scroll, ctrl_held) = ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl || i.modifiers.command));
         if scroll.abs() > 0.1 {
-            if app.show_3d_overlay && !app.flat_edit_2d && !ctrl_held {
+            let has_vis_3d = app
+                .active_doc()
+                .map(|d| d.layers.iter().any(|l| l.is_scene3d() && l.visible))
+                .unwrap_or(false);
+            if app.show_3d_overlay && has_vis_3d && !app.flat_edit_2d && !ctrl_held {
                 let factor = (1.0 - scroll * 0.0024).clamp(0.72, 1.38);
                 app.scene_3d.camera.distance = (app.scene_3d.camera.distance * factor).clamp(0.6, 60.0);
                 app.scene_3d.camera_view_overridden = true;
@@ -840,12 +863,16 @@ fn handle_tool_input(
     // LIVE DIRECT 3D INTERACTION ON THE UNIFIED CANVAS — ONLY when `edit_focus_3d` is active!
     // Supports moving/rotating/scaling BOTH 3D Objects AND ANY Timeline Clip (2D Image, Drawing, Video, Text) freely in 3D space!
     // Clicking ANY 2D paint tool switches `edit_focus_3d = false` so 2D painting NEVER accidentally touches 3D!
-    let is_3d_layer_active = app.show_3d_overlay && app.edit_focus_3d && !app.flat_edit_2d;
+    let has_vis_3d = app
+        .active_doc()
+        .map(|d| d.layers.iter().any(|l| l.is_scene3d() && l.visible))
+        .unwrap_or(false);
+    let is_3d_layer_active = app.show_3d_overlay && has_vis_3d && app.edit_focus_3d && !app.flat_edit_2d;
     if is_3d_layer_active {
-        let (doc_w, doc_h) = app
+        let (active_doc_id, doc_w, doc_h) = app
             .active_doc()
-            .map(|d| (d.width as f32, d.height as f32))
-            .unwrap_or((1280.0, 720.0));
+            .map(|d| (d.id, d.width as f32, d.height as f32))
+            .unwrap_or((0, 1280.0, 720.0));
         let aspect = doc_w / doc_h.max(1.0);
         let ph = app.video_project.playhead_secs;
         let def_ease = app.scene_3d.default_easing;
@@ -863,14 +890,19 @@ fn handle_tool_input(
             .and_then(|id| active_z_map.get(&id).copied())
             .unwrap_or(0.0);
 
-        // Resolve active 3D gizmo world origin: either the selected 2D/Video/Image Timeline Clip OR the selected 3D Object!
+        // Resolve active 3D gizmo world origin using EVALUATED animated 3D position at current playhead!
         let active_clip_pos: Option<(u64, crate::studio3d::Vec3)> = app.active_3d_clip_id.and_then(|cid| {
             let c = app.video_project.clips.iter().find(|c| c.id == cid)?;
             if c.is_audio_only() || c.is_3d_object_ref().is_some() {
                 return None;
             }
+            if ph < c.start_secs - 1e-4 || ph >= c.end_secs() + 1e-4 {
+                return None;
+            }
+            let lt = (ph - c.start_secs).max(0.0);
+            let (p3, _, _) = c.eval_transform_3d(lt);
             let bz = app.video_project.track_base_z(c.track_idx) + c.z_offset;
-            Some((cid, crate::studio3d::Vec3::new(c.pos_3d[0], c.pos_3d[1], bz + c.pos_3d[2])))
+            Some((cid, crate::studio3d::Vec3::new(p3[0], p3[1], bz + p3[2])))
         });
 
         let gizmo_origin = active_clip_pos
@@ -932,7 +964,12 @@ fn handle_tool_input(
                         if clip.is_audio_only() || clip.is_3d_object_ref().is_some() {
                             continue;
                         }
-                        let tr_vis = app.video_project.tracks.get(clip.track_idx).map(|t| t.visible).unwrap_or(true);
+                        if let Some((did, _)) = clip.is_anim_frame() {
+                            if did != active_doc_id {
+                                continue;
+                            }
+                        }
+                        let tr_vis = app.video_project.tracks.get(clip.track_idx).map(|t| t.visible).unwrap_or(false);
                         if !tr_vis || ph < clip.start_secs - 1e-4 || ph >= clip.end_secs() + 1e-4 {
                             continue;
                         }
@@ -993,18 +1030,19 @@ fn handle_tool_input(
             app.is_3d_interacting = true;
             let delta = resp.drag_delta();
             if secondary_down {
-                // Free 360° 3D Viewport Work Camera Orbit (RMB) or Pan (Shift+RMB)!
-                // Marks `camera_view_overridden = true` so your keyframed camera stays safe — press `R` to snap back!
+                // Free 360° 3D Viewport Work Camera Orbit (RMB) or Camera-Space Pan (Shift+RMB)!
                 if shift {
-                    let yaw = app.scene_3d.camera.yaw_deg.to_radians();
-                    let right = crate::studio3d::Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                    let eye = app.scene_3d.camera.eye_position();
+                    let fwd = app.scene_3d.camera.target.sub(eye).normalized();
+                    let right = fwd.cross(crate::studio3d::Vec3::UP).normalized();
+                    let up = right.cross(fwd).normalized();
                     let sp = app.scene_3d.camera.distance * 0.0022;
                     app.scene_3d.camera.target = app
                         .scene_3d
                         .camera
                         .target
                         .sub(right.scale(delta.x * sp))
-                        .add(crate::studio3d::Vec3::new(0.0, delta.y * sp, 0.0));
+                        .add(up.scale(delta.y * sp));
                 } else {
                     app.scene_3d.camera.yaw_deg -= delta.x * 0.45;
                     app.scene_3d.camera.pitch_deg =
@@ -1096,6 +1134,13 @@ fn handle_tool_input(
                     if let Some((cid, _)) = active_clip_pos {
                         // Move / Rotate / Scale ANY 2D Image, Drawing, Video, or Text Clip freely in 3D space!
                         if let Some(clip) = app.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                            if !clip.keyframes.is_empty() {
+                                let lt = (ph - clip.start_secs).max(0.0);
+                                let (ep, er, es) = clip.eval_transform_3d(lt);
+                                clip.pos_3d = ep;
+                                clip.rot_3d_deg = er;
+                                clip.scale_3d = es;
+                            }
                             match handle {
                                 GizmoHandle::MoveX => clip.pos_3d[0] += project_drag(dir_x) * world_per_px,
                                 GizmoHandle::MoveY => clip.pos_3d[1] += project_drag(dir_y) * world_per_px,
@@ -1175,6 +1220,13 @@ fn handle_tool_input(
                     let dp = right.scale(delta.x * sp).add(up.scale(-delta.y * sp));
                     if let Some((cid, _)) = active_clip_pos {
                         if let Some(clip) = app.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                            if !clip.keyframes.is_empty() {
+                                let lt = (ph - clip.start_secs).max(0.0);
+                                let (ep, er, es) = clip.eval_transform_3d(lt);
+                                clip.pos_3d = ep;
+                                clip.rot_3d_deg = er;
+                                clip.scale_3d = es;
+                            }
                             clip.pos_3d[0] += dp.x;
                             clip.pos_3d[1] += dp.y;
                             clip.pos_3d[2] += dp.z;
@@ -1265,6 +1317,39 @@ fn handle_tool_input(
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
+                    // Skip stroke if cursor missed a moved/tilted 3D plane!
+                    if c[0] < -1.0e5 || c[1] < -1.0e5 {
+                        return;
+                    }
+                    // Never paint onto non-paintable Scene3D, Video, Group, or Adjustment layers!
+                    let non_paintable = !quick_mask
+                        && app
+                            .active_doc()
+                            .map(|d| {
+                                let l = d.active_layer_ref();
+                                l.is_scene3d()
+                                    || l.is_video()
+                                    || l.is_group()
+                                    || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
+                            })
+                            .unwrap_or(true);
+                    if non_paintable {
+                        app.focus_paintable_2d_target();
+                        let still_bad = app
+                            .active_doc()
+                            .map(|d| {
+                                let l = d.active_layer_ref();
+                                l.is_scene3d()
+                                    || l.is_video()
+                                    || l.is_group()
+                                    || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
+                            })
+                            .unwrap_or(true);
+                        if still_bad {
+                            app.set_toast("Select a raster 2D layer to paint (Adjustment/Group/3D layers cannot be painted directly)".into());
+                            return;
+                        }
+                    }
                     app.stroke_active = true;
                     app.stroke_secondary = secondary_pressed;
                     app.stroke_last_pos = Some(c);
@@ -1894,7 +1979,38 @@ fn handle_move_selected_pixels(
     if primary_pressed {
         let Some(p) = pointer else { return };
         let c = s2c(p);
+        if c[0] < -1.0e5 || c[1] < -1.0e5 {
+            return;
+        }
         if app.floating_pixels.is_none() {
+            // NEVER extract LayerKind::Scene3D, Video, Group, or Adjustment into a phantom movable plane!
+            let non_movable = app
+                .active_doc()
+                .map(|d| {
+                    let l = d.active_layer_ref();
+                    l.is_scene3d()
+                        || l.is_video()
+                        || l.is_group()
+                        || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
+                })
+                .unwrap_or(true);
+            if non_movable {
+                app.focus_paintable_2d_target();
+                let still_bad = app
+                    .active_doc()
+                    .map(|d| {
+                        let l = d.active_layer_ref();
+                        l.is_scene3d()
+                            || l.is_video()
+                            || l.is_group()
+                            || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
+                    })
+                    .unwrap_or(true);
+                if still_bad {
+                    app.set_toast("Select a 2D raster layer to move pixels (use 3D Gizmos to move 3D/Video planes)".into());
+                    return;
+                }
+            }
             if let Some(doc) = app.active_doc_mut() {
                 let (surf, bounds) = doc.extract_selected_surface(false);
                 let backup = doc.active_layer_ref().surface.clone();

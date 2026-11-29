@@ -1411,6 +1411,7 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
         clip_id: None,
         front: &front_red,
         back: Some(&back_blue),
+        mirror_back: false,
         back_color: ColorRgba::BLACK,
         pos_3d: crate::studio3d::Vec3::ZERO,
         rot_3d_deg: crate::studio3d::Vec3::ZERO,
@@ -1468,6 +1469,7 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
         clip_id: Some(99),
         front: &front_red,
         back: Some(&back_blue),
+        mirror_back: false,
         back_color: ColorRgba::BLACK,
         pos_3d: crate::studio3d::Vec3::new(12.0, 0.0, 0.0), // Moved far off-screen to the right!
         rot_3d_deg: crate::studio3d::Vec3::ZERO,
@@ -1503,6 +1505,180 @@ fn test_v220_3d_screen_z_occlusion_back_texture_non_overlap_and_auto_keyframe() 
     );
     let (_, uv) = uv_hit.expect("Ray through center must hit tilted 2D plane!");
     assert!((uv[0] - 0.5).abs() < 0.03 && (uv[1] - 0.5).abs() < 0.03, "Center ray must hit center UV (0.5, 0.5), got {:?}!", uv);
+}
+
+#[test]
+fn test_v250_bug_hunt_regressions() {
+    use std::sync::Arc;
+    use crate::studio3d::{
+        render_scene_3d, ExternalTextures3D, Mesh3D, Primitive3D, Scene3D, ScreenPlane3D, Vec3,
+    };
+    use crate::video::{VideoClip, VideoClipSource, VideoProject, VideoTrackKind};
+
+    // 1. Outward CCW winding on Sphere, Capsule, Cylinder, and Torus (NO inside-out backface culling!)
+    for kind in [
+        Primitive3D::Sphere,
+        Primitive3D::Capsule,
+        Primitive3D::Cylinder,
+        Primitive3D::Torus,
+    ] {
+        let mesh = Mesh3D::primitive(kind);
+        let mut outward_count = 0usize;
+        let mut total_count = 0usize;
+        for &[i0, i1, i2] in &mesh.indices {
+            let v0 = mesh.vertices[i0];
+            let v1 = mesh.vertices[i1];
+            let v2 = mesh.vertices[i2];
+            let face_n = v1.pos.sub(v0.pos).cross(v2.pos.sub(v0.pos));
+            if face_n.len() < 1e-6 {
+                continue;
+            }
+            let avg_n = v0.normal.add(v1.normal).add(v2.normal);
+            if face_n.dot(avg_n) > 0.0 {
+                outward_count += 1;
+            }
+            total_count += 1;
+        }
+        assert!(
+            outward_count * 100 / total_count.max(1) >= 95,
+            "Primitive {:?} has inverted winding ({}/{} outward)!",
+            kind,
+            outward_count,
+            total_count
+        );
+    }
+
+    // 2. Near-plane clipping (`w >= 0.08`): when 1+ corners of a 2D ScreenPlane go behind the camera,
+    //    the visible portion MUST still render instead of popping out!
+    let mut scene = Scene3D::new_starter();
+    scene.objects.clear();
+    scene.camera.yaw_deg = 55.0;
+    scene.camera.distance = 1.1; // Left edge of quad goes behind camera plane!
+    let front_red = Surface::filled(160, 96, ColorRgba::new(235, 30, 30, 255));
+    let mut ext = ExternalTextures3D::default();
+    ext.screen_planes.push(ScreenPlane3D {
+        clip_id: Some(1),
+        front: &front_red,
+        back: None,
+        mirror_back: true,
+        back_color: ColorRgba::BLACK,
+        pos_3d: Vec3::ZERO,
+        rot_3d_deg: Vec3::ZERO,
+        scale_3d: Vec3::ONE,
+        perspective_3d: true,
+        opacity: 1.0,
+    });
+    let clipped_render = render_scene_3d(&scene, 160, 96, false, &ext);
+    let center_px = clipped_render.get_pixel(80, 48);
+    assert!(
+        center_px[0] > 180 && center_px[1] < 80,
+        "Near-plane clipped ScreenPlane must remain visible at center (got {:?})!",
+        center_px
+    );
+
+    // 3. Per-plane `mirror_back: true`: orbiting 180° behind renders the plane's own front surface!
+    scene.camera.yaw_deg = 180.0;
+    scene.camera.distance = 5.0;
+    let mirror_render = render_scene_3d(&scene, 160, 96, false, &ext);
+    let back_px = mirror_render.get_pixel(80, 48);
+    assert!(
+        back_px[0] > 180 && back_px[1] < 80,
+        "mirror_back=true must mirror the plane's own red front texture (got {:?})!",
+        back_px
+    );
+
+    // 4. VideoProject::undo() after remove_track() MUST restore BOTH tracks and clips (zero orphaned invisible clips!)
+    let mut vp = VideoProject::new(320, 180, 30.0);
+    let t0 = vp.add_track(VideoTrackKind::Drawing2D, None);
+    let t1 = vp.add_track(VideoTrackKind::Video, None);
+    vp.add_clip(VideoClip::new(
+        0,
+        "Img A",
+        t0,
+        0.0,
+        3.0,
+        VideoClipSource::Image(Arc::new(front_red.clone())),
+    ));
+    vp.add_clip(VideoClip::new(
+        0,
+        "Img B",
+        t1,
+        0.0,
+        3.0,
+        VideoClipSource::Image(Arc::new(front_red.clone())),
+    ));
+    assert_eq!(vp.tracks.len(), 2);
+    assert!(vp.remove_track(0));
+    assert_eq!(vp.tracks.len(), 1);
+    assert!(vp.undo(), "Undo after remove_track must succeed!");
+    assert_eq!(vp.tracks.len(), 2, "Undo must restore deleted track so no clip has track_idx >= tracks.len()!");
+    assert!(
+        vp.clips.iter().all(|c| c.track_idx < vp.tracks.len()),
+        "Every restored clip must point to a valid track!"
+    );
+
+    // 5. Document::move_frame() preserves moved frame's pixel art (no overwrite on push_history!)
+    let mut doc = Document::new_blank("MoveFrameTest", 32, 32, ColorRgba::WHITE);
+    doc.active_layer_mut().surface.fill(ColorRgba::new(220, 20, 20, 255)); // Frame 0 = RED
+    doc.add_blank_frame();
+    doc.active_layer_mut().surface.fill(ColorRgba::new(20, 40, 230, 255)); // Frame 1 = BLUE
+    doc.move_frame(0, 1); // Move RED frame from 0 -> 1
+    let flat_f0 = Compositor::flatten(&doc.animation.frames[0].layers, 32, 32);
+    let flat_f1 = Compositor::flatten(&doc.animation.frames[1].layers, 32, 32);
+    assert_eq!(
+        flat_f1.get_pixel(16, 16),
+        [220, 20, 20, 255],
+        "Moved frame 1 must keep its original RED art!"
+    );
+    assert_eq!(
+        flat_f0.get_pixel(16, 16),
+        [20, 40, 230, 255],
+        "Remaining frame 0 must keep its BLUE art!"
+    );
+
+    // 6. Document::merge_layer_down() refuses to merge Scene3D into 2D layers!
+    let s3d_layer = crate::engine::Layer::new_scene3d_layer("3D Scene", 32, 32);
+    doc.layers.push(s3d_layer);
+    doc.active_layer = doc.layers.len() - 1;
+    assert!(!doc.merge_layer_down(), "merge_layer_down must refuse to flatten LayerKind::Scene3D!");
+
+    // 7. Native Windows MF H.264 MP4 Export orientation check: TOP half RED, BOTTOM half BLUE -> MUST NOT BE UPSIDE DOWN!
+    #[cfg(windows)]
+    {
+        let mut frame = Surface::new(64, 64);
+        for y in 0..64u32 {
+            let col = if y < 32 {
+                [235, 25, 25, 255] // TOP = RED
+            } else {
+                [25, 45, 235, 255] // BOTTOM = BLUE
+            };
+            for x in 0..64u32 {
+                frame.set_pixel(x, y, col);
+            }
+        }
+        let frames = vec![frame.clone(), frame.clone(), frame.clone(), frame];
+        let mp4_path = std::env::temp_dir().join("tcs_v250_orient_test.mp4");
+        let _ = std::fs::remove_file(&mp4_path);
+        let bytes = crate::video::win_mf::encode_mp4_native(&mp4_path, &frames, 24.0, &[], 44100)
+            .expect("Native MF H.264 MP4 encode must succeed!");
+        assert!(bytes > 256, "MP4 output must be non-empty!");
+        let (dec_frames, _, _) =
+            crate::video::win_mf::decode_video_native(&mp4_path, 4).expect("Decode exported MP4!");
+        assert!(!dec_frames.is_empty());
+        let top_px = dec_frames[0].get_pixel(32, 10);
+        let bot_px = dec_frames[0].get_pixel(32, 54);
+        let _ = std::fs::remove_file(&mp4_path);
+        assert!(
+            top_px[0] > 160 && top_px[2] < 90,
+            "MP4 top half MUST be RED (not upside-down!), got {:?}",
+            top_px
+        );
+        assert!(
+            bot_px[2] > 160 && bot_px[0] < 90,
+            "MP4 bottom half MUST be BLUE (not upside-down!), got {:?}",
+            bot_px
+        );
+    }
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use egui::{
-    vec2, Color32, ComboBox, Context, DragValue, Key, RichText, ScrollArea, Window,
+    vec2, Color32, ComboBox, Context, DragValue, RichText, ScrollArea, Window,
 };
 use image::ImageReader;
 
@@ -127,14 +127,7 @@ pub fn render_studio_3d_floating_window(
             ui.separator();
             render_studio_3d_contents(ctx, ui, scene, state, video_project, layer_list, dragging_video_clip, signals);
         });
-
-    if let Some(wr) = win_resp {
-        if wr.response.hovered() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Delete)) {
-            if scene.delete_selected_object() {
-                signals.push(Studio3DSignal::Toast("Deleted 3D object".into()));
-            }
-        }
-    }
+    let _ = win_resp;
     *open_flag = open;
 }
 

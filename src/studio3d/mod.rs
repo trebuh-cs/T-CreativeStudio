@@ -9,8 +9,9 @@ use crate::engine::{keyframes::CurveEasing, ColorRgba, Surface};
 
 pub use mesh::{Mesh3D, Modifier3D, Primitive3D, Vec3};
 pub use renderer::{
-    pick_gizmo_handle_at, project_axis_screen_dir, project_world_to_norm, raycast_plane_uv,
-    raycast_scene, render_scene_3d, GizmoHandle,
+    pick_gizmo_handle_at, project_axis_screen_dir, project_plane_uv_to_norm,
+    project_world_to_norm, raycast_plane_uv, raycast_plane_uv_cam, raycast_scene,
+    render_scene_3d, GizmoHandle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +243,7 @@ impl Object3D {
 
     /// Auto-Keyframe rule: if this 3D Object ALREADY has >= 1 keyframe, ANY edit automatically
     /// adds/updates a keyframe at the current unified timeline playhead!
+    #[allow(dead_code)]
     pub fn auto_keyframe_if_animated(&mut self, playhead_secs: f64, easing: CurveEasing) {
         if !self.keyframes.is_empty() {
             self.add_or_update_keyframe(playhead_secs, easing);
@@ -370,6 +372,7 @@ impl Camera3D {
         self.orthographic = false;
     }
 
+    #[allow(dead_code)]
     pub fn auto_keyframe_if_animated(&mut self, playhead_secs: f64, easing: CurveEasing) {
         if !self.keyframes.is_empty() {
             self.add_or_update_keyframe(playhead_secs, easing);
@@ -435,6 +438,8 @@ pub struct ScreenPlane3D<'a> {
     pub clip_id: Option<u64>,
     pub front: &'a Surface,
     pub back: Option<&'a Surface>,
+    /// When true and `back` is `None`, the back face mirrors THIS plane's own `front` surface!
+    pub mirror_back: bool,
     pub back_color: ColorRgba,
     /// Full 3D world-space transform (X, Y, Z where Z = track_base_z + z_offset + pos_3d.z)!
     pub pos_3d: Vec3,

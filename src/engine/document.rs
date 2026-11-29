@@ -553,6 +553,11 @@ impl Document {
         let f = self.animation.frames.remove(from);
         self.animation.frames.insert(to, f);
         self.animation.current_frame = to;
+        // Reload moved frame's layers BEFORE push_history() so sync_active_to_frame() doesn't overwrite it!
+        let frame = &self.animation.frames[to];
+        self.layers = frame.layers.clone();
+        self.active_layer = frame.active_layer.min(self.layers.len().saturating_sub(1));
+        self.overlay = None;
         self.animation.invalidate_onion_cache();
         self.mark_dirty_all();
         self.push_history("Reorder Frame");
@@ -701,7 +706,9 @@ impl Document {
         if self.active_layer == 0 || self.layers.len() <= 1 {
             return false;
         }
-        if self.layers[self.active_layer].is_group() || self.layers[self.active_layer - 1].is_group() {
+        let up = &self.layers[self.active_layer];
+        let lo = &self.layers[self.active_layer - 1];
+        if up.is_group() || lo.is_group() || up.is_scene3d() || lo.is_scene3d() || up.is_video() || lo.is_video() {
             return false;
         }
         let mut upper = self.layers.remove(self.active_layer);

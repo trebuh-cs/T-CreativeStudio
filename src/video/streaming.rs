@@ -130,17 +130,22 @@ impl StreamingVideoHandle {
             std::thread::Builder::new()
                 .name("tcs-vid-stream".into())
                 .spawn(move || {
-                    super::win_mf::run_streaming_reader_loop(&p, fps_bg, 960, req_rx, |fidx, surf| {
-                        let s = Arc::new(surf);
-                        if let Ok(mut c) = cache_bg.lock() {
-                            c.insert(fidx, s.clone());
-                        }
+                    super::win_mf::run_streaming_reader_loop(&p, fps_bg, 960, req_rx, |fidx, maybe_surf| {
+                        // ALWAYS clear pending_idx even on EOF/decode miss so UI never spins at 41 FPS idle!
                         if let Ok(mut pd) = pend_bg.lock() {
                             if *pd == Some(fidx) {
                                 *pd = None;
                             }
                         }
-                        s
+                        if let Some(surf) = maybe_surf {
+                            let s = Arc::new(surf);
+                            if let Ok(mut c) = cache_bg.lock() {
+                                c.insert(fidx, s.clone());
+                            }
+                            Some(s)
+                        } else {
+                            None
+                        }
                     });
                 })
                 .map_err(|e| format!("Failed to spawn streaming video thread: {e}"))?;

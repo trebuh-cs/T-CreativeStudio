@@ -176,6 +176,8 @@ pub struct PaintItApp {
     pub is_3d_interacting: bool,
     /// Active transparent 2D Drawing Overlay clip ID being painted on top of video!
     pub active_drawing_clip_id: Option<u64>,
+    /// Tracks `(clip_id, layer_revision)` so we ONLY clone the `Draw #<cid>` surface when actually modified!
+    pub last_synced_draw_rev: (Option<u64>, u64),
     pub show_command_palette: bool,
     pub command_palette_query: String,
     pub audio_project: AudioProject,
@@ -330,6 +332,7 @@ impl PaintItApp {
             exporting_exact_video: false,
             is_3d_interacting: false,
             active_drawing_clip_id: None,
+            last_synced_draw_rev: (None, 0),
             show_command_palette: false,
             command_palette_query: String::new(),
             audio_project: AudioProject::new(),
@@ -973,34 +976,12 @@ impl PaintItApp {
                     self.show_audio_popout = !self.show_audio_popout;
                     return;
                 } else if i.key_pressed(Key::N) {
-                    // Shortcut: Add New Frame in 2D Animation (Alt+N)
-                    self.commit_interactive();
-                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                        if doc.animation.base_layers.is_some() {
-                            doc.add_frame_from_base();
-                        } else {
-                            doc.add_blank_frame();
-                        }
-                        let cur = doc.animation.current_frame;
-                        let fps = doc.animation.fps.max(1.0) as f64;
-                        self.video_project.playhead_secs = cur as f64 / fps;
-                        self.video_project.revision = self.video_project.revision.wrapping_add(1);
-                        self.show_timeline_panel = true;
-                        self.set_toast(format!("Added 2D Animation Frame #{} (Alt+N)", cur + 1));
-                    }
+                    // Shortcut: Add New Frame in 2D Animation (Alt+N) onto the Unified 2D / Image track!
+                    self.add_new_2d_anim_frame();
                     return;
                 } else if i.key_pressed(Key::D) {
-                    // Shortcut: Duplicate Current/Last Frame in 2D Animation (Alt+D)
-                    self.commit_interactive();
-                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                        doc.duplicate_frame();
-                        let cur = doc.animation.current_frame;
-                        let fps = doc.animation.fps.max(1.0) as f64;
-                        self.video_project.playhead_secs = cur as f64 / fps;
-                        self.video_project.revision = self.video_project.revision.wrapping_add(1);
-                        self.show_timeline_panel = true;
-                        self.set_toast(format!("Duplicated Frame -> #{} (Alt+D)", cur + 1));
-                    }
+                    // Shortcut: Duplicate Current/Last Frame in 2D Animation (Alt+D) onto the Unified 2D / Image track!
+                    self.duplicate_2d_anim_frame();
                     return;
                 }
             }
@@ -1018,6 +999,11 @@ impl PaintItApp {
                     actions.push(AppAction::CancelInteractive);
                     return;
                 }
+            }
+
+            // Let egui TextEdit / DragValue fields handle Ctrl+A/C/V/X/Z/Y and all typing keys cleanly!
+            if text_typing || wants_kb {
+                return;
             }
 
             if i.key_pressed(Key::F4) {
@@ -1094,7 +1080,7 @@ impl PaintItApp {
                 } else if i.key_pressed(Key::R) && shift {
                     actions.push(AppAction::OpenCanvasSizeDialog);
                 } else if i.key_pressed(Key::R) {
-                    if self.show_3d_overlay || self.active_doc().map(|d| d.layers.iter().any(|l| l.is_scene3d())).unwrap_or(false) {
+                    if self.show_3d_overlay {
                         self.scene_3d.reset_camera_to_standard();
                         self.set_toast("3D Camera reset to Standard Front (Ctrl+R)".into());
                     } else {
@@ -1154,12 +1140,14 @@ impl PaintItApp {
                 return;
             }
 
-            if text_typing || wants_kb {
-                return;
-            }
+            let in_3d_gizmo_mode = self.show_3d_overlay && self.edit_focus_3d && !self.flat_edit_2d;
 
             if i.key_pressed(Key::Delete) {
-                // LASER-PRECISE Del / Entf key:
+                // If Audio Pop-Out is hovered, let Audio Studio handle Del exclusively!
+                if self.show_audio_popout && self.audio_ui.window_hovered {
+                    return;
+                }
+                // LASER-PRECISE CENTRALIZED Del / Entf key (fires EXACTLY ONCE per keypress!):
                 // 1. If a SPECIFIC KEYFRAME (3D Object KF, 3D Camera KF, or Video/Image Clip KF) is selected,
                 //    delete ONLY THAT SINGLE KEYFRAME — NEVER the whole object!
                 if let Some((oid, ki)) = self.video_ui.selected_3d_kf.take() {
@@ -1216,15 +1204,38 @@ impl PaintItApp {
                     && self.video_project.selected_clip_id.is_some()
                 {
                     if let Some(cid) = self.video_project.selected_clip_id {
+                        let ref_oid = self
+                            .video_project
+                            .clips
+                            .iter()
+                            .find(|c| c.id == cid)
+                            .and_then(|c| c.is_3d_object_ref());
                         if self.active_3d_clip_id == Some(cid) {
                             self.active_3d_clip_id = None;
                         }
+                        if self.active_drawing_clip_id == Some(cid) {
+                            self.active_drawing_clip_id = None;
+                        }
                         if self.video_project.delete_selected_clip(false) {
+                            if let Some(oid) = ref_oid {
+                                // Also remove the 3D object when its timeline clip is deleted!
+                                if !self.video_project.clips.iter().any(|c| c.is_3d_object_ref() == Some(oid)) {
+                                    self.scene_3d.objects.retain(|o| o.id != oid);
+                                    if self.scene_3d.selected_obj_id == Some(oid) {
+                                        self.scene_3d.selected_obj_id = self.scene_3d.objects.last().map(|o| o.id);
+                                    }
+                                    self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                                }
+                            }
                             self.remove_video_clip_layer(cid);
                             self.set_toast("Deleted selected timeline clip".into());
                         }
                     }
-                } else {
+                } else if self
+                    .active_doc()
+                    .map(|d| !d.active_layer_ref().is_scene3d() && !d.active_layer_ref().is_video())
+                    .unwrap_or(false)
+                {
                     actions.push(AppAction::EraseSelection);
                 }
             } else if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Comma) {
@@ -1235,7 +1246,7 @@ impl PaintItApp {
                 actions.push(AppAction::FillSelection);
             } else if i.key_pressed(Key::X) {
                 std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
-            } else if i.key_pressed(Key::D) && shift {
+            } else if i.key_pressed(Key::D) && shift && !in_3d_gizmo_mode {
                 actions.push(AppAction::StartMeshWarp);
             } else if i.key_pressed(Key::D) {
                 self.primary_color = ColorRgba::BLACK;
@@ -1256,7 +1267,7 @@ impl PaintItApp {
                 actions.push(AppAction::SelectTool(ToolId::Pencil));
             } else if i.key_pressed(Key::F) {
                 actions.push(AppAction::SelectTool(ToolId::PaintBucket));
-            } else if i.key_pressed(Key::G) {
+            } else if i.key_pressed(Key::G) && !in_3d_gizmo_mode {
                 actions.push(AppAction::SelectTool(ToolId::Gradient));
             } else if i.key_pressed(Key::K) {
                 actions.push(AppAction::SelectTool(ToolId::ColorPicker));
@@ -1293,9 +1304,9 @@ impl PaintItApp {
                 actions.push(AppAction::SelectTool(ToolId::DodgeBurn));
             } else if i.key_pressed(Key::N) {
                 actions.push(AppAction::SelectTool(ToolId::BlurSharpen));
-            } else if i.key_pressed(Key::V) {
+            } else if i.key_pressed(Key::V) && !in_3d_gizmo_mode {
                 actions.push(AppAction::SelectTool(ToolId::PerspectiveWarp));
-            } else if i.key_pressed(Key::S) {
+            } else if i.key_pressed(Key::S) && !in_3d_gizmo_mode {
                 let next = match self.active_tool {
                     ToolId::RectSelect => ToolId::LassoSelect,
                     ToolId::LassoSelect => ToolId::EllipseSelect,
@@ -1303,7 +1314,7 @@ impl PaintItApp {
                     _ => ToolId::RectSelect,
                 };
                 actions.push(AppAction::SelectTool(next));
-            } else if i.key_pressed(Key::M) {
+            } else if i.key_pressed(Key::M) && !in_3d_gizmo_mode {
                 let next = if self.active_tool == ToolId::MoveSelectedPixels {
                     ToolId::MoveSelection
                 } else {
@@ -1376,21 +1387,41 @@ impl PaintItApp {
                 }
                 AppAction::SwitchDoc(i) => {
                     self.commit_interactive();
+                    self.effect_dialog = None;
                     if i < self.documents.len() {
                         self.active_doc_idx = i;
+                        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
                     }
                 }
                 AppAction::CloseDoc(i) => {
                     self.commit_interactive();
+                    self.effect_dialog = None;
                     if i < self.documents.len() {
                         let removed = self.documents.remove(i);
                         self.canvas_textures.remove(&removed.id);
                         self.canvas_uploaded_rev.remove(&removed.id);
                         self.doc_thumbnails.remove(&removed.id);
                         self.doc_thumb_rev.remove(&removed.id);
+                        for l in &removed.layers {
+                            self.layer_thumbnails.remove(&l.id);
+                            self.mask_thumbnails.remove(&l.id);
+                        }
+                        // Clean up AnimFrame/LiveDocument/LiveAnimation clips referencing the closed document!
+                        self.video_project.clips.retain(|c| !matches!(
+                            c.source,
+                            VideoClipSource::AnimFrame { doc_id, .. }
+                                | VideoClipSource::LiveDocument { doc_id }
+                                | VideoClipSource::LiveAnimation { doc_id }
+                                if doc_id == removed.id
+                        ));
+                        self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                        if i < self.active_doc_idx {
+                            self.active_doc_idx = self.active_doc_idx.saturating_sub(1);
+                        }
                         if self.active_doc_idx >= self.documents.len() && !self.documents.is_empty() {
                             self.active_doc_idx = self.documents.len() - 1;
                         }
+                        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
                     }
                 }
                 AppAction::CloseActiveDoc => {
@@ -1815,10 +1846,29 @@ impl PaintItApp {
                 }
                 AppAction::SelectLayer(idx) => {
                     self.commit_interactive();
+                    let mut picked_3d = false;
+                    let mut picked_draw_cid: Option<u64> = None;
+                    let mut picked_2d = false;
                     if let Some(doc) = self.active_doc_mut() {
                         if idx < doc.layers.len() {
                             doc.active_layer = idx;
+                            let l = &doc.layers[idx];
+                            if l.is_scene3d() {
+                                picked_3d = true;
+                            } else if !l.is_video() {
+                                picked_2d = true;
+                                if let Some(rest) = l.name.strip_prefix("Draw #") {
+                                    picked_draw_cid = rest.parse::<u64>().ok();
+                                }
+                            }
                         }
+                    }
+                    if picked_3d && self.show_3d_overlay {
+                        self.edit_focus_3d = true;
+                        self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                    } else if picked_2d {
+                        self.edit_focus_3d = false;
+                        self.active_drawing_clip_id = picked_draw_cid;
                     }
                 }
                 AppAction::ImportLayerFromFile => {
@@ -2037,7 +2087,21 @@ impl PaintItApp {
                 }
                 AppAction::StartPerspectiveTransform => {
                     self.commit_interactive();
-                    if let Some(doc) = self.active_doc_mut() {
+                    self.edit_focus_3d = false;
+                    self.focus_paintable_2d_target();
+                    let non_warpable = self
+                        .active_doc()
+                        .map(|d| {
+                            let l = d.active_layer_ref();
+                            l.is_scene3d()
+                                || l.is_video()
+                                || l.is_group()
+                                || matches!(l.kind, LayerKind::Adjustment(_))
+                        })
+                        .unwrap_or(true);
+                    if non_warpable {
+                        self.set_toast("Select a 2D raster layer to use Perspective Warp (use 3D Gizmos for 3D/Video planes)".into());
+                    } else if let Some(doc) = self.active_doc_mut() {
                         let (surf, bounds) = doc.extract_selected_surface(false);
                         let backup = doc.active_layer_ref().surface.clone();
                         let layer_idx = doc.active_layer;
@@ -2068,7 +2132,21 @@ impl PaintItApp {
                 }
                 AppAction::StartMeshWarp => {
                     self.commit_interactive();
-                    if let Some(doc) = self.active_doc_mut() {
+                    self.edit_focus_3d = false;
+                    self.focus_paintable_2d_target();
+                    let non_warpable = self
+                        .active_doc()
+                        .map(|d| {
+                            let l = d.active_layer_ref();
+                            l.is_scene3d()
+                                || l.is_video()
+                                || l.is_group()
+                                || matches!(l.kind, LayerKind::Adjustment(_))
+                        })
+                        .unwrap_or(true);
+                    if non_warpable {
+                        self.set_toast("Select a 2D raster layer to use Mesh Warp (use 3D Gizmos for 3D/Video planes)".into());
+                    } else if let Some(doc) = self.active_doc_mut() {
                         let (surf, bounds) = doc.extract_selected_surface(false);
                         let backup = doc.active_layer_ref().surface.clone();
                         let layer_idx = doc.active_layer;
@@ -2356,24 +2434,11 @@ impl PaintItApp {
                     }
                 }
                 AppAction::SelectTool(tool) => {
-                    // Clicking ANY 2D paint/drawing/selection tool switches cleanly to 2D editing on the
-                    // active target (2D Canvas, selected Image clip, or selected Drawing Overlay) — ZERO surprise layers!
+                    // Clicking ANY 2D editing/selection/move/warp/retouch tool switches cleanly to 2D editing
+                    // on a real paintable 2D target (NEVER leaving `active_layer` stuck on `LayerKind::Scene3D`!).
                     self.edit_focus_3d = false;
-                    let is_draw_tool = matches!(
-                        tool,
-                        ToolId::Paintbrush
-                            | ToolId::Pencil
-                            | ToolId::Eraser
-                            | ToolId::PaintBucket
-                            | ToolId::LineCurve
-                            | ToolId::Shapes
-                            | ToolId::Text
-                            | ToolId::Smudge
-                            | ToolId::CloneStamp
-                            | ToolId::Recolor
-                            | ToolId::Gradient
-                    );
-                    if is_draw_tool {
+                    let is_nav_only = matches!(tool, ToolId::Pan | ToolId::Zoom);
+                    if !is_nav_only {
                         self.focus_paintable_2d_target();
                     }
                     if tool != self.active_tool {
@@ -2652,7 +2717,9 @@ impl PaintItApp {
         };
         let clip_fi = self.video_project.clips.iter().find_map(|c| {
             if let Some((did, fi)) = c.is_anim_frame() {
-                if did == doc_id && ph >= c.start_secs - 1e-4 && ph < c.end_secs() + 1e-4 {
+                // Half-open interval [start - eps, end - eps) so stepping 1 frame forward from 0.0 -> 0.0833s
+                // cleanly enters Frame 1 instead of staying stuck on Frame 0's end boundary!
+                if did == doc_id && ph >= c.start_secs - 1e-5 && ph < c.end_secs() - 1e-5 {
                     return Some(fi);
                 }
             }
@@ -2996,24 +3063,37 @@ impl PaintItApp {
     /// - When camera orbits/zooms or planes move in 3D: renders true double-sided 3D planes with customizable Back-Side Texture!
     /// - Cached cleanly -> **0.0 ms idle overhead**!
     pub fn sync_unified_dynamic_layers(&mut self) {
-        // First sync any freshly painted strokes from active `Draw #<cid>` layer back into its `DrawingOverlay` OR `Image` clip!
+        // First sync any freshly painted strokes from active `Draw #<cid>` layer back into its `DrawingOverlay` OR `Image` clip
+        // — ONLY when `l.revision` actually changed (ZERO idle full-canvas clone per frame!).
         if let Some(cid) = self.active_drawing_clip_id {
-            let painted_surf = self.active_doc().and_then(|d| {
+            let draw_rev = self.active_doc().and_then(|d| {
                 d.layers
                     .iter()
                     .find(|l| l.name == format!("Draw #{cid}"))
-                    .map(|l| (l.revision, l.surface.clone()))
+                    .map(|l| l.revision)
             });
-            if let Some((_rev, surf)) = painted_surf {
-                if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
-                    match c.source {
-                        VideoClipSource::DrawingOverlay(_) => {
-                            c.source = VideoClipSource::DrawingOverlay(Arc::new(surf));
+            if let Some(rev) = draw_rev {
+                if self.last_synced_draw_rev != (Some(cid), rev) {
+                    let painted_surf = self.active_doc().and_then(|d| {
+                        d.layers
+                            .iter()
+                            .find(|l| l.name == format!("Draw #{cid}"))
+                            .map(|l| l.surface.clone())
+                    });
+                    if let Some(surf) = painted_surf {
+                        if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                            match c.source {
+                                VideoClipSource::DrawingOverlay(_) => {
+                                    c.source = VideoClipSource::DrawingOverlay(Arc::new(surf));
+                                }
+                                VideoClipSource::Image(_) => {
+                                    c.source = VideoClipSource::Image(Arc::new(surf));
+                                }
+                                _ => {}
+                            }
                         }
-                        VideoClipSource::Image(_) => {
-                            c.source = VideoClipSource::Image(Arc::new(surf));
-                        }
-                        _ => {}
+                        self.last_synced_draw_rev = (Some(cid), rev);
+                        self.video_project.revision = self.video_project.revision.wrapping_add(1);
                     }
                 }
             }
@@ -3043,12 +3123,31 @@ impl PaintItApp {
             .layers
             .iter()
             .filter(|l| !l.is_scene3d() && !l.is_video())
-            .fold(0u64, |acc, l| acc.wrapping_add(l.revision).wrapping_add(if l.visible { 1 } else { 0 }));
+            .fold(0u64, |acc, l| {
+                acc.wrapping_mul(31)
+                    .wrapping_add(l.revision)
+                    .wrapping_add((l.visible as u64) << 1)
+                    .wrapping_add((l.opacity as u64) << 8)
+                    .wrapping_add((l.blend_mode as u64) << 16)
+                    .wrapping_add((l.mask.is_some() as u64) << 24)
+                    .wrapping_add((l.style.is_active() as u64) << 25)
+            });
+        // Include ALL state affecting unified output (doc_id, frame, overlay, playing, interacting, active_3d_clip, has_visible_3d)!
+        let extra_state_hash: u64 = active_doc_id
+            .wrapping_mul(1315423911)
+            .wrapping_add((doc.animation.current_frame as u64).wrapping_mul(2654435761))
+            .wrapping_add(doc.composite_revision.wrapping_mul(40503))
+            .wrapping_add(if doc.overlay.is_some() { 0xA5A5_1111 } else { 0 })
+            .wrapping_add(if has_visible_3d { 1 } else { 0 })
+            .wrapping_add(if self.video_project.playing { 2 } else { 0 })
+            .wrapping_add(if self.is_3d_interacting { 4 } else { 0 })
+            .wrapping_add(if self.flat_edit_2d { 8 } else { 0 })
+            .wrapping_add(self.active_3d_clip_id.unwrap_or(0).wrapping_mul(65599));
         let sync_key = (
             self.video_project
                 .revision
                 .wrapping_add(doc_2d_rev)
-                .wrapping_add(if self.flat_edit_2d { 99991 } else { 0 }),
+                .wrapping_add(extra_state_hash),
             quantized_ms,
             self.scene_3d.revision,
             self.show_3d_overlay,
@@ -3088,7 +3187,7 @@ impl PaintItApp {
                 .iter()
                 .filter(|c| c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_)))
                 .map(|c| {
-                    let track_vis = self.video_project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(true);
+                    let track_vis = self.video_project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(false);
                     let active = !scene3d_owns_unified
                         && track_vis
                         && ph >= c.start_secs - 1e-4
@@ -3130,7 +3229,13 @@ impl PaintItApp {
                 if clip.is_audio_only() || clip.is_3d_object_ref().is_some() {
                     continue;
                 }
-                let track_vis = self.video_project.tracks.get(clip.track_idx).map(|t| t.visible).unwrap_or(true);
+                // Never bleed another open document's AnimFrame into this document's 3D viewport!
+                if let Some((did, _)) = clip.is_anim_frame() {
+                    if did != active_doc_id {
+                        continue;
+                    }
+                }
+                let track_vis = self.video_project.tracks.get(clip.track_idx).map(|t| t.visible).unwrap_or(false);
                 if track_vis && ph >= clip.start_secs - 1e-4 && ph < clip.end_secs() + 1e-4 {
                     let s = render_single_clip_surface(clip, ph, doc_w, doc_h, &rctx);
                     clip_surfaces.insert(clip.id, s);
@@ -3171,6 +3276,10 @@ impl PaintItApp {
             let mut base_2d_screen: Option<Surface> = None;
             let mut back_screen_surf: Option<Surface> = None;
             let mut back_screen_color = self.scene_3d.screen_back_color;
+            let mirror_back = matches!(
+                self.scene_3d.screen_back_texture,
+                crate::studio3d::ScreenBackTexture::MirrorFront
+            );
 
             let has_any_anim_frame_clip = self.video_project.clips.iter().any(|c| {
                 matches!(c.source, VideoClipSource::AnimFrame { doc_id, .. } if doc_id == active_doc_id)
@@ -3226,11 +3335,14 @@ impl PaintItApp {
                                 .cloned()
                                 .collect();
                             if !non_3d_layers.is_empty() {
-                                base_2d_screen = Some(crate::engine::Compositor::flatten(
+                                let mut out = Surface::new(doc_w, doc_h);
+                                crate::engine::Compositor::composite_region(
                                     &non_3d_layers,
-                                    doc_w,
-                                    doc_h,
-                                ));
+                                    &mut out,
+                                    crate::engine::IntRect::new(0, 0, doc_w as i32, doc_h as i32),
+                                    doc_ref.overlay.as_ref(),
+                                );
+                                base_2d_screen = Some(out);
                             }
                         }
                     }
@@ -3240,13 +3352,8 @@ impl PaintItApp {
                             back_screen_color = *col;
                         }
                         crate::studio3d::ScreenBackTexture::MirrorFront => {
-                            back_screen_surf = base_2d_screen.clone().or_else(|| {
-                                self.video_project
-                                    .clips
-                                    .iter()
-                                    .find(|c| matches!(c.source, VideoClipSource::AnimFrame { doc_id, .. } if doc_id == active_doc_id))
-                                    .and_then(|c| clip_surfaces.get(&c.id).cloned())
-                            });
+                            // Handled per-plane via `mirror_back: true` so EVERY plane mirrors its OWN front!
+                            back_screen_surf = None;
                         }
                         crate::studio3d::ScreenBackTexture::CustomImage(s) => {
                             back_screen_surf = Some(s.clone());
@@ -3298,6 +3405,7 @@ impl PaintItApp {
                         clip_id: None,
                         front: base_s,
                         back: back_screen_surf.as_ref(),
+                        mirror_back,
                         back_color: back_screen_color,
                         pos_3d: crate::studio3d::Vec3::new(0.0, 0.0, base_z),
                         rot_3d_deg: crate::studio3d::Vec3::ZERO,
@@ -3319,6 +3427,7 @@ impl PaintItApp {
                             clip_id: Some(clip.id),
                             front: csurf,
                             back: back_screen_surf.as_ref(),
+                            mirror_back,
                             back_color: back_screen_color,
                             pos_3d: wpos,
                             rot_3d_deg: crate::studio3d::Vec3::new(r3[0], r3[1], r3[2]),
@@ -3601,16 +3710,19 @@ impl PaintItApp {
             .unwrap_or("mp4")
             .to_ascii_lowercase();
         let mix = self.video_project.mixdown_audio(0.0, dur, 44100);
-        let res: Result<usize, String> = match ext.as_str() {
+        let res: Result<(PathBuf, usize, String), String> = match ext.as_str() {
             "mp4" => video_io::export_video_mp4_or_avi(&path, &frames, fps, &mix, 44100)
-                .map(|(_, bytes, _)| bytes),
-            "gif" => video_io::export_video_gif(&path, &frames, fps),
-            _ => video_io::export_mjpeg_avi(&path, &frames, fps, &mix, 44100, 90),
+                .map(|(p, b, is_mp4)| (p, b, if is_mp4 { "MP4".into() } else { "AVI".into() })),
+            "gif" => video_io::export_video_gif(&path, &frames, fps)
+                .map(|b| (path.clone(), b, "GIF".into())),
+            _ => video_io::export_mjpeg_avi(&path, &frames, fps, &mix, 44100, 90)
+                .map(|b| (path.clone(), b, "AVI".into())),
         };
         match res {
-            Ok(bytes) => self.set_toast(format!(
-                "Exported {} ({} frames, {:.2} MB)!",
-                path.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
+            Ok((actual_path, bytes, fmt)) => self.set_toast(format!(
+                "Exported {} [{}] ({} frames, {:.2} MB)!",
+                actual_path.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
+                fmt,
                 frames.len(),
                 bytes as f64 / (1024.0 * 1024.0)
             )),
@@ -3878,16 +3990,7 @@ impl eframe::App for PaintItApp {
                     }
                 });
 
-            // Del / Entf deletes selected 3D object when docked 3D panel is hovered!
-            if showing_3d
-                && dock_resp.response.hovered()
-                && !ctx.wants_keyboard_input()
-                && ctx.input(|i| i.key_pressed(Key::Delete))
-            {
-                if self.scene_3d.delete_selected_object() {
-                    s3d_sigs.push(Studio3DSignal::Toast("Deleted 3D object".into()));
-                }
-            }
+            let _ = dock_resp;
         }
 
         // 3. ONE MASTER UNIFIED TIMELINE DOCK (2D / Image Tracks + 3D Tracks + Video + Text + Audio!)
@@ -3978,8 +4081,24 @@ impl eframe::App for PaintItApp {
                 }
                 TimelineAction::DeleteFrame(idx) => {
                     self.commit_interactive();
-                    if let Some(doc) = self.active_doc_mut() {
-                        doc.delete_frame(idx);
+                    let deleted_doc = self.active_doc_mut().and_then(|doc| {
+                        let did = doc.id;
+                        doc.delete_frame(idx).then_some(did)
+                    });
+                    if let Some(did) = deleted_doc {
+                        // Remove deleted frame's AnimFrame clip and shift subsequent frame_idx down by 1!
+                        self.video_project.clips.retain(|c| {
+                            !matches!(c.source, VideoClipSource::AnimFrame { doc_id, frame_idx } if doc_id == did && frame_idx == idx)
+                        });
+                        for c in &mut self.video_project.clips {
+                            if let VideoClipSource::AnimFrame { doc_id, frame_idx } = &mut c.source {
+                                if *doc_id == did && *frame_idx > idx {
+                                    *frame_idx -= 1;
+                                    c.name = format!("Frame {}", *frame_idx + 1);
+                                }
+                            }
+                        }
+                        self.video_project.revision = self.video_project.revision.wrapping_add(1);
                     }
                     self.sync_anim_frames_to_2d_track();
                 }
@@ -4194,8 +4313,19 @@ impl eframe::App for PaintItApp {
                     } else {
                         samples
                     };
+                    // Isolate to a single clean track so old unrelated Audio Studio tracks don't get mixed
+                    // back into this timeline clip on "Apply Changes Back"!
+                    self.audio_project.push_undo();
+                    self.audio_project.tracks.truncate(1);
+                    if self.audio_project.tracks.is_empty() {
+                        self.audio_project.add_track(Some("Audio 1".into()));
+                    }
                     if let Some(tr) = self.audio_project.tracks.get_mut(0) {
                         tr.clips.clear();
+                        tr.mute = false;
+                        tr.solo = false;
+                        tr.gain_db = 0.0;
+                        tr.pan = 0.0;
                     }
                     self.audio_project.add_clip_to_track(0, name.clone(), 0.0, ready);
                     self.audio_project.selected_track = 0;
@@ -4249,17 +4379,41 @@ impl eframe::App for PaintItApp {
                     self.export_unified_video();
                 }
                 VideoStudioSignal::FreezeUnifiedFrameToLayer => {
+                    // Render a clean GIZMO-FREE snapshot of the current unified frame and add it as a proper
+                    // timeline `Image` clip on a `2D / Image` track (NEVER an opaque raster layer on top of `3D Scene`!).
+                    let saved_3d_ov = self.show_3d_overlay;
+                    let saved_flat = self.flat_edit_2d;
+                    self.show_3d_overlay = false;
+                    self.flat_edit_2d = false;
+                    self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
                     self.sync_unified_dynamic_layers();
-                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    let snap = self.documents.get_mut(self.active_doc_idx).map(|doc| {
                         doc.update_composite();
-                        let snap = doc.composite.clone();
-                        let layer = Layer::from_surface("Frozen Frame", snap);
-                        let ins = (doc.active_layer + 1).min(doc.layers.len());
-                        doc.layers.insert(ins, layer);
-                        doc.active_layer = ins;
-                        doc.mark_dirty_all();
-                        doc.push_history("Freeze Unified Frame");
-                        self.set_toast("Stamped unified 2D+Video+3D frame onto a paintable 2D layer!".into());
+                        doc.composite.clone()
+                    });
+                    self.show_3d_overlay = saved_3d_ov;
+                    self.flat_edit_2d = saved_flat;
+                    self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+                    if let Some(snap_surf) = snap {
+                        let ph = self.video_project.playhead_secs;
+                        let dur = 2.0;
+                        let tr = self.video_project.find_non_overlapping_track(
+                            VideoTrackKind::Drawing2D,
+                            ph,
+                            ph + dur,
+                            0,
+                        );
+                        let clip = VideoClip::new(
+                            0,
+                            format!("Frozen @{ph:.2}s"),
+                            tr,
+                            ph,
+                            dur,
+                            VideoClipSource::Image(Arc::new(snap_surf)),
+                        );
+                        let cid = self.video_project.add_clip(clip);
+                        self.video_project.selected_clip_id = Some(cid);
+                        self.set_toast("Captured clean Freeze Frame onto a 2D / Image Timeline Track!".into());
                     }
                 }
             }

@@ -186,7 +186,7 @@ pub fn compose_video_frame(
             !c.is_audio_only()
                 && time_secs >= c.start_secs
                 && time_secs < c.end_secs()
-                && project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(true)
+                && project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(false)
         })
         .collect();
 
@@ -274,7 +274,8 @@ fn sample_clip_source(
 ) -> Option<Surface> {
     let speed = clip.speed.clamp(0.1, 16.0) as f64;
     let src_t = if clip.reversed {
-        (clip.source_in_secs + (clip.duration_secs - local_t) * speed).max(0.0)
+        // Subtract a tiny epsilon so local_t == 0 samples the final frame instead of wrapping to Frame 0!
+        (clip.source_in_secs + ((clip.duration_secs - local_t) * speed - 1e-4).max(0.0)).max(0.0)
     } else {
         (clip.source_in_secs + local_t * speed).max(0.0)
     };
@@ -282,7 +283,8 @@ fn sample_clip_source(
     match &clip.source {
         VideoClipSource::Image(s) | VideoClipSource::DrawingOverlay(s) => Some((**s).clone()),
         VideoClipSource::AnimFrame { doc_id, frame_idx } => {
-            let doc = ctx.documents.iter().find(|d| d.id == *doc_id).or_else(|| ctx.documents.first())?;
+            // Strict doc_id match (NEVER fall back to another open document!)
+            let doc = ctx.documents.iter().find(|d| d.id == *doc_id)?;
             if *frame_idx == doc.animation.current_frame {
                 let non_3d: Vec<crate::engine::Layer> = doc
                     .layers
@@ -290,7 +292,14 @@ fn sample_clip_source(
                     .filter(|l| !l.is_scene3d() && !l.is_video() && !l.name.starts_with("Draw #") && l.visible)
                     .cloned()
                     .collect();
-                Some(Compositor::flatten(&non_3d, doc.width, doc.height))
+                let mut out = Surface::new(doc.width, doc.height);
+                Compositor::composite_region(
+                    &non_3d,
+                    &mut out,
+                    IntRect::new(0, 0, doc.width as i32, doc.height as i32),
+                    doc.overlay.as_ref(),
+                );
+                Some(out)
             } else if let Some(fr) = doc.animation.frames.get(*frame_idx) {
                 let non_3d: Vec<crate::engine::Layer> = fr
                     .layers
@@ -320,11 +329,11 @@ fn sample_clip_source(
         }
         VideoClipSource::Object3DRef { .. } => None,
         VideoClipSource::LiveDocument { doc_id } => {
-            let doc = ctx.documents.iter().find(|d| d.id == *doc_id).or_else(|| ctx.documents.first())?;
+            let doc = ctx.documents.iter().find(|d| d.id == *doc_id)?;
             Some(doc.composite.clone())
         }
         VideoClipSource::LiveAnimation { doc_id } => {
-            let doc = ctx.documents.iter().find(|d| d.id == *doc_id).or_else(|| ctx.documents.first())?;
+            let doc = ctx.documents.iter().find(|d| d.id == *doc_id)?;
             let anim = &doc.animation;
             let count = anim.frames.len();
             if count <= 1 {

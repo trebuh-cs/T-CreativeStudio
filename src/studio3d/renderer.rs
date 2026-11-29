@@ -77,6 +77,7 @@ fn gizmo_world_pos(_scene: &Scene3D, obj: &super::Object3D, ext_base_z: f32) -> 
 }
 
 /// Pick the exact Blender gizmo handle under normalized pointer `(nx, ny)` for the selected 3D object.
+#[allow(dead_code)]
 pub fn pick_gizmo_handle(
     scene: &Scene3D,
     nx: f32,
@@ -113,6 +114,7 @@ pub fn pick_gizmo_handle_at(
     let show_scale = matches!(scene.gizmo_mode, GizmoMode3D::All | GizmoMode3D::Scale);
 
     // 1. Scale handles (cubes at 0.62*len in All mode, or 1.0*len in Scale mode) + center uniform ring
+    //    Checked BEFORE Move shafts so clicking directly on a Scale cube is NEVER stolen by the underlying shaft!
     if show_scale {
         let s_frac = if scene.gizmo_mode == GizmoMode3D::All { 0.62 } else { 1.0 };
         for (h, dir) in [
@@ -122,7 +124,7 @@ pub fn pick_gizmo_handle_at(
         ] {
             if let Some((tx, ty)) = project_norm(vp, p.add(dir)) {
                 let d = ((nx - tx) * aspect).hypot(ny - ty);
-                consider(h, d, 0.028);
+                consider(h, d * 0.60, 0.028);
             }
         }
         let d_center = ((nx - ox) * aspect).hypot(ny - oy);
@@ -131,7 +133,7 @@ pub fn pick_gizmo_handle_at(
         }
     }
 
-    // 2. Move arrow tips & shafts
+    // 2. Move arrow tips (high priority)
     if show_move {
         for (h, dir) in [
             (GizmoHandle::MoveX, Vec3::new(len, 0.0, 0.0)),
@@ -139,11 +141,8 @@ pub fn pick_gizmo_handle_at(
             (GizmoHandle::MoveZ, Vec3::new(0.0, 0.0, len)),
         ] {
             if let Some((tx, ty)) = project_norm(vp, p.add(dir)) {
-                // Prioritize tip cone, then shaft
                 let d_tip = ((nx - tx) * aspect).hypot(ny - ty);
-                consider(h, d_tip * 0.75, 0.032);
-                let d_seg = point_seg_dist(nx * aspect, ny, ox * aspect, oy, tx * aspect, ty);
-                consider(h, d_seg, 0.024);
+                consider(h, d_tip * 0.68, 0.032);
             }
         }
     }
@@ -172,6 +171,23 @@ pub fn pick_gizmo_handle_at(
         }
     }
 
+    // 4. Move shafts (fallback when not directly on a Scale cube, Move tip, Uniform ring, or Rotate ring)
+    drop(consider);
+    if show_move && best.is_none() {
+        for (h, dir) in [
+            (GizmoHandle::MoveX, Vec3::new(len, 0.0, 0.0)),
+            (GizmoHandle::MoveY, Vec3::new(0.0, len, 0.0)),
+            (GizmoHandle::MoveZ, Vec3::new(0.0, 0.0, len)),
+        ] {
+            if let Some((tx, ty)) = project_norm(vp, p.add(dir)) {
+                let d_seg = point_seg_dist(nx * aspect, ny, ox * aspect, oy, tx * aspect, ty);
+                if d_seg < 0.024 && best.map(|(_, bd)| d_seg < bd).unwrap_or(true) {
+                    best = Some((h, d_seg));
+                }
+            }
+        }
+    }
+
     best.map(|(h, _)| h)
 }
 
@@ -188,12 +204,36 @@ fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (px - cx).hypot(py - cy)
 }
 
-/// Raycast a single double-sided 2D/Video/Image `ScreenPlane3D` transformed by `(pos_3d, rot_3d_deg, scale_3d)`.
-/// Returns `Some((hit_distance, [u, v]))` in `[0..1] x [0..1]` so you can BOTH click-to-select ANY 2D/Video plane
-/// in 3D space AND paint directly onto moved/rotated/zoomed 2D canvases pixel-accurately under your cursor!
+/// Project a 2D plane UV (`[u, v]` in `[0..1]`) onto normalized viewport coordinates `(nx, ny)` in `[0..1]`.
+/// Powers accurate 2D brush cursor rings & overlays on moved/tilted/zoomed 3D planes!
 #[allow(clippy::too_many_arguments)]
-pub fn raycast_plane_uv(
-    scene: &Scene3D,
+pub fn project_plane_uv_to_norm(
+    cam: &Camera3D,
+    uv: [f32; 2],
+    aspect: f32,
+    pos_3d: Vec3,
+    rot_3d_deg: Vec3,
+    scale_3d: Vec3,
+    flat_locked: bool,
+) -> Option<(f32, f32)> {
+    if cam.is_front_default() && flat_locked {
+        return Some((uv[0], uv[1]));
+    }
+    let vp = cam.view_proj(aspect);
+    let base_dist = 5.0f32;
+    let screen_half_h = base_dist * (cam.fov_deg.to_radians() * 0.5).tan();
+    let screen_half_w = screen_half_h * aspect;
+    let model = Mat4::trs(pos_3d, rot_3d_deg, scale_3d);
+    let lx = (uv[0] * 2.0 - 1.0) * screen_half_w;
+    let ly = (1.0 - uv[1] * 2.0) * screen_half_h;
+    let wp = model.transform_point(Vec3::new(lx, ly, 0.0));
+    project_norm(vp, wp)
+}
+
+/// Raycast a single double-sided 2D/Video/Image `ScreenPlane3D` using only `&Camera3D` (zero heap allocation!).
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_plane_uv_cam(
+    cam: &Camera3D,
     nx: f32,
     ny: f32,
     aspect: f32,
@@ -202,16 +242,22 @@ pub fn raycast_plane_uv(
     scale_3d: Vec3,
     flat_locked: bool,
 ) -> Option<(f32, [f32; 2])> {
-    if scene.camera.is_front_default() && flat_locked {
+    let (ray_o, ray_d) = cam.screen_ray(nx, ny, aspect);
+    if cam.is_front_default() && flat_locked {
         if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
-            return Some(((5.0 - pos_3d.z).max(0.05), [nx, ny]));
+            // Exact Euclidean distance along camera ray (not perpendicular dz!) so background planes never beat front cubes near viewport edges.
+            let t = if ray_d.z.abs() > 1e-5 {
+                ((pos_3d.z - ray_o.z) / ray_d.z).max(0.05)
+            } else {
+                (5.0 - pos_3d.z).max(0.05)
+            };
+            return Some((t, [nx, ny]));
         }
         return None;
     }
 
-    let (ray_o, ray_d) = scene.camera.screen_ray(nx, ny, aspect);
     let base_dist = 5.0f32;
-    let screen_half_h = base_dist * (scene.camera.fov_deg.to_radians() * 0.5).tan();
+    let screen_half_h = base_dist * (cam.fov_deg.to_radians() * 0.5).tan();
     let screen_half_w = screen_half_h * aspect;
     let model = Mat4::trs(pos_3d, rot_3d_deg, scale_3d);
 
@@ -258,6 +304,21 @@ pub fn raycast_plane_uv(
         }
     }
     best
+}
+
+/// Raycast a single double-sided 2D/Video/Image `ScreenPlane3D` transformed by `(pos_3d, rot_3d_deg, scale_3d)`.
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_plane_uv(
+    scene: &Scene3D,
+    nx: f32,
+    ny: f32,
+    aspect: f32,
+    pos_3d: Vec3,
+    rot_3d_deg: Vec3,
+    scale_3d: Vec3,
+    flat_locked: bool,
+) -> Option<(f32, [f32; 2])> {
+    raycast_plane_uv_cam(&scene.camera, nx, ny, aspect, pos_3d, rot_3d_deg, scale_3d, flat_locked)
 }
 
 /// Cast a camera ray from normalized viewport coordinates `nx, ny in [0..1]` into the 3D scene!
@@ -519,19 +580,35 @@ fn render_scene_3d_internal(
     let mut tris: Vec<ScreenTri> = Vec::with_capacity(4096);
 
     // 4A. Double-Sided 2D/Video/Image Screen Planes in 3D Space!
-    // Supports full 3D Position/Rotation/Scale (`Mat4::trs`) so EVERY timeline object can fly freely in 3D space!
+    // Sorted BACK-to-FRONT along view direction so translucent 2D/Drawing planes composite cleanly over videos!
     let base_dist = 5.0f32;
     let screen_half_h = base_dist * (scene.camera.fov_deg.to_radians() * 0.5).tan();
     let screen_half_w = screen_half_h * aspect;
+    let view_fwd = scene.camera.target.sub(eye).normalized();
 
-    for (pi, plane) in ext_tex.screen_planes.iter().enumerate() {
-        if cam_is_front && plane.is_flat_screen_locked() {
-            continue;
-        }
+    let mut planes_3d: Vec<(usize, &ScreenPlane3D<'_>, f32)> = ext_tex
+        .screen_planes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !(cam_is_front && p.is_flat_screen_locked()))
+        .map(|(pi, p)| {
+            let depth = p.pos_3d.sub(eye).dot(view_fwd);
+            (pi, p, depth)
+        })
+        .collect();
+    // Farthest first (descending depth along view_fwd)
+    planes_3d.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    for (pi, plane, _depth) in planes_3d {
         let model = Mat4::trs(plane.pos_3d, plane.rot_3d_deg, plane.scale_3d);
         let rot_mat = Mat4::rotation_euler_deg(plane.rot_3d_deg);
         let front_normal = rot_mat.transform_dir(Vec3::new(0.0, 0.0, 1.0)).normalized();
-        let is_back = eye.sub(plane.pos_3d).dot(front_normal) < 0.0;
+        let view_to_eye = if scene.camera.orthographic {
+            eye.sub(scene.camera.target)
+        } else {
+            eye.sub(plane.pos_3d)
+        };
+        let is_back = view_to_eye.dot(front_normal) < 0.0;
         let n = if is_back { front_normal.scale(-1.0) } else { front_normal };
 
         let tl = model.transform_point(Vec3::new(-screen_half_w, screen_half_h, 0.0));
@@ -545,51 +622,52 @@ fn render_scene_3d_internal(
             (br, [1.0, 1.0]),
             (bl, [0.0, 1.0]),
         ];
-        // Two triangles covering the double-sided screen quad
+        // Two triangles covering the double-sided screen quad, clipped cleanly against near plane w >= 0.08!
         for &[i0, i1, i2] in &[[0usize, 2, 1], [0, 3, 2]] {
             let (p0, uv0) = quad_verts[i0];
             let (p1, uv1) = quad_verts[i1];
             let (p2, uv2) = quad_verts[i2];
-            let c0 = vp.project_clip(p0);
-            let c1 = vp.project_clip(p1);
-            let c2 = vp.project_clip(p2);
-            if c0[3] <= 0.08 || c1[3] <= 0.08 || c2[3] <= 0.08 {
-                continue;
+            let cv0 = ClipVert3D { clip: vp.project_clip(p0), wpos: p0, normal: n, uv: uv0 };
+            let cv1 = ClipVert3D { clip: vp.project_clip(p1), wpos: p1, normal: n, uv: uv1 };
+            let cv2 = ClipVert3D { clip: vp.project_clip(p2), wpos: p2, normal: n, uv: uv2 };
+            let (clipped, count) = clip_tri_near_w(cv0, cv1, cv2, 0.08);
+            for ct in clipped.iter().take(count) {
+                let [a, b, c] = *ct;
+                let iw0 = 1.0 / a.clip[3];
+                let iw1 = 1.0 / b.clip[3];
+                let iw2 = 1.0 / c.clip[3];
+                let x0 = (a.clip[0] * iw0 * 0.5 + 0.5) * wf;
+                let y0 = (0.5 - a.clip[1] * iw0 * 0.5) * hf;
+                let z0 = a.clip[2] * iw0;
+                let x1 = (b.clip[0] * iw1 * 0.5 + 0.5) * wf;
+                let y1 = (0.5 - b.clip[1] * iw1 * 0.5) * hf;
+                let z1 = b.clip[2] * iw1;
+                let x2 = (c.clip[0] * iw2 * 0.5 + 0.5) * wf;
+                let y2 = (0.5 - c.clip[1] * iw2 * 0.5) * hf;
+                let z2 = c.clip[2] * iw2;
+                let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if area.abs() < 0.08 {
+                    continue;
+                }
+                let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
+                let max_x = x0.max(x1).max(x2).ceil().min(wf - 1.0) as i32;
+                let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
+                let max_y = y0.max(y1).max(y2).ceil().min(hf - 1.0) as i32;
+                if min_x > max_x || min_y > max_y {
+                    continue;
+                }
+                tris.push(ScreenTri {
+                    x0, y0, z0, inv_w0: iw0,
+                    x1, y1, z1, inv_w1: iw1,
+                    x2, y2, z2, inv_w2: iw2,
+                    wpos0: a.wpos, wpos1: b.wpos, wpos2: c.wpos,
+                    n0: a.normal, n1: b.normal, n2: c.normal,
+                    uv0: a.uv, uv1: b.uv, uv2: c.uv,
+                    obj_idx: 0,
+                    plane_idx: Some((pi, is_back)),
+                    min_x, max_x, min_y, max_y,
+                });
             }
-            let iw0 = 1.0 / c0[3];
-            let iw1 = 1.0 / c1[3];
-            let iw2 = 1.0 / c2[3];
-            let x0 = (c0[0] * iw0 * 0.5 + 0.5) * wf;
-            let y0 = (0.5 - c0[1] * iw0 * 0.5) * hf;
-            let z0 = c0[2] * iw0;
-            let x1 = (c1[0] * iw1 * 0.5 + 0.5) * wf;
-            let y1 = (0.5 - c1[1] * iw1 * 0.5) * hf;
-            let z1 = c1[2] * iw1;
-            let x2 = (c2[0] * iw2 * 0.5 + 0.5) * wf;
-            let y2 = (0.5 - c2[1] * iw2 * 0.5) * hf;
-            let z2 = c2[2] * iw2;
-            let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-            if area.abs() < 0.08 {
-                continue;
-            }
-            let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
-            let max_x = x0.max(x1).max(x2).ceil().min(wf - 1.0) as i32;
-            let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
-            let max_y = y0.max(y1).max(y2).ceil().min(hf - 1.0) as i32;
-            if min_x > max_x || min_y > max_y {
-                continue;
-            }
-            tris.push(ScreenTri {
-                x0, y0, z0, inv_w0: iw0,
-                x1, y1, z1, inv_w1: iw1,
-                x2, y2, z2, inv_w2: iw2,
-                wpos0: p0, wpos1: p1, wpos2: p2,
-                n0: n, n1: n, n2: n,
-                uv0, uv1, uv2,
-                obj_idx: 0,
-                plane_idx: Some((pi, is_back)),
-                min_x, max_x, min_y, max_y,
-            });
         }
     }
 
@@ -609,6 +687,9 @@ fn render_scene_3d_internal(
         let world_pos = Vec3::new(obj.position.x, obj.position.y, obj.position.z + base_z);
         let model = Mat4::trs(world_pos, obj.rotation_deg, obj.scale);
         let rot_mat = Mat4::rotation_euler_deg(obj.rotation_deg);
+        let inv_sx = if obj.scale.x.abs() > 1e-4 { 1.0 / obj.scale.x } else { 1.0 };
+        let inv_sy = if obj.scale.y.abs() > 1e-4 { 1.0 / obj.scale.y } else { 1.0 };
+        let inv_sz = if obj.scale.z.abs() > 1e-4 { 1.0 / obj.scale.z } else { 1.0 };
         let mvp = vp.mul(model);
         let mesh = &obj.cached_mesh;
 
@@ -620,56 +701,73 @@ fn render_scene_3d_internal(
             let c0 = mvp.project_clip(v0.pos);
             let c1 = mvp.project_clip(v1.pos);
             let c2 = mvp.project_clip(v2.pos);
-            if c0[3] <= 0.08 || c1[3] <= 0.08 || c2[3] <= 0.08 {
+            if c0[3] <= 0.08 && c1[3] <= 0.08 && c2[3] <= 0.08 {
                 continue;
             }
-            let iw0 = 1.0 / c0[3];
-            let iw1 = 1.0 / c1[3];
-            let iw2 = 1.0 / c2[3];
+            let wn0 = rot_mat
+                .transform_dir(Vec3::new(v0.normal.x * inv_sx, v0.normal.y * inv_sy, v0.normal.z * inv_sz))
+                .normalized();
+            let wn1 = rot_mat
+                .transform_dir(Vec3::new(v1.normal.x * inv_sx, v1.normal.y * inv_sy, v1.normal.z * inv_sz))
+                .normalized();
+            let wn2 = rot_mat
+                .transform_dir(Vec3::new(v2.normal.x * inv_sx, v2.normal.y * inv_sy, v2.normal.z * inv_sz))
+                .normalized();
+            let cv0 = ClipVert3D { clip: c0, wpos: model.transform_point(v0.pos), normal: wn0, uv: v0.uv };
+            let cv1 = ClipVert3D { clip: c1, wpos: model.transform_point(v1.pos), normal: wn1, uv: v1.uv };
+            let cv2 = ClipVert3D { clip: c2, wpos: model.transform_point(v2.pos), normal: wn2, uv: v2.uv };
 
-            let x0 = (c0[0] * iw0 * 0.5 + 0.5) * wf;
-            let y0 = (0.5 - c0[1] * iw0 * 0.5) * hf;
-            let z0 = c0[2] * iw0;
-            let x1 = (c1[0] * iw1 * 0.5 + 0.5) * wf;
-            let y1 = (0.5 - c1[1] * iw1 * 0.5) * hf;
-            let z1 = c1[2] * iw1;
-            let x2 = (c2[0] * iw2 * 0.5 + 0.5) * wf;
-            let y2 = (0.5 - c2[1] * iw2 * 0.5) * hf;
-            let z2 = c2[2] * iw2;
+            let (clipped, count) = clip_tri_near_w(cv0, cv1, cv2, 0.08);
+            for ct in clipped.iter().take(count) {
+                let [a, b, c] = *ct;
+                let iw0 = 1.0 / a.clip[3];
+                let iw1 = 1.0 / b.clip[3];
+                let iw2 = 1.0 / c.clip[3];
 
-            let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-            if !obj.material.double_sided && scene.shading != ShadingMode::Wireframe && area > 0.0 {
-                continue;
+                let x0 = (a.clip[0] * iw0 * 0.5 + 0.5) * wf;
+                let y0 = (0.5 - a.clip[1] * iw0 * 0.5) * hf;
+                let z0 = a.clip[2] * iw0;
+                let x1 = (b.clip[0] * iw1 * 0.5 + 0.5) * wf;
+                let y1 = (0.5 - b.clip[1] * iw1 * 0.5) * hf;
+                let z1 = b.clip[2] * iw1;
+                let x2 = (c.clip[0] * iw2 * 0.5 + 0.5) * wf;
+                let y2 = (0.5 - c.clip[1] * iw2 * 0.5) * hf;
+                let z2 = c.clip[2] * iw2;
+
+                let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if !obj.material.double_sided && scene.shading != ShadingMode::Wireframe && area > 0.0 {
+                    continue;
+                }
+                if area.abs() < 0.08 {
+                    continue;
+                }
+
+                let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
+                let max_x = x0.max(x1).max(x2).ceil().min(wf - 1.0) as i32;
+                let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
+                let max_y = y0.max(y1).max(y2).ceil().min(hf - 1.0) as i32;
+                if min_x > max_x || min_y > max_y {
+                    continue;
+                }
+
+                tris.push(ScreenTri {
+                    x0, y0, z0, inv_w0: iw0,
+                    x1, y1, z1, inv_w1: iw1,
+                    x2, y2, z2, inv_w2: iw2,
+                    wpos0: a.wpos,
+                    wpos1: b.wpos,
+                    wpos2: c.wpos,
+                    n0: a.normal,
+                    n1: b.normal,
+                    n2: c.normal,
+                    uv0: a.uv,
+                    uv1: b.uv,
+                    uv2: c.uv,
+                    obj_idx,
+                    plane_idx: None,
+                    min_x, max_x, min_y, max_y,
+                });
             }
-            if area.abs() < 0.08 {
-                continue;
-            }
-
-            let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
-            let max_x = x0.max(x1).max(x2).ceil().min(wf - 1.0) as i32;
-            let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
-            let max_y = y0.max(y1).max(y2).ceil().min(hf - 1.0) as i32;
-            if min_x > max_x || min_y > max_y {
-                continue;
-            }
-
-            tris.push(ScreenTri {
-                x0, y0, z0, inv_w0: iw0,
-                x1, y1, z1, inv_w1: iw1,
-                x2, y2, z2, inv_w2: iw2,
-                wpos0: model.transform_point(v0.pos),
-                wpos1: model.transform_point(v1.pos),
-                wpos2: model.transform_point(v2.pos),
-                n0: rot_mat.transform_dir(v0.normal).normalized(),
-                n1: rot_mat.transform_dir(v1.normal).normalized(),
-                n2: rot_mat.transform_dir(v2.normal).normalized(),
-                uv0: v0.uv,
-                uv1: v1.uv,
-                uv2: v2.uv,
-                obj_idx,
-                plane_idx: None,
-                min_x, max_x, min_y, max_y,
-            });
         }
     }
 
@@ -722,7 +820,7 @@ fn render_scene_3d_internal(
                 if let Some((pi, is_back)) = tri.plane_idx {
                     let plane = &ext_tex.screen_planes[pi];
                     let active_surf: Option<&Surface> = if is_back {
-                        plane.back
+                        plane.back.or_else(|| if plane.mirror_back { Some(plane.front) } else { None })
                     } else {
                         Some(plane.front)
                     };
@@ -970,10 +1068,10 @@ fn render_scene_3d_internal(
                         let tg = (cg / (1.0 + cg * 0.20)).clamp(0.0, 1.0);
                         let tb = (cb / (1.0 + cb * 0.20)).clamp(0.0, 1.0);
 
-                        z_slice[p_idx] = z;
                         let out_off = p_idx * 4;
                         let op = (mat.opacity * tex_alpha).clamp(0.0, 1.0);
                         if op >= 0.99 {
+                            z_slice[p_idx] = z;
                             rgba_slice[out_off] = (tr * 255.0) as u8;
                             rgba_slice[out_off + 1] = (tg * 255.0) as u8;
                             rgba_slice[out_off + 2] = (tb * 255.0) as u8;
@@ -986,6 +1084,9 @@ fn render_scene_3d_internal(
                                 rgba_slice[out_off + 1] = (((tg * 255.0 * op) + (rgba_slice[out_off + 1] as f32 * dst_a * (1.0 - op))) / out_a) as u8;
                                 rgba_slice[out_off + 2] = (((tb * 255.0 * op) + (rgba_slice[out_off + 2] as f32 * dst_a * (1.0 - op))) / out_a) as u8;
                                 rgba_slice[out_off + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+                                if op >= 0.45 {
+                                    z_slice[p_idx] = z;
+                                }
                             }
                         }
                     }
@@ -1084,7 +1185,8 @@ fn render_scene_3d_internal(
                             draw_box_2d(&mut surf, tx, ty, 4, col);
                         }
                     }
-                    draw_ring_2d(&mut surf, ox, oy, 18.0, [245, 250, 248, 210]);
+                    let ring_r = (0.036 * hf).clamp(10.0, 42.0);
+                    draw_ring_2d(&mut surf, ox, oy, ring_r, [245, 250, 248, 210]);
                 }
                 draw_circle_2d(&mut surf, ox, oy, 3.5, [255, 255, 255, 255]);
             }
@@ -1092,6 +1194,87 @@ fn render_scene_3d_internal(
     }
 
     surf
+}
+
+#[derive(Clone, Copy)]
+struct ClipVert3D {
+    clip: [f32; 4],
+    wpos: Vec3,
+    normal: Vec3,
+    uv: [f32; 2],
+}
+
+impl ClipVert3D {
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let u = 1.0 - t;
+        Self {
+            clip: [
+                self.clip[0] * u + other.clip[0] * t,
+                self.clip[1] * u + other.clip[1] * t,
+                self.clip[2] * u + other.clip[2] * t,
+                self.clip[3] * u + other.clip[3] * t,
+            ],
+            wpos: self.wpos.lerp(other.wpos, t),
+            normal: self.normal.lerp(other.normal, t).normalized(),
+            uv: [
+                self.uv[0] * u + other.uv[0] * t,
+                self.uv[1] * u + other.uv[1] * t,
+            ],
+        }
+    }
+}
+
+/// Sutherland-Hodgman near-plane clip against `clip[3] >= near_w` so quads/meshes with 1-2 corners
+/// behind the camera remain smoothly visible instead of disappearing!
+fn clip_tri_near_w(
+    v0: ClipVert3D,
+    v1: ClipVert3D,
+    v2: ClipVert3D,
+    near_w: f32,
+) -> ([[ClipVert3D; 3]; 2], usize) {
+    let i0 = v0.clip[3] >= near_w;
+    let i1 = v1.clip[3] >= near_w;
+    let i2 = v2.clip[3] >= near_w;
+    if i0 && i1 && i2 {
+        return ([[v0, v1, v2], [v0, v1, v2]], 1);
+    }
+    if !i0 && !i1 && !i2 {
+        return ([[v0, v1, v2], [v0, v1, v2]], 0);
+    }
+    let input = [v0, v1, v2];
+    let mut out = [v0; 4];
+    let mut n = 0usize;
+    for k in 0..3 {
+        let a = input[k];
+        let b = input[(k + 1) % 3];
+        let da = a.clip[3] - near_w;
+        let db = b.clip[3] - near_w;
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+        if a_in {
+            if n < 4 {
+                out[n] = a;
+                n += 1;
+            }
+        }
+        if a_in != b_in {
+            let denom = da - db;
+            let t = if denom.abs() > 1e-6 {
+                (da / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            if n < 4 {
+                out[n] = a.lerp(b, t);
+                n += 1;
+            }
+        }
+    }
+    match n {
+        3 => ([[out[0], out[1], out[2]], [out[0], out[1], out[2]]], 1),
+        4 => ([[out[0], out[1], out[2]], [out[0], out[2], out[3]]], 2),
+        _ => ([[v0, v1, v2], [v0, v1, v2]], 0),
+    }
 }
 
 fn project_norm(vp: Mat4, p: Vec3) -> Option<(f32, f32)> {
