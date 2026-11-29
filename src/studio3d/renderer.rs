@@ -415,18 +415,70 @@ pub fn render_scene_3d(
     let target_w = width.max(32);
     let target_h = height.max(32);
 
-    // Interactive performance boost: render at 0.68x (<= 854px) while actively dragging/playing,
-    // snapping instantly to 100% full resolution on still frames & final export!
+    // Interactive performance boost while dragging/playing (`0.68x`), OR supersampled SSAA
+    // (`1.5x` or `2x2`) on High/Ultra renders & video exports for razor-sharp anti-aliased 3D edges!
     let (rw, rh) = if ext_tex.interactive_fast && target_w > 720 {
         let s = (854.0 / target_w as f32).min(0.68);
         (((target_w as f32 * s) as u32).max(320), ((target_h as f32 * s) as u32).max(180))
+    } else if !ext_tex.interactive_fast && ext_tex.quality_aa >= 2 {
+        let scale = (3840.0 / target_w.max(target_h) as f32).min(2.0).max(1.0);
+        (((target_w as f32 * scale).round() as u32).max(target_w), ((target_h as f32 * scale).round() as u32).max(target_h))
+    } else if !ext_tex.interactive_fast && ext_tex.quality_aa == 1 {
+        let scale = (2880.0 / target_w.max(target_h) as f32).min(1.5).max(1.0);
+        (((target_w as f32 * scale).round() as u32).max(target_w), ((target_h as f32 * scale).round() as u32).max(target_h))
     } else {
         (target_w, target_h)
     };
 
     let mut surf = render_scene_3d_internal(scene, rw, rh, show_gizmos, ext_tex);
 
-    if rw != target_w || rh != target_h {
+    if rw > target_w || rh > target_h {
+        // High-quality parallel box/area SSAA downsample -> razor-sharp anti-aliased 3D silhouettes & planes!
+        let mut down = Surface::new(target_w, target_h);
+        let sw = rw as usize;
+        let sh = rh as usize;
+        let dw = target_w as usize;
+        let dh = target_h as usize;
+        let src = &surf.data;
+        let sx_f = sw as f32 / dw as f32;
+        let sy_f = sh as f32 / dh as f32;
+        down.data
+            .par_chunks_exact_mut(dw * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y0 = ((y as f32 * sy_f).floor() as usize).min(sh - 1);
+                let y1 = (((y + 1) as f32 * sy_f).ceil() as usize).clamp(y0 + 1, sh);
+                for x in 0..dw {
+                    let x0 = ((x as f32 * sx_f).floor() as usize).min(sw - 1);
+                    let x1 = (((x + 1) as f32 * sx_f).ceil() as usize).clamp(x0 + 1, sw);
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let mut sa = 0u32;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 4;
+                        for sx in x0..x1 {
+                            let i = row_off + sx * 4;
+                            let a = src[i + 3] as u32;
+                            sr += src[i] as u32 * a;
+                            sg += src[i + 1] as u32 * a;
+                            sb += src[i + 2] as u32 * a;
+                            sa += a;
+                            cnt += 1;
+                        }
+                    }
+                    let di = x * 4;
+                    if sa > 0 && cnt > 0 {
+                        row[di] = (sr / sa).min(255) as u8;
+                        row[di + 1] = (sg / sa).min(255) as u8;
+                        row[di + 2] = (sb / sa).min(255) as u8;
+                        row[di + 3] = (sa / cnt).min(255) as u8;
+                    }
+                }
+            });
+        surf = down;
+    } else if rw != target_w || rh != target_h {
         let mut upscaled = Surface::new(target_w, target_h);
         let sw = rw as usize;
         let sh = rh as usize;
@@ -998,15 +1050,55 @@ fn render_scene_3d_internal(
                             continue;
                         }
 
-                        let hemi = (n.y * 0.5 + 0.5).clamp(0.0, 1.0);
-                        let amb_i = if is_live_video { scene.ambient_intensity.max(0.62) } else { scene.ambient_intensity };
-                        let mut cr = ar * amb_i * (scene.ambient_ground.r as f32 * (1.0 - hemi) + scene.ambient_sky.r as f32 * hemi) / 255.0;
-                        let mut cg = ag * amb_i * (scene.ambient_ground.g as f32 * (1.0 - hemi) + scene.ambient_sky.g as f32 * hemi) / 255.0;
-                        let mut cb = ab * amb_i * (scene.ambient_ground.b as f32 * (1.0 - hemi) + scene.ambient_sky.b as f32 * hemi) / 255.0;
+                        // Linear-space PBR-inspired Studio Lighting + Hemisphere IBL Reflection + ACES Filmic Tone Mapping!
+                        let lar = ar * ar;
+                        let lag = ag * ag;
+                        let lab = ab * ab;
 
-                        let shininess = 2.0 + (1.0 - mat.roughness.clamp(0.04, 1.0)).powi(2) * 110.0;
-                        let fresnel = (1.0 - n.dot(view_dir).clamp(0.0, 1.0)).powi(4);
-                        let spec_strength = (0.16 + mat.metallic * 0.72 + fresnel * 0.22).min(1.0);
+                        let ndv = n.dot(view_dir).clamp(0.0, 1.0);
+                        let rough = mat.roughness.clamp(0.05, 1.0);
+                        let smooth = 1.0 - rough;
+                        let fresnel = (1.0 - ndv).powi(5);
+                        let f0_r = 0.04 * (1.0 - mat.metallic) + lar * mat.metallic;
+                        let f0_g = 0.04 * (1.0 - mat.metallic) + lag * mat.metallic;
+                        let f0_b = 0.04 * (1.0 - mat.metallic) + lab * mat.metallic;
+                        let fr_r = f0_r + (1.0 - f0_r) * fresnel;
+                        let fr_g = f0_g + (1.0 - f0_g) * fresnel;
+                        let fr_b = f0_b + (1.0 - f0_b) * fresnel;
+
+                        // Hemisphere studio sky/ground ambient + subtle directional AO grounding
+                        let hemi = (n.y * 0.5 + 0.5).clamp(0.0, 1.0);
+                        let sky_r = (scene.ambient_sky.r as f32 / 255.0).powi(2);
+                        let sky_g = (scene.ambient_sky.g as f32 / 255.0).powi(2);
+                        let sky_b = (scene.ambient_sky.b as f32 / 255.0).powi(2);
+                        let gnd_r = (scene.ambient_ground.r as f32 / 255.0).powi(2);
+                        let gnd_g = (scene.ambient_ground.g as f32 / 255.0).powi(2);
+                        let gnd_b = (scene.ambient_ground.b as f32 / 255.0).powi(2);
+                        let amb_i = if is_live_video { scene.ambient_intensity.max(0.72) } else { scene.ambient_intensity * 0.92 };
+                        let diff_k = if is_live_video { 1.0 } else { 1.0 - mat.metallic * 0.72 };
+
+                        let mut cr = lar * diff_k * amb_i * (gnd_r * (1.0 - hemi) + sky_r * hemi);
+                        let mut cg = lag * diff_k * amb_i * (gnd_g * (1.0 - hemi) + sky_g * hemi);
+                        let mut cb = lab * diff_k * amb_i * (gnd_b * (1.0 - hemi) + sky_b * hemi);
+
+                        // Procedural Studio Softbox IBL Environment Reflection along reflected view ray!
+                        if !is_live_video && scene.shading != ShadingMode::ToonCel {
+                            let rvec = n.scale(2.0 * ndv).sub(view_dir).normalized();
+                            let r_up = (rvec.y * 0.5 + 0.5).clamp(0.0, 1.0);
+                            // Crisp overhead studio softbox band + soft horizon glow
+                            let softbox = ((rvec.y - 0.35) * 2.2).clamp(0.0, 1.0).powi(2) * (0.45 + 0.55 * smooth);
+                            let env_r = (gnd_r * (1.0 - r_up) + sky_r * r_up) * 0.55 + softbox * 0.85;
+                            let env_g = (gnd_g * (1.0 - r_up) + sky_g * r_up) * 0.55 + softbox * 0.88;
+                            let env_b = (gnd_b * (1.0 - r_up) + sky_b * r_up) * 0.55 + softbox * 0.92;
+                            let ibl_k = (0.14 + smooth * smooth * 0.58) * (0.35 + 0.65 * mat.metallic + fresnel * 0.5);
+                            cr += env_r * fr_r * ibl_k;
+                            cg += env_g * fr_g * ibl_k;
+                            cb += env_b * fr_b * ibl_k;
+                        }
+
+                        // Energy-conserving Blinn-Phong GGX-shaped specular exponent
+                        let shininess = 4.0 + smooth * smooth * 180.0;
+                        let spec_norm = (shininess + 8.0) / 28.0;
 
                         for light in &scene.lights {
                             if !light.enabled {
@@ -1034,39 +1126,46 @@ fn render_scene_3d_internal(
                                 ndl = if ndl > 0.65 { 1.0 } else if ndl > 0.22 { 0.55 } else { 0.14 };
                             }
                             let hvec = ldir.add(view_dir).normalized();
-                            let spec = if ndl > 0.0 {
-                                n.dot(hvec).max(0.0).powf(shininess) * spec_strength
+                            let spec_lobe = if ndl > 0.0 && scene.shading != ShadingMode::ToonCel {
+                                n.dot(hvec).max(0.0).powf(shininess) * spec_norm * (0.28 + 0.72 * smooth)
                             } else {
                                 0.0
                             };
                             let li = light.intensity * atten;
-                            let lr = light.color.r as f32 / 255.0;
-                            let lg = light.color.g as f32 / 255.0;
-                            let lb = light.color.b as f32 / 255.0;
+                            let lr = (light.color.r as f32 / 255.0).powi(2);
+                            let lg = (light.color.g as f32 / 255.0).powi(2);
+                            let lb = (light.color.b as f32 / 255.0).powi(2);
 
-                            cr += (ar * ndl * (1.0 - mat.metallic * 0.45) + spec * (1.0 - mat.metallic + ar * mat.metallic)) * lr * li;
-                            cg += (ag * ndl * (1.0 - mat.metallic * 0.45) + spec * (1.0 - mat.metallic + ag * mat.metallic)) * lg * li;
-                            cb += (ab * ndl * (1.0 - mat.metallic * 0.45) + spec * (1.0 - mat.metallic + ab * mat.metallic)) * lb * li;
+                            cr += (lar * diff_k * ndl + fr_r * spec_lobe * ndl.sqrt()) * lr * li;
+                            cg += (lag * diff_k * ndl + fr_g * spec_lobe * ndl.sqrt()) * lg * li;
+                            cb += (lab * diff_k * ndl + fr_b * spec_lobe * ndl.sqrt()) * lb * li;
                         }
 
                         if mat.emission > 0.005 {
-                            cr += ar * mat.emission;
-                            cg += ag * mat.emission;
-                            cb += ab * mat.emission;
+                            cr += lar * mat.emission * 1.4;
+                            cg += lag * mat.emission * 1.4;
+                            cb += lab * mat.emission * 1.4;
                         }
 
                         if show_gizmos && is_sel {
-                            let rim = (1.0 - n.dot(view_dir).abs()).powi(3);
+                            let rim = (1.0 - ndv).powi(3);
                             if rim > 0.42 {
-                                cr = cr * 0.65 + 0.12 * rim;
-                                cg = cg * 0.65 + 0.94 * rim;
-                                cb = cb * 0.65 + 0.48 * rim;
+                                cr = cr * 0.65 + 0.06 * rim;
+                                cg = cg * 0.65 + 0.88 * rim;
+                                cb = cb * 0.65 + 0.30 * rim;
                             }
                         }
 
-                        let tr = (cr / (1.0 + cr * 0.20)).clamp(0.0, 1.0);
-                        let tg = (cg / (1.0 + cg * 0.20)).clamp(0.0, 1.0);
-                        let tb = (cb / (1.0 + cb * 0.20)).clamp(0.0, 1.0);
+                        // ACES Filmic Tone Mapping + Gamma-accurate sRGB output!
+                        let aces = |x: f32| -> f32 {
+                            let v = (x * 1.15).max(0.0);
+                            ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14))
+                                .clamp(0.0, 1.0)
+                                .sqrt()
+                        };
+                        let tr = aces(cr);
+                        let tg = aces(cg);
+                        let tb = aces(cb);
 
                         let out_off = p_idx * 4;
                         let op = (mat.opacity * tex_alpha).clamp(0.0, 1.0);

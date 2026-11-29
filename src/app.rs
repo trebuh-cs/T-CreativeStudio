@@ -150,6 +150,38 @@ pub enum AppAction {
     CancelInteractive,
 }
 
+pub enum ActiveExportSink {
+    #[cfg(windows)]
+    Mp4Stream(crate::video::win_mf::NativeMp4StreamWriter),
+    BufferedFrames {
+        format: crate::ui::dialogs::VideoExportFormat,
+        frames: Vec<Surface>,
+        jpeg_quality: u8,
+    },
+}
+
+pub struct VideoExportJob {
+    pub path: PathBuf,
+    pub format_label: String,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub fps: f32,
+    pub dur_secs: f64,
+    pub total_frames: usize,
+    pub next_frame: usize,
+    pub aa_3d: u8,
+    pub include_audio: bool,
+    pub start_instant: std::time::Instant,
+    pub sink: Option<ActiveExportSink>,
+    pub saved_ph: f64,
+    pub saved_3d_ov: bool,
+    pub saved_flat: bool,
+    pub saved_playing: bool,
+    pub saved_cam: crate::studio3d::Camera3D,
+    pub saved_cam_ov: bool,
+    pub finished: Option<Result<(PathBuf, usize, f64), String>>,
+}
+
 pub struct PaintItApp {
     pub config: AppConfig,
     /// Non-destructive independent overlay toggles (combine 2D + Video + 3D + Audio simultaneously on ONE canvas!)
@@ -292,6 +324,13 @@ pub struct PaintItApp {
     pub refine_sel_dialog: Option<RefineSelectionDialog>,
     pub color_range_dialog: Option<ColorRangeDialog>,
     pub export_dialog: Option<ExportDialog>,
+    pub video_export_dialog: Option<crate::ui::dialogs::VideoExportDialog>,
+    pub video_export_job: Option<VideoExportJob>,
+    pub export_3d_aa_override: Option<u8>,
+    pub show_quit_confirm_dialog: bool,
+    pub allow_close: bool,
+    pub saved_video_revision: u64,
+    pub saved_3d_revision: u64,
     pub timelapse_dialog: Option<TimelapseDialog>,
     pub spritesheet_dialog: Option<SpriteSheetDialog>,
     pub effect_dialog: Option<EffectDialogState>,
@@ -430,6 +469,13 @@ impl PaintItApp {
             refine_sel_dialog: None,
             color_range_dialog: None,
             export_dialog: None,
+            video_export_dialog: None,
+            video_export_job: None,
+            export_3d_aa_override: None,
+            show_quit_confirm_dialog: false,
+            allow_close: false,
+            saved_video_revision: 1,
+            saved_3d_revision: 1,
             timelapse_dialog: None,
             spritesheet_dialog: None,
             effect_dialog: None,
@@ -449,6 +495,8 @@ impl PaintItApp {
         if app.documents.is_empty() {
             app.create_new_doc(1280, 720, ColorRgba::WHITE);
         }
+        app.saved_video_revision = app.video_project.revision;
+        app.saved_3d_revision = app.scene_3d.revision;
         app
     }
 
@@ -480,10 +528,51 @@ impl PaintItApp {
             || self.refine_sel_dialog.is_some()
             || self.color_range_dialog.is_some()
             || self.export_dialog.is_some()
+            || self.video_export_dialog.is_some()
+            || self.video_export_job.is_some()
             || self.timelapse_dialog.is_some()
             || self.spritesheet_dialog.is_some()
             || self.jpeg_dialog.is_some()
             || self.show_about_dialog
+            || self.show_quit_confirm_dialog
+    }
+
+    /// True if ANY open document, the Unified Video Timeline, or the 3D Scene has unsaved edits!
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.documents.iter().any(|d| d.dirty_saved)
+            || self.video_project.revision != self.saved_video_revision
+            || self.scene_3d.revision != self.saved_3d_revision
+    }
+
+    /// Save all modified documents (prompting Save As for untitled docs). Returns `true` if safe to quit!
+    pub fn save_all_dirty_docs(&mut self) -> bool {
+        self.commit_interactive();
+        let prev_idx = self.active_doc_idx;
+        let dirty_indices: Vec<usize> = self
+            .documents
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.dirty_saved)
+            .map(|(i, _)| i)
+            .collect();
+        for idx in dirty_indices {
+            self.active_doc_idx = idx;
+            let existing = self.documents.get(idx).and_then(|d| d.file_path.clone());
+            if let Some(path) = existing {
+                self.save_to_path(path);
+            } else {
+                self.trigger_save_as();
+            }
+            if self.documents.get(idx).map(|d| d.dirty_saved).unwrap_or(false) {
+                // User cancelled Save As or save failed -> stay open!
+                self.active_doc_idx = prev_idx.min(self.documents.len().saturating_sub(1));
+                return false;
+            }
+        }
+        self.active_doc_idx = prev_idx.min(self.documents.len().saturating_sub(1));
+        self.saved_video_revision = self.video_project.revision;
+        self.saved_3d_revision = self.scene_3d.revision;
+        true
     }
 
     pub fn set_toast(&mut self, msg: String) {
@@ -1431,7 +1520,12 @@ impl PaintItApp {
                     }
                 }
                 AppAction::Exit => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if self.auto_screenshot.is_none() && !self.allow_close && self.has_unsaved_changes() {
+                        self.show_quit_confirm_dialog = true;
+                    } else {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
                 AppAction::Undo => {
                     self.cancel_interactive();
@@ -2586,6 +2680,8 @@ impl PaintItApp {
                     }
                     doc.dirty_saved = false;
                 }
+                self.saved_video_revision = self.video_project.revision;
+                self.saved_3d_revision = self.scene_3d.revision;
                 self.config.push_recent(path);
                 self.set_toast("Saved successfully!".to_string());
             }
@@ -3395,6 +3491,7 @@ impl PaintItApp {
             ext_tex.opaque_studio_bg =
                 !self.scene_3d.camera.is_front_default() || has_any_anim_frame_clip;
             ext_tex.interactive_fast = self.is_3d_interacting || self.video_project.playing;
+            ext_tex.quality_aa = self.export_3d_aa_override.unwrap_or(0);
 
             // Embed 2D Base Screen + every active Video / Image / Drawing / AnimFrame / Text clip with its FULL 3D TRS!
             let mut clip_gizmo_pos = None;
@@ -3634,31 +3731,39 @@ impl PaintItApp {
         }
     }
 
-    /// Export the FULL unified creative canvas (2D Painting + 2D Animation + Video Layers + Live 3D Scene + Audio Mixdown)!
-    /// Defaults to **Native Windows H.264 MP4 + AAC Audio (ZERO FFmpeg needed!)**, plus AVI and Animated GIF!
+    /// Open the interactive **Export Video Studio Menu** (Quality Presets, Bitrate Slider, Resolution,
+    /// FPS, 3D SSAA, Audio Toggle & Live Streaming Progress Bar)!
     pub fn export_unified_video(&mut self) {
-        let stem = self
-            .active_doc()
-            .map(|d| d.title.split('.').next().unwrap_or("T-CreativeStudio").to_string())
-            .unwrap_or_else(|| "T-CreativeStudio".into());
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("T-CreativeStudio — Export Unified Video (Native MP4 / AVI / GIF)")
-            .set_file_name(format!("{stem}_Video.mp4"))
-            .add_filter("MP4 Video (Native H.264 + Audio — No FFmpeg!)", &["mp4"])
-            .add_filter("AVI Video (Pure Rust MJPEG + Audio)", &["avi"])
-            .add_filter("Animated GIF", &["gif"])
-            .save_file()
-        else {
+        if self.video_export_job.is_some() {
             return;
+        }
+        let mut dlg = crate::ui::dialogs::VideoExportDialog::default();
+        let proj_fps = self.video_project.fps.round() as u32;
+        dlg.fps = match proj_fps {
+            0..=16 => 12,
+            17..=26 => 24,
+            27..=45 => 30,
+            _ => 60,
         };
+        self.video_export_dialog = Some(dlg);
+    }
 
-        let anim_dur = self
-            .active_doc()
-            .map(|d| d.animation.frames.len() as f64 / d.animation.fps.max(1.0) as f64)
-            .unwrap_or(0.0);
-        let dur = self.video_project.total_duration_secs().max(anim_dur).max(2.0);
-        let fps = self.video_project.fps.clamp(12.0, 30.0);
-        let total_frames = ((dur * fps as f64).ceil() as usize).clamp(1, 3600);
+    /// Launch a non-blocking **Streaming Video Export Job** (renders & encodes in ~35ms UI-friendly slices
+    /// with a real-time loading bar, ETA, and Cancel button — ZERO UI freeze & ZERO giant RAM spike!).
+    pub fn start_video_export_job(
+        &mut self,
+        path: PathBuf,
+        dlg: crate::ui::dialogs::VideoExportDialog,
+        dur_secs: f64,
+        out_w: u32,
+        out_h: u32,
+    ) {
+        use crate::ui::dialogs::VideoExportFormat;
+
+        self.commit_interactive();
+        let fps = dlg.fps.clamp(12, 60) as f32;
+        let total_frames = ((dur_secs * fps as f64).ceil() as usize).clamp(1, 18000);
+        let bitrate_bps = dlg.computed_bitrate_bps(out_w, out_h);
 
         let saved_ph = self.video_project.playhead_secs;
         let saved_3d_ov = self.show_3d_overlay;
@@ -3667,67 +3772,246 @@ impl PaintItApp {
         let saved_cam = self.scene_3d.camera.clone();
         let saved_cam_ov = self.scene_3d.camera_view_overridden;
 
-        // Clean final render state: hide interactive gizmos, exit flat 2D edit, use actual keyframed camera & exact streaming frames!
+        // Clean final render state: hide gizmos, exit flat 2D edit, use actual keyframed camera & chosen 3D SSAA!
         self.video_project.playing = false;
         self.audio_engine.stop();
         self.show_3d_overlay = false;
         self.flat_edit_2d = false;
         self.is_3d_interacting = false;
         self.exporting_exact_video = true;
+        self.export_3d_aa_override = Some(dlg.aa_3d);
         self.scene_3d.reset_view_to_actual_camera(0.0);
 
-        let mut frames = Vec::with_capacity(total_frames);
-        for f in 0..total_frames {
-            let t = f as f64 / fps as f64;
+        let mut actual_path = path.clone();
+        let (sink, format_label) = match dlg.format {
+            VideoExportFormat::Mp4 => {
+                #[cfg(windows)]
+                {
+                    match crate::video::win_mf::NativeMp4StreamWriter::new(
+                        &path,
+                        out_w,
+                        out_h,
+                        fps,
+                        bitrate_bps,
+                        dlg.include_audio,
+                        44100,
+                    ) {
+                        Ok(wtr) => (Some(ActiveExportSink::Mp4Stream(wtr)), "MP4 H.264".to_string()),
+                        Err(_) => {
+                            // Automatic pure-Rust MJPEG-AVI fallback if MF H.264 isn't available
+                            actual_path = path.with_extension("avi");
+                            (
+                                Some(ActiveExportSink::BufferedFrames {
+                                    format: VideoExportFormat::Avi,
+                                    frames: Vec::with_capacity(total_frames),
+                                    jpeg_quality: dlg.quality.clamp(50, 98),
+                                }),
+                                "AVI MJPEG".to_string(),
+                            )
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    actual_path = path.with_extension("avi");
+                    (
+                        Some(ActiveExportSink::BufferedFrames {
+                            format: VideoExportFormat::Avi,
+                            frames: Vec::with_capacity(total_frames),
+                            jpeg_quality: dlg.quality.clamp(50, 98),
+                        }),
+                        "AVI MJPEG".to_string(),
+                    )
+                }
+            }
+            VideoExportFormat::Avi => (
+                Some(ActiveExportSink::BufferedFrames {
+                    format: VideoExportFormat::Avi,
+                    frames: Vec::with_capacity(total_frames),
+                    jpeg_quality: dlg.quality.clamp(50, 98),
+                }),
+                "AVI MJPEG".to_string(),
+            ),
+            VideoExportFormat::Gif => (
+                Some(ActiveExportSink::BufferedFrames {
+                    format: VideoExportFormat::Gif,
+                    frames: Vec::with_capacity(total_frames),
+                    jpeg_quality: dlg.quality,
+                }),
+                "Animated GIF".to_string(),
+            ),
+        };
+
+        self.video_export_job = Some(VideoExportJob {
+            path: actual_path,
+            format_label,
+            out_w,
+            out_h,
+            fps,
+            dur_secs,
+            total_frames,
+            next_frame: 0,
+            aa_3d: dlg.aa_3d,
+            include_audio: dlg.include_audio,
+            start_instant: std::time::Instant::now(),
+            sink,
+            saved_ph,
+            saved_3d_ov,
+            saved_flat,
+            saved_playing,
+            saved_cam,
+            saved_cam_ov,
+            finished: None,
+        });
+    }
+
+    fn restore_after_video_export(&mut self, job: &VideoExportJob) {
+        self.exporting_exact_video = false;
+        self.export_3d_aa_override = None;
+        self.show_3d_overlay = job.saved_3d_ov;
+        self.flat_edit_2d = job.saved_flat;
+        self.video_project.playing = job.saved_playing;
+        self.video_project.playhead_secs = job.saved_ph;
+        self.scene_3d.camera = job.saved_cam.clone();
+        self.scene_3d.camera_view_overridden = job.saved_cam_ov;
+        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
+        self.sync_unified_dynamic_layers();
+    }
+
+    /// Cancel an active export immediately, clean up the partial file, and restore editor state!
+    pub fn cancel_video_export_job(&mut self) {
+        if let Some(mut job) = self.video_export_job.take() {
+            if let Some(sink) = job.sink.take() {
+                match sink {
+                    #[cfg(windows)]
+                    ActiveExportSink::Mp4Stream(wtr) => wtr.abort(),
+                    ActiveExportSink::BufferedFrames { .. } => {}
+                }
+            }
+            self.restore_after_video_export(&job);
+            self.set_toast("Video export cancelled".into());
+        }
+    }
+
+    /// Step the active Video Export Job by a ~35ms UI-friendly slice so the loading bar stays 100% smooth!
+    fn step_video_export_job(&mut self, ctx: &Context) {
+        let active = self
+            .video_export_job
+            .as_ref()
+            .map(|j| j.finished.is_none())
+            .unwrap_or(false);
+        if !active {
+            return;
+        }
+        let mut job = self.video_export_job.take().unwrap();
+        let slice_start = std::time::Instant::now();
+
+        while job.next_frame < job.total_frames {
+            let fi = job.next_frame;
+            let t = fi as f64 / job.fps as f64;
             self.video_project.playhead_secs = t;
             self.sync_active_anim_frame_from_playhead(t);
             self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
             self.sync_unified_dynamic_layers();
-            if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+
+            let frame_surf = self.documents.get_mut(self.active_doc_idx).map(|doc| {
                 doc.update_composite();
-                frames.push(doc.composite.clone());
+                doc.composite.clone()
+            });
+
+            if let Some(surf) = frame_surf {
+                let write_res = match job.sink.as_mut() {
+                    #[cfg(windows)]
+                    Some(ActiveExportSink::Mp4Stream(wtr)) => wtr.write_video_frame(&surf, fi),
+                    Some(ActiveExportSink::BufferedFrames { frames, .. }) => {
+                        let out_surf = if surf.width != job.out_w || surf.height != job.out_h {
+                            surf.resize(job.out_w, job.out_h, crate::engine::ResampleMethod::Bilinear)
+                        } else {
+                            surf
+                        };
+                        frames.push(out_surf);
+                        Ok(())
+                    }
+                    None => Err("Export sink missing".into()),
+                };
+                if let Err(e) = write_res {
+                    if let Some(sink) = job.sink.take() {
+                        #[cfg(windows)]
+                        if let ActiveExportSink::Mp4Stream(wtr) = sink {
+                            wtr.abort();
+                        }
+                    }
+                    self.restore_after_video_export(&job);
+                    job.finished = Some(Err(e));
+                    self.video_export_job = Some(job);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            job.next_frame += 1;
+
+            // Yield back to egui every ~35ms so the loading bar & Cancel button stay buttery smooth!
+            if slice_start.elapsed().as_millis() >= 35 {
+                break;
             }
         }
 
-        // Restore exact editor state
-        self.exporting_exact_video = false;
-        self.show_3d_overlay = saved_3d_ov;
-        self.flat_edit_2d = saved_flat;
-        self.video_project.playing = saved_playing;
-        self.video_project.playhead_secs = saved_ph;
-        self.scene_3d.camera = saved_cam;
-        self.scene_3d.camera_view_overridden = saved_cam_ov;
-        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
-        self.sync_unified_dynamic_layers();
+        // Finalize once all frames are rendered & written!
+        if job.next_frame >= job.total_frames {
+            let mix = if job.include_audio {
+                self.video_project.mixdown_audio(0.0, job.dur_secs, 44100)
+            } else {
+                Vec::new()
+            };
+            let sink = job.sink.take();
+            let fin_res = match sink {
+                #[cfg(windows)]
+                Some(ActiveExportSink::Mp4Stream(wtr)) => {
+                    wtr.finish(&mix, 44100).map(|b| (job.path.clone(), b))
+                }
+                Some(ActiveExportSink::BufferedFrames {
+                    format,
+                    frames,
+                    jpeg_quality,
+                }) => match format {
+                    crate::ui::dialogs::VideoExportFormat::Gif => {
+                        video_io::export_video_gif(&job.path, &frames, job.fps)
+                            .map(|b| (job.path.clone(), b))
+                    }
+                    _ => video_io::export_mjpeg_avi(
+                        &job.path,
+                        &frames,
+                        job.fps,
+                        &mix,
+                        44100,
+                        jpeg_quality,
+                    )
+                    .map(|b| (job.path.clone(), b)),
+                },
+                None => Err("Export sink was empty".into()),
+            };
 
-        if frames.is_empty() {
-            self.set_toast("Nothing to export!".into());
-            return;
+            let elapsed = job.start_instant.elapsed().as_secs_f64();
+            self.restore_after_video_export(&job);
+            match fin_res {
+                Ok((p, bytes)) => {
+                    self.set_toast(format!(
+                        "Exported {} ({:.2} MB in {:.1}s)!",
+                        p.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
+                        bytes as f64 / (1024.0 * 1024.0),
+                        elapsed
+                    ));
+                    job.finished = Some(Ok((p, bytes, elapsed)));
+                }
+                Err(e) => {
+                    self.set_toast(format!("Video export failed: {e}"));
+                    job.finished = Some(Err(e));
+                }
+            }
         }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mp4")
-            .to_ascii_lowercase();
-        let mix = self.video_project.mixdown_audio(0.0, dur, 44100);
-        let res: Result<(PathBuf, usize, String), String> = match ext.as_str() {
-            "mp4" => video_io::export_video_mp4_or_avi(&path, &frames, fps, &mix, 44100)
-                .map(|(p, b, is_mp4)| (p, b, if is_mp4 { "MP4".into() } else { "AVI".into() })),
-            "gif" => video_io::export_video_gif(&path, &frames, fps)
-                .map(|b| (path.clone(), b, "GIF".into())),
-            _ => video_io::export_mjpeg_avi(&path, &frames, fps, &mix, 44100, 90)
-                .map(|b| (path.clone(), b, "AVI".into())),
-        };
-        match res {
-            Ok((actual_path, bytes, fmt)) => self.set_toast(format!(
-                "Exported {} [{}] ({} frames, {:.2} MB)!",
-                actual_path.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
-                fmt,
-                frames.len(),
-                bytes as f64 / (1024.0 * 1024.0)
-            )),
-            Err(e) => self.set_toast(format!("Export failed: {e}")),
-        }
+
+        self.video_export_job = Some(job);
+        ctx.request_repaint();
     }
 
     /// Extrude the currently selected shape from SVG Logo Studio into a live 3D mesh!
@@ -3768,6 +4052,17 @@ impl PaintItApp {
 
 impl eframe::App for PaintItApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Classic Unsaved-Changes Close Guard (intercepts OS window X button, Alt+F4, and File -> Exit!)
+        if self.auto_screenshot.is_none() && ctx.input(|i| i.viewport().close_requested()) {
+            if !self.allow_close && self.has_unsaved_changes() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_quit_confirm_dialog = true;
+            }
+        }
+
+        // Advance active non-blocking Video Export Job (~35ms slice per frame -> smooth loading bar!)
+        self.step_video_export_job(ctx);
+
         let now = ctx.input(|i| i.time);
         let dt = ((now - self.last_time) as f32).clamp(0.001, 0.05);
         self.last_time = now;
@@ -4579,6 +4874,7 @@ impl eframe::App for PaintItApp {
                     if let Some(buf) = image::RgbaImage::from_raw(w, h, raw) {
                         let _ = buf.save(&path);
                     }
+                    self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }

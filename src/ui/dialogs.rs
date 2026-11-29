@@ -132,6 +132,162 @@ pub struct JpegQualityDialog {
     pub quality: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoExportFormat {
+    Mp4,
+    Avi,
+    Gif,
+}
+
+impl VideoExportFormat {
+    pub const ALL: [Self; 3] = [Self::Mp4, Self::Avi, Self::Gif];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4 (Native H.264 + AAC)",
+            Self::Avi => "AVI (Pure Rust MJPEG)",
+            Self::Gif => "Animated GIF",
+        }
+    }
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Avi => "avi",
+            Self::Gif => "gif",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoExportPreset {
+    DraftFast,
+    Balanced,
+    HighCrisp,
+    UltraStudio,
+}
+
+impl VideoExportPreset {
+    pub const ALL: [Self; 4] = [
+        Self::DraftFast,
+        Self::Balanced,
+        Self::HighCrisp,
+        Self::UltraStudio,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DraftFast => "Draft (Fastest)",
+            Self::Balanced => "Balanced",
+            Self::HighCrisp => "High (Crisp)",
+            Self::UltraStudio => "Ultra (2x2 SSAA)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoExportRes {
+    MatchCanvas,
+    P720,
+    P1080,
+    P1440,
+    Uhd4K,
+}
+
+impl VideoExportRes {
+    pub const ALL: [Self; 5] = [
+        Self::MatchCanvas,
+        Self::P720,
+        Self::P1080,
+        Self::P1440,
+        Self::Uhd4K,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MatchCanvas => "Match Canvas",
+            Self::P720 => "720p HD (1280x720)",
+            Self::P1080 => "1080p Full HD (1920x1080)",
+            Self::P1440 => "1440p QHD (2560x1440)",
+            Self::Uhd4K => "4K UHD (3840x2160)",
+        }
+    }
+    pub fn resolve(self, canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+        let (w, h) = match self {
+            Self::MatchCanvas => (canvas_w, canvas_h),
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
+            Self::Uhd4K => (3840, 2160),
+        };
+        // H.264 requires even dimensions
+        ((w & !1).max(32), (h & !1).max(32))
+    }
+}
+
+/// Interactive Video Export Settings Menu (Quality presets, Bitrate slider, Resolution, FPS, 3D SSAA!).
+#[derive(Clone)]
+pub struct VideoExportDialog {
+    pub format: VideoExportFormat,
+    pub preset: VideoExportPreset,
+    pub resolution: VideoExportRes,
+    pub fps: u32,
+    pub quality: u8,
+    pub aa_3d: u8,
+    pub include_audio: bool,
+}
+
+impl Default for VideoExportDialog {
+    fn default() -> Self {
+        Self {
+            format: VideoExportFormat::Mp4,
+            preset: VideoExportPreset::HighCrisp,
+            resolution: VideoExportRes::MatchCanvas,
+            fps: 30,
+            quality: 88,
+            aa_3d: 1,
+            include_audio: true,
+        }
+    }
+}
+
+impl VideoExportDialog {
+    pub fn apply_preset(&mut self, p: VideoExportPreset) {
+        self.preset = p;
+        match p {
+            VideoExportPreset::DraftFast => {
+                self.resolution = VideoExportRes::P720;
+                self.fps = 24;
+                self.quality = 55;
+                self.aa_3d = 0;
+            }
+            VideoExportPreset::Balanced => {
+                self.resolution = VideoExportRes::MatchCanvas;
+                self.fps = 30;
+                self.quality = 75;
+                self.aa_3d = 0;
+            }
+            VideoExportPreset::HighCrisp => {
+                self.resolution = VideoExportRes::MatchCanvas;
+                self.fps = 30;
+                self.quality = 88;
+                self.aa_3d = 1;
+            }
+            VideoExportPreset::UltraStudio => {
+                self.resolution = VideoExportRes::P1080;
+                self.fps = 30;
+                self.quality = 96;
+                self.aa_3d = 2;
+            }
+        }
+    }
+
+    pub fn computed_bitrate_bps(&self, w: u32, h: u32) -> u32 {
+        let pixels = (w as f64) * (h as f64);
+        let q = (self.quality.clamp(20, 100) as f64) / 100.0;
+        let fps_scale = (self.fps.max(12) as f64 / 30.0).clamp(0.5, 2.0);
+        // Smooth perceptual curve: ~2.5 Mbps @ 720p Draft -> ~14 Mbps @ 1080p High -> ~32 Mbps @ 4K Ultra
+        let bps = pixels * (1.8 + 11.5 * q * q) * fps_scale;
+        (bps as u32).clamp(1_000_000, 45_000_000)
+    }
+}
+
 pub fn render_dialogs(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     render_new_image_dialog(ctx, app, actions);
     render_resize_dialog(ctx, app);
@@ -141,11 +297,13 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut V
     render_refine_selection_dialog(ctx, app);
     render_color_range_dialog(ctx, app);
     render_export_dialog(ctx, app);
+    render_video_export_dialog_and_progress(ctx, app);
     render_timelapse_dialog(ctx, app);
     render_spritesheet_dialog(ctx, app);
     render_effect_dialog(ctx, app);
     render_jpeg_dialog(ctx, app);
     render_about_dialog(ctx, app);
+    render_quit_confirm_dialog(ctx, app);
 }
 
 fn bg_mode_color(mode: NewBgMode, primary: ColorRgba, secondary: ColorRgba) -> ColorRgba {
@@ -1681,10 +1839,10 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 if let Some(tex) = &app.tpx_logo_tex {
-                    ui.image((tex.id(), vec2(106.0, 106.0)));
+                    ui.image((tex.id(), vec2(132.0, 132.0)));
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("T-CreativeStudio v2.0.0").size(22.0).strong().color(TPX_EMERALD));
+                ui.label(RichText::new("T-CreativeStudio v2.6.0").size(22.0).strong().color(TPX_EMERALD));
                 ui.label(RichText::new("Powered by TPX · Truly Unified 2D + SVG + Animation + Video + 3D + Audio Canvas").color(TPX_MINT));
                 ui.add_space(6.0);
                 ui.label("Overlayable Workspace Toggles: Combine 2D Drawing, Video Layers & Spinning 3D Objects on ONE Live Canvas!");
@@ -1705,5 +1863,473 @@ fn render_about_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
         });
     if !open {
         app.show_about_dialog = false;
+    }
+}
+
+/// Interactive **Video Export Quality Menu** + **Live Streaming Export Progress / Loading Bar**!
+fn render_video_export_dialog_and_progress(ctx: &egui::Context, app: &mut PaintItApp) {
+    // 1. Active or Completed Export Progress Modal (with Live Loading Bar, ETA, Cancel & Open Folder!)
+    if app.video_export_job.is_some() {
+        let mut cancel_req = false;
+        let mut close_req = false;
+        let mut open_folder_path: Option<std::path::PathBuf> = None;
+
+        if let Some(job) = &app.video_export_job {
+            let fname = job
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video")
+                .to_string();
+            let done_frames = job.next_frame.min(job.total_frames);
+            let total = job.total_frames.max(1);
+            let frac = (done_frames as f32 / total as f32).clamp(0.0, 1.0);
+            let elapsed = job.start_instant.elapsed().as_secs_f64();
+            let fps_rate = if elapsed > 0.05 && done_frames > 0 {
+                done_frames as f64 / elapsed
+            } else {
+                0.0
+            };
+            let eta_secs = if fps_rate > 0.05 && done_frames < total {
+                (total - done_frames) as f64 / fps_rate
+            } else {
+                0.0
+            };
+
+            Window::new("Exporting Video — T-CreativeStudio")
+                .id(egui::Id::new("tcs_video_export_progress_win"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(400.0);
+                    match &job.finished {
+                        None => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Rendering & Encoding '{}' [{}]",
+                                    fname, job.format_label
+                                ))
+                                .strong()
+                                .size(13.0)
+                                .color(TPX_EMERALD),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}x{} @ {:.0} fps · 3D AA: {}",
+                                    job.out_w,
+                                    job.out_h,
+                                    job.fps,
+                                    match job.aa_3d {
+                                        0 => "1x Fast",
+                                        1 => "1.5x Smooth SSAA",
+                                        _ => "2x2 Ultra SSAA",
+                                    }
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                            ui.add_space(8.0);
+                            let bar = egui::ProgressBar::new(frac)
+                                .desired_width(390.0)
+                                .desired_height(22.0)
+                                .fill(TPX_EMERALD)
+                                .text(format!(
+                                    "Frame {} / {}  ({:.0}%)",
+                                    done_frames,
+                                    total,
+                                    frac * 100.0
+                                ));
+                            ui.add(bar);
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let eta_str = if done_frames >= 2 && eta_secs > 0.1 {
+                                    format!("ETA: ~{:.1}s", eta_secs)
+                                } else {
+                                    "Estimating time...".into()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Elapsed: {:.1}s · Speed: {:.1} fps · {}",
+                                        elapsed, fps_rate, eta_str
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TPX_MINT),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui.button("Cancel Export").clicked() {
+                                    cancel_req = true;
+                                }
+                            });
+                        }
+                        Some(Ok((actual_path, bytes, total_elapsed))) => {
+                            let actual_name = actual_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("video");
+                            ui.label(
+                                RichText::new("Video Export Complete!")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(TPX_EMERALD),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("File: {actual_name}")).strong());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} frames ({}x{} @ {:.0} fps) · {:.2} MB · Finished in {:.1}s",
+                                    total,
+                                    job.out_w,
+                                    job.out_h,
+                                    job.fps,
+                                    *bytes as f64 / (1024.0 * 1024.0),
+                                    total_elapsed
+                                ))
+                                .monospace()
+                                .color(TPX_MINT),
+                            );
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::ProgressBar::new(1.0)
+                                    .desired_width(390.0)
+                                    .desired_height(18.0)
+                                    .fill(TPX_EMERALD)
+                                    .text("100% Complete"),
+                            );
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Show in Explorer")
+                                                .strong()
+                                                .color(Color32::from_rgb(12, 20, 16)),
+                                        )
+                                        .fill(TPX_EMERALD),
+                                    )
+                                    .clicked()
+                                {
+                                    open_folder_path = Some(actual_path.clone());
+                                }
+                                if ui.button("Done").clicked() {
+                                    close_req = true;
+                                }
+                            });
+                        }
+                        Some(Err(err)) => {
+                            ui.label(
+                                RichText::new("Video Export Failed")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(255, 95, 105)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(err);
+                            ui.add_space(8.0);
+                            if ui.button("Close").clicked() {
+                                close_req = true;
+                            }
+                        }
+                    }
+                });
+        }
+
+        if let Some(p) = open_folder_path {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", p.display()))
+                    .spawn();
+            }
+        }
+        if cancel_req {
+            app.cancel_video_export_job();
+        } else if close_req {
+            app.video_export_job = None;
+        }
+        return;
+    }
+
+    // 2. Interactive Video Export Settings Menu (Quality Presets, Bitrate Slider, Resolution, FPS, 3D SSAA!)
+    let Some(mut dlg) = app.video_export_dialog.clone() else {
+        return;
+    };
+    let (canvas_w, canvas_h, doc_title, anim_dur) = app
+        .active_doc()
+        .map(|d| {
+            (
+                d.width,
+                d.height,
+                d.title.clone(),
+                d.animation.frames.len() as f64 / d.animation.fps.max(1.0) as f64,
+            )
+        })
+        .unwrap_or((1280, 720, "T-CreativeStudio".into(), 0.0));
+    let dur = app.video_project.total_duration_secs().max(anim_dur).max(2.0);
+    let (out_w, out_h) = dlg.resolution.resolve(canvas_w, canvas_h);
+    let total_frames = ((dur * dlg.fps as f64).ceil() as usize).clamp(1, 18000);
+    let bitrate_bps = dlg.computed_bitrate_bps(out_w, out_h);
+    let est_mb = match dlg.format {
+        VideoExportFormat::Mp4 => {
+            let vid_bytes = (bitrate_bps as f64 / 8.0) * dur;
+            let aud_bytes = if dlg.include_audio { 24_000.0 * dur } else { 0.0 };
+            (vid_bytes + aud_bytes) / (1024.0 * 1024.0)
+        }
+        VideoExportFormat::Avi => {
+            let kb_per_frame = (out_w as f64 * out_h as f64 / 15000.0) * (dlg.quality as f64 / 85.0);
+            (kb_per_frame * total_frames as f64) / 1024.0
+        }
+        VideoExportFormat::Gif => (out_w as f64 * out_h as f64 * 0.14 * total_frames as f64) / (1024.0 * 1024.0),
+    };
+
+    let mut open = true;
+    let mut start_export = false;
+    let mut cancel = false;
+
+    Window::new("Export Video — Quality & Render Settings")
+        .id(egui::Id::new("tcs_video_export_settings_win"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(410.0);
+
+            ui.label(RichText::new("Quick Quality Preset:").strong().color(TPX_MINT));
+            ui.horizontal_wrapped(|ui| {
+                for p in VideoExportPreset::ALL {
+                    let sel = dlg.preset == p;
+                    if ui
+                        .selectable_label(sel, RichText::new(p.name()).strong().size(11.5))
+                        .clicked()
+                    {
+                        dlg.apply_preset(p);
+                    }
+                }
+            });
+
+            ui.separator();
+
+            egui::Grid::new("tcs_vexp_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Format:");
+                    ComboBox::from_id_salt("vexp_fmt")
+                        .width(240.0)
+                        .selected_text(dlg.format.name())
+                        .show_ui(ui, |ui| {
+                            for f in VideoExportFormat::ALL {
+                                ui.selectable_value(&mut dlg.format, f, f.name());
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Resolution:");
+                    ComboBox::from_id_salt("vexp_res")
+                        .width(240.0)
+                        .selected_text(format!("{} ({}x{})", dlg.resolution.name(), out_w, out_h))
+                        .show_ui(ui, |ui| {
+                            for r in VideoExportRes::ALL {
+                                let (rw, rh) = r.resolve(canvas_w, canvas_h);
+                                ui.selectable_value(&mut dlg.resolution, r, format!("{} ({}x{})", r.name(), rw, rh));
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Frame Rate:");
+                    ui.horizontal(|ui| {
+                        for f in [12u32, 24, 30, 60] {
+                            ui.selectable_value(&mut dlg.fps, f, format!("{f} fps"));
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Quality:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut dlg.quality, 20..=100).suffix("%"));
+                        if dlg.format == VideoExportFormat::Mp4 {
+                            ui.label(
+                                RichText::new(format!("{:.1} Mbps", bitrate_bps as f64 / 1_000_000.0))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(TPX_MINT),
+                            );
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("3D Quality (AA):");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut dlg.aa_3d, 0, "1x Fast");
+                        ui.selectable_value(&mut dlg.aa_3d, 1, "1.5x Smooth");
+                        ui.selectable_value(&mut dlg.aa_3d, 2, "2x2 Ultra SSAA");
+                    });
+                    ui.end_row();
+
+                    ui.label("Audio:");
+                    ui.checkbox(&mut dlg.include_audio, "Include Audio Mixdown (AAC / PCM)");
+                    ui.end_row();
+                });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Duration: {:.2}s · {} frames · {}x{} · Est. ~{:.1} MB",
+                        dur, total_frames, out_w, out_h, est_mb
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(TPX_EMERALD),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("Export {}...", dlg.format.ext().to_uppercase()))
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::from_rgb(12, 20, 16)),
+                        )
+                        .fill(TPX_EMERALD),
+                    )
+                    .clicked()
+                {
+                    start_export = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if start_export {
+        let stem = doc_title.split('.').next().unwrap_or("T-CreativeStudio");
+        let ext = dlg.format.ext();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("T-CreativeStudio — Save Exported Video")
+            .set_file_name(format!("{stem}_Video.{ext}"))
+            .add_filter(dlg.format.name(), &[ext])
+            .save_file()
+        {
+            app.video_export_dialog = None;
+            app.start_video_export_job(path, dlg, dur, out_w, out_h);
+        } else {
+            app.video_export_dialog = Some(dlg);
+        }
+    } else if !open || cancel {
+        app.video_export_dialog = None;
+    } else {
+        app.video_export_dialog = Some(dlg);
+    }
+}
+
+/// Classic **Unsaved Changes Confirmation Dialog** when closing the app!
+fn render_quit_confirm_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    if !app.show_quit_confirm_dialog {
+        return;
+    }
+    let dirty_names: Vec<String> = app
+        .documents
+        .iter()
+        .filter(|d| d.dirty_saved)
+        .map(|d| d.title.clone())
+        .collect();
+    let dirty_timeline = app.video_project.revision != app.saved_video_revision;
+    let dirty_3d = app.scene_3d.revision != app.saved_3d_revision;
+
+    let mut save_and_quit = false;
+    let mut quit_without_saving = false;
+    let mut cancel = false;
+
+    Window::new("Unsaved Changes — T-CreativeStudio")
+        .id(egui::Id::new("tcs_quit_confirm_dialog"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.label(
+                RichText::new("You have unsaved changes. Are you sure you want to quit?")
+                    .strong()
+                    .size(13.5),
+            );
+            ui.add_space(6.0);
+            if !dirty_names.is_empty() {
+                ui.label(
+                    RichText::new(format!("Unsaved document(s): {}", dirty_names.join(", ")))
+                        .color(TPX_MINT)
+                        .size(11.5),
+                );
+            }
+            if dirty_timeline || dirty_3d {
+                let mut extras = Vec::new();
+                if dirty_timeline {
+                    extras.push("Unified Video Timeline");
+                }
+                if dirty_3d {
+                    extras.push("3D Studio Scene");
+                }
+                ui.label(
+                    RichText::new(format!("Unsaved studio changes: {}", extras.join(" & ")))
+                        .color(Color32::from_rgb(255, 200, 95))
+                        .size(11.5),
+                );
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Save & Quit")
+                                .strong()
+                                .color(Color32::from_rgb(12, 20, 16)),
+                        )
+                        .fill(TPX_EMERALD),
+                    )
+                    .clicked()
+                {
+                    save_and_quit = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Don't Save (Quit)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(175, 48, 56)),
+                    )
+                    .clicked()
+                {
+                    quit_without_saving = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if save_and_quit {
+        app.show_quit_confirm_dialog = false;
+        if app.save_all_dirty_docs() {
+            app.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    } else if quit_without_saving {
+        app.show_quit_confirm_dialog = false;
+        app.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    } else if cancel {
+        app.show_quit_confirm_dialog = false;
     }
 }

@@ -29,12 +29,12 @@ pub fn render_top_bars(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut 
 fn render_menu_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
     egui::menu::bar(ui, |ui| {
         if let Some(tex) = &app.tpx_logo_tex {
-            ui.image((tex.id(), vec2(20.0, 20.0)));
+            ui.image((tex.id(), vec2(28.0, 28.0)));
         }
         ui.label(
             RichText::new("T-CreativeStudio")
                 .strong()
-                .size(14.0)
+                .size(15.0)
                 .color(if app.config.dark_mode {
                     TPX_EMERALD
                 } else {

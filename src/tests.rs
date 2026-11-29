@@ -1716,10 +1716,72 @@ fn test_v100_smart_paint_bucket_close_gap_and_procedural_textures() {
     assert_eq!(color_layer.get_pixel(32, 32), ColorRgba::TPX_EMERALD.to_array(), "Interior must fill!");
     assert_eq!(color_layer.get_pixel(2, 2)[3], 0, "Auto-Close Gaps MUST prevent leaking outside box!");
 
-    // Verify all 8 Procedural Texture generators run cleanly
+    // 4. Verify all 8 Procedural Texture generators run cleanly
     for kind in ProceduralTexKind::ALL {
         let tex = generate_procedural_texture(kind, 64, 64, 6.0, 42, ColorRgba::BLACK, ColorRgba::TPX_EMERALD);
         assert_eq!((tex.width, tex.height), (64, 64));
         assert!(tex.data.iter().skip(3).step_by(4).all(|&a| a == 255));
+    }
+}
+
+#[test]
+fn test_v260_ssaa_filmic_3d_streaming_mp4_and_big_logo() {
+    use crate::studio3d::{render_scene_3d, ExternalTextures3D, Primitive3D, Scene3D};
+    use crate::ui::dialogs::{VideoExportDialog, VideoExportPreset};
+
+    // 1. Big full-bleed TPX logo & Windows taskbar icon check
+    let icon = crate::ui::load_window_icon().expect("Full-bleed taskbar window icon must load!");
+    assert_eq!((icon.width, icon.height), (256, 256));
+    // Verify opaque rounded badge fills >= 90% of width at center row (big in taskbar!)
+    let mid_y = 128usize;
+    let opaque_px = (0..256usize)
+        .filter(|&x| icon.rgba[(mid_y * 256 + x) * 4 + 3] > 200)
+        .count();
+    assert!(opaque_px >= 248, "Taskbar icon badge must fill >= 96% width (got {opaque_px}/256)!");
+
+    // 2. ACES Filmic 3D Shading + 2x2 Supersampled AA (`quality_aa = 2`)
+    let mut scene = Scene3D::new_starter();
+    scene.add_primitive(Primitive3D::Sphere);
+    let mut ext = ExternalTextures3D::default();
+    ext.opaque_studio_bg = true;
+    ext.quality_aa = 2;
+    let rendered = render_scene_3d(&scene, 240, 140, false, &ext);
+    assert_eq!((rendered.width, rendered.height), (240, 140));
+    let cpx = rendered.get_pixel(120, 70);
+    assert_eq!(cpx[3], 255);
+
+    // 3. Video Export Quality Presets & Bitrate curve
+    let mut dlg = VideoExportDialog::default();
+    dlg.apply_preset(VideoExportPreset::DraftFast);
+    let b_draft = dlg.computed_bitrate_bps(1280, 720);
+    dlg.apply_preset(VideoExportPreset::HighCrisp);
+    let b_high = dlg.computed_bitrate_bps(1280, 720);
+    dlg.apply_preset(VideoExportPreset::UltraStudio);
+    let b_ultra = dlg.computed_bitrate_bps(1920, 1080);
+    assert!(b_draft < b_high && b_high < b_ultra, "Bitrates must scale cleanly with preset/quality!");
+
+    // 4. Streaming Native Windows H.264 MP4 Writer with live parallel scaling + audio
+    #[cfg(windows)]
+    {
+        let mp4_path = std::env::temp_dir().join("tcs_v260_stream_test.mp4");
+        let _ = std::fs::remove_file(&mp4_path);
+        let mut wtr = crate::video::win_mf::NativeMp4StreamWriter::new(
+            &mp4_path,
+            160,
+            90,
+            24.0,
+            3_000_000,
+            true,
+            44100,
+        )
+        .expect("Open NativeMp4StreamWriter");
+        for fi in 0..4usize {
+            wtr.write_video_frame(&rendered, fi)
+                .expect("Stream scaled 240x140 -> 160x90 frame into H.264");
+        }
+        let audio = vec![(0.05f32, -0.05f32); 44100 / 6];
+        let bytes = wtr.finish(&audio, 44100).expect("Finalize streaming MP4");
+        assert!(bytes > 512, "Streaming MP4 must be non-empty (got {bytes} bytes)!");
+        let _ = std::fs::remove_file(&mp4_path);
     }
 }

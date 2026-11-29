@@ -478,6 +478,8 @@ pub struct ExternalTextures3D<'a> {
     pub opaque_studio_bg: bool,
     /// Fast adaptive interactive resolution while dragging/orbiting/playing!
     pub interactive_fast: bool,
+    /// Supersampled 3D anti-aliasing level (`0` = 1x fast, `1` = 1.5x crisp SSAA, `2` = 2x2 ultra studio SSAA!).
+    pub quality_aa: u8,
 }
 
 impl<'a> Default for ExternalTextures3D<'a> {
@@ -490,6 +492,7 @@ impl<'a> Default for ExternalTextures3D<'a> {
             gizmo_override_pos: None,
             opaque_studio_bg: false,
             interactive_fast: false,
+            quality_aa: 0,
         }
     }
 }

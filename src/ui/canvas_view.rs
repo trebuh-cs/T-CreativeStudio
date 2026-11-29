@@ -49,7 +49,7 @@ fn render_welcome_empty_state(ui: &mut Ui, app: &PaintItApp, actions: &mut Vec<A
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
             if let Some(tex) = &app.tpx_logo_tex {
-                ui.image((tex.id(), vec2(128.0, 128.0)));
+                ui.image((tex.id(), vec2(156.0, 156.0)));
             }
             ui.add_space(12.0);
             ui.label(RichText::new("T-CreativeStudio").size(32.0).strong().color(TPX_EMERALD));

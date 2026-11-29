@@ -12,11 +12,12 @@ fn main() {
 
     let src_logo = Path::new("TPX Logo/NoBGSVG.png");
     let dest_png = assets_dir.join("tpx_logo.png");
+    let dest_icon_png = assets_dir.join("tpx_logo_icon.png");
     let dest_ico = assets_dir.join("tpx_logo.ico");
 
     if src_logo.exists() {
-        // Load source TPX logo, crop tight around non-transparent content with clean padding,
-        // and save crisp 256x256 PNG + multi-size ICO for Windows exe & taskbar!
+        // Load source TPX logo, crop TIGHT around non-transparent content (2% edge margin)
+        // so the emblem fills the full in-app UI slot AND Windows taskbar icon at maximum crispness!
         if let Ok(img) = image::open(src_logo) {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -39,7 +40,7 @@ fn main() {
                 let bw = max_x - min_x + 1;
                 let bh = max_y - min_y + 1;
                 let side = bw.max(bh);
-                let pad = (side as f32 * 0.12) as u32;
+                let pad = (side as f32 * 0.02) as u32;
                 let canvas_side = side + pad * 2;
                 let mut square = image::RgbaImage::new(canvas_side, canvas_side);
                 let ox = (canvas_side - bw) / 2;
@@ -55,14 +56,14 @@ fn main() {
                 img
             };
 
-            // Save 256x256 transparent logo for UI / window icon
+            // Save tight 256x256 transparent logo for in-app top bar / welcome / about UI
             let logo_256 = cropped.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
             let _ = logo_256.save(&dest_png);
 
-            // Create Windows .ico with dark rounded badge background for maximum visibility on both light & dark taskbars,
-            // keeping the iconic neon-green TPX phoenix super crisp!
+            // Create full-bleed 256x256 Windows Taskbar / Alt-Tab / Explorer icon with bold rounded obsidian tile
+            // and 242x242 (~95% fill!) TPX phoenix emblem so it looks BIG & unmistakable in the taskbar!
             let mut badge = image::RgbaImage::new(256, 256);
-            let r = 48.0f32;
+            let r = 42.0f32;
             for y in 0..256u32 {
                 for x in 0..256u32 {
                     let fx = x as f32 + 0.5;
@@ -74,24 +75,24 @@ fn main() {
                         - r;
                     if dist <= 0.5 {
                         let cov = (0.5 - dist).clamp(0.0, 1.0);
-                        // Subtle deep obsidian radial gradient (#0a0f0c -> #161d19) with subtle emerald rim
-                        let edge = (-dist).clamp(0.0, 6.0) / 6.0;
-                        let bg_r = (14.0 * edge + 18.0 * (1.0 - edge)) as u8;
-                        let bg_g = (18.0 * edge + 55.0 * (1.0 - edge)) as u8;
-                        let bg_b = (16.0 * edge + 36.0 * (1.0 - edge)) as u8;
+                        let edge = (-dist).clamp(0.0, 8.0) / 8.0;
+                        let bg_r = (12.0 * edge + 22.0 * (1.0 - edge)) as u8;
+                        let bg_g = (17.0 * edge + 82.0 * (1.0 - edge)) as u8;
+                        let bg_b = (15.0 * edge + 50.0 * (1.0 - edge)) as u8;
                         badge.put_pixel(x, y, image::Rgba([bg_r, bg_g, bg_b, (cov * 255.0) as u8]));
                     }
                 }
             }
             let inner = cropped
-                .resize_exact(216, 216, image::imageops::FilterType::Lanczos3)
+                .resize_exact(242, 242, image::imageops::FilterType::Lanczos3)
                 .to_rgba8();
-            image::imageops::overlay(&mut badge, &inner, 20, 20);
+            image::imageops::overlay(&mut badge, &inner, 7, 7);
+            let _ = image::DynamicImage::ImageRgba8(badge.clone()).save(&dest_icon_png);
 
             if let Ok(file) = File::create(&dest_ico) {
                 let writer = BufWriter::new(file);
                 let encoder = image::codecs::ico::IcoEncoder::new(writer);
-                let sizes = [256u32, 128, 64, 48, 32, 16];
+                let sizes = [256u32, 128, 64, 48, 32, 24, 16];
                 let frames: Vec<image::codecs::ico::IcoFrame<'_>> = sizes
                     .iter()
                     .filter_map(|&s| {

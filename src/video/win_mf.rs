@@ -663,182 +663,323 @@ pub fn encode_mp4_native(
     if frames.is_empty() {
         return Err("No frames to encode".into());
     }
-    let has_audio = !audio_stereo.is_empty() && audio_sr > 0;
-    if has_audio {
-        match encode_mp4_native_inner(path, frames, fps, audio_stereo, audio_sr, true) {
-            Ok(bytes) => return Ok(bytes),
-            Err(_) => {
-                // If AAC audio stream setup/writing fails on a system codec config, cleanly retry video-only!
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    let res = encode_mp4_native_inner(path, frames, fps, &[], 0, false);
-    if res.is_err() {
-        let _ = std::fs::remove_file(path);
-    }
-    res
+    let w = (frames[0].width & !1).max(16);
+    let h = (frames[0].height & !1).max(16);
+    let default_bitrate = (w * h * 8).clamp(2_000_000, 18_000_000);
+    encode_mp4_native_with_bitrate(path, frames, fps, audio_stereo, audio_sr, default_bitrate)
 }
 
-fn encode_mp4_native_inner(
+pub fn encode_mp4_native_with_bitrate(
     path: &Path,
     frames: &[Surface],
     fps: f32,
     audio_stereo: &[(f32, f32)],
     audio_sr: u32,
-    include_audio: bool,
+    bitrate_bps: u32,
 ) -> Result<usize, String> {
-    let _guard = MfGuard::new()?;
-    // H.264 requires even width & height
+    if frames.is_empty() {
+        return Err("No frames to encode".into());
+    }
     let w = (frames[0].width & !1).max(16);
     let h = (frames[0].height & !1).max(16);
-    let fps_i = fps.round().clamp(1.0, 60.0) as u32;
-    let url = HSTRING::from(path.as_os_str());
-
-    // Normalize audio sample rate to 44100 or 48000 Hz (only rates supported by Windows MF AAC encoder!)
-    let (aud_sr, owned_resampled): (u32, Option<Vec<(f32, f32)>>) = if include_audio && !audio_stereo.is_empty() && audio_sr > 0 {
-        if audio_sr == 48000 || audio_sr == 44100 {
-            (audio_sr, None)
-        } else {
-            let ratio = audio_sr as f32 / 44100.0;
-            (44100, Some(crate::audio::resample_speed(audio_stereo, ratio)))
+    let has_audio = !audio_stereo.is_empty() && audio_sr > 0;
+    let mut writer = match NativeMp4StreamWriter::new(path, w, h, fps, bitrate_bps, has_audio, audio_sr) {
+        Ok(wtr) => wtr,
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
-    } else {
-        (44100, None)
     };
-    let audio_slice: &[(f32, f32)] = owned_resampled.as_deref().unwrap_or(audio_stereo);
-
-    unsafe {
-        let mut attrs: Option<IMFAttributes> = None;
-        let _ = MFCreateAttributes(&mut attrs, 1);
-        if let Some(a) = &attrs {
-            let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+    for (fi, surf) in frames.iter().enumerate() {
+        if let Err(e) = writer.write_video_frame(surf, fi) {
+            writer.abort();
+            return Err(e);
         }
-        let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(&url, None, attrs.as_ref())
-            .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
+    }
+    writer.finish(audio_stereo, audio_sr)
+}
 
-        // 1. Output H.264 video stream
-        let out_vid: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
-        out_vid.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-        out_vid.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
-        out_vid.SetUINT32(&MF_MT_AVG_BITRATE, (w * h * 6).clamp(1_200_000, 12_000_000)).map_err(|e| e.to_string())?;
-        out_vid.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?; // Progressive
-        out_vid.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
-        out_vid.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
-        let vid_stream = writer.AddStream(&out_vid).map_err(|e| format!("MF AddStream(H264) failed: {e}"))?;
+/// **High-Speed Streaming Native Windows H.264 MP4 + AAC Writer**:
+/// - Streams each frame directly to Media Foundation hardware/software H.264 encoder (ZERO giant RAM frame buffer!).
+/// - Parallelizes RGBA -> BGRA + optional bilinear scaling across all CPU cores via `rayon`!
+/// - Powers the non-blocking Video Export Progress Bar + Cancel button!
+pub struct NativeMp4StreamWriter {
+    _guard: MfGuard,
+    path: std::path::PathBuf,
+    writer: IMFSinkWriter,
+    vid_stream: u32,
+    aud_stream: Option<u32>,
+    w: u32,
+    h: u32,
+    frame_dur_hns: i64,
+    aud_sr: u32,
+}
 
-        // Input RGB32 video type — positive stride (+w*4) = TOP-DOWN row order!
-        let in_vid: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
-        in_vid.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-        in_vid.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.to_string())?;
-        in_vid.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
-        in_vid.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
-        in_vid.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
-        in_vid.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).map_err(|e| e.to_string())?;
-        writer
-            .SetInputMediaType(vid_stream, &in_vid, None)
-            .map_err(|e| format!("MF SetInputMediaType(RGB32) failed: {e}"))?;
+impl NativeMp4StreamWriter {
+    pub fn new(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f32,
+        bitrate_bps: u32,
+        include_audio: bool,
+        audio_sr: u32,
+    ) -> Result<Self, String> {
+        if include_audio && audio_sr > 0 {
+            if let Ok(wtr) = Self::new_inner(path, width, height, fps, bitrate_bps, true, audio_sr) {
+                return Ok(wtr);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        let res = Self::new_inner(path, width, height, fps, bitrate_bps, false, 44100);
+        if res.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        res
+    }
 
-        // 2. Optional AAC Audio stream (uses MF_MT_AUDIO_AVG_BYTES_PER_SECOND, never leaves unconfigured stream!)
-        let mut aud_stream: Option<u32> = None;
-        if include_audio && !audio_slice.is_empty() {
-            let out_aud = MFCreateMediaType().map_err(|e| e.to_string())?;
-            out_aud.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.to_string())?;
-            out_aud.SetGUID(&MF_MT_SUBTYPE, &windows::Win32::Media::MediaFoundation::MFAudioFormat_AAC).map_err(|e| e.to_string())?;
-            out_aud.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).map_err(|e| e.to_string())?;
-            out_aud.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).map_err(|e| e.to_string())?;
-            out_aud.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, aud_sr).map_err(|e| e.to_string())?;
-            out_aud.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000).map_err(|e| e.to_string())?; // 192 kbps
-            let as_idx = writer.AddStream(&out_aud).map_err(|e| format!("MF AddStream(AAC) failed: {e}"))?;
+    fn new_inner(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f32,
+        bitrate_bps: u32,
+        include_audio: bool,
+        audio_sr: u32,
+    ) -> Result<Self, String> {
+        let guard = MfGuard::new()?;
+        let w = (width & !1).max(16);
+        let h = (height & !1).max(16);
+        let fps_i = fps.round().clamp(1.0, 60.0) as u32;
+        let aud_sr = if audio_sr == 48000 { 48000 } else { 44100 };
+        let url = HSTRING::from(path.as_os_str());
 
-            let in_aud = MFCreateMediaType().map_err(|e| e.to_string())?;
-            in_aud.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.to_string())?;
-            in_aud.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).map_err(|e| e.to_string())?;
-            in_aud.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).map_err(|e| e.to_string())?;
-            in_aud.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).map_err(|e| e.to_string())?;
-            in_aud.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, aud_sr).map_err(|e| e.to_string())?;
-            in_aud.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4).map_err(|e| e.to_string())?;
-            in_aud.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, aud_sr * 4).map_err(|e| e.to_string())?;
-            in_aud.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).map_err(|e| e.to_string())?;
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            let _ = MFCreateAttributes(&mut attrs, 1);
+            if let Some(a) = &attrs {
+                let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            }
+            let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(&url, None, attrs.as_ref())
+                .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
+
+            // 1. Output H.264 video stream with user-controlled bitrate!
+            let out_vid: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
+            out_vid.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            out_vid.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
+            out_vid
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps.clamp(500_000, 50_000_000))
+                .map_err(|e| e.to_string())?;
+            out_vid.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
+            out_vid.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
+            out_vid.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
+            let vid_stream = writer
+                .AddStream(&out_vid)
+                .map_err(|e| format!("MF AddStream(H264) failed: {e}"))?;
+
+            // Input RGB32 video type — positive stride (+w*4) = TOP-DOWN row order!
+            let in_vid: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
+            in_vid.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            in_vid.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.to_string())?;
+            in_vid.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
+            in_vid.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
+            in_vid.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
+            in_vid.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).map_err(|e| e.to_string())?;
             writer
-                .SetInputMediaType(as_idx, &in_aud, None)
-                .map_err(|e| format!("MF SetInputMediaType(PCM) failed: {e}"))?;
-            aud_stream = Some(as_idx);
+                .SetInputMediaType(vid_stream, &in_vid, None)
+                .map_err(|e| format!("MF SetInputMediaType(RGB32) failed: {e}"))?;
+
+            // 2. Optional AAC Audio stream
+            let mut aud_stream: Option<u32> = None;
+            if include_audio {
+                let out_aud = MFCreateMediaType().map_err(|e| e.to_string())?;
+                out_aud.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.to_string())?;
+                out_aud
+                    .SetGUID(&MF_MT_SUBTYPE, &windows::Win32::Media::MediaFoundation::MFAudioFormat_AAC)
+                    .map_err(|e| e.to_string())?;
+                out_aud.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).map_err(|e| e.to_string())?;
+                out_aud.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).map_err(|e| e.to_string())?;
+                out_aud.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, aud_sr).map_err(|e| e.to_string())?;
+                out_aud.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000).map_err(|e| e.to_string())?;
+                let as_idx = writer
+                    .AddStream(&out_aud)
+                    .map_err(|e| format!("MF AddStream(AAC) failed: {e}"))?;
+
+                let in_aud = MFCreateMediaType().map_err(|e| e.to_string())?;
+                in_aud.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.to_string())?;
+                in_aud.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).map_err(|e| e.to_string())?;
+                in_aud.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).map_err(|e| e.to_string())?;
+                in_aud.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).map_err(|e| e.to_string())?;
+                in_aud.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, aud_sr).map_err(|e| e.to_string())?;
+                in_aud.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4).map_err(|e| e.to_string())?;
+                in_aud.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, aud_sr * 4).map_err(|e| e.to_string())?;
+                in_aud.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).map_err(|e| e.to_string())?;
+                writer
+                    .SetInputMediaType(as_idx, &in_aud, None)
+                    .map_err(|e| format!("MF SetInputMediaType(PCM) failed: {e}"))?;
+                aud_stream = Some(as_idx);
+            }
+
+            writer
+                .BeginWriting()
+                .map_err(|e| format!("MF BeginWriting failed: {e}"))?;
+
+            Ok(Self {
+                _guard: guard,
+                path: path.to_path_buf(),
+                writer,
+                vid_stream,
+                aud_stream,
+                w,
+                h,
+                frame_dur_hns: 10_000_000 / fps_i as i64,
+                aud_sr,
+            })
         }
+    }
 
-        writer.BeginWriting().map_err(|e| format!("MF BeginWriting failed: {e}"))?;
-
-        let frame_dur_hns: i64 = 10_000_000 / fps_i as i64;
+    /// Encode ONE RGBA `Surface` straight into the H.264 hardware/MF stream using parallel `rayon` row conversion!
+    pub fn write_video_frame(&mut self, surf: &Surface, frame_idx: usize) -> Result<(), String> {
+        let w = self.w as usize;
+        let h = self.h as usize;
         let buf_bytes = (w * h * 4) as u32;
-        for (fi, surf) in frames.iter().enumerate() {
+        let sw = surf.width as usize;
+        let sh = surf.height as usize;
+        let src = &surf.data;
+
+        unsafe {
             let buf: IMFMediaBuffer = MFCreateMemoryBuffer(buf_bytes).map_err(|e| e.to_string())?;
             let mut ptr: *mut u8 = std::ptr::null_mut();
             buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
             let dst = std::slice::from_raw_parts_mut(ptr, buf_bytes as usize);
-            // Top-down RGB32 matching positive MF_MT_DEFAULT_STRIDE = w * 4 (right-side-up!)
-            for y in 0..h as usize {
-                let sy = y.min(surf.height as usize - 1);
-                for x in 0..w as usize {
-                    let sx = x.min(surf.width as usize - 1);
-                    let px = surf.get_pixel(sx as u32, sy as u32);
-                    let di = (y * w as usize + x) * 4;
-                    dst[di] = px[2]; // B
-                    dst[di + 1] = px[1]; // G
-                    dst[di + 2] = px[0]; // R
-                    dst[di + 3] = 255;
-                }
+
+            if sw == w && sh == h {
+                // Ultra-fast parallel 1:1 RGBA -> BGRA copy!
+                dst.par_chunks_exact_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(y, out_row)| {
+                        let srow = &src[y * sw * 4..(y + 1) * sw * 4];
+                        for x in 0..w {
+                            let i = x * 4;
+                            out_row[i] = srow[i + 2];
+                            out_row[i + 1] = srow[i + 1];
+                            out_row[i + 2] = srow[i];
+                            out_row[i + 3] = 255;
+                        }
+                    });
+            } else {
+                // Parallel bilinear scaled RGBA -> BGRA straight into MF buffer (ZERO extra Surface allocation!)
+                let sx_step = (sw.saturating_sub(1)) as f32 / (w.saturating_sub(1).max(1)) as f32;
+                let sy_step = (sh.saturating_sub(1)) as f32 / (h.saturating_sub(1).max(1)) as f32;
+                dst.par_chunks_exact_mut(w * 4)
+                    .enumerate()
+                    .for_each(|(y, out_row)| {
+                        let fy = y as f32 * sy_step;
+                        let y0 = (fy as usize).min(sh.saturating_sub(1));
+                        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+                        let wy = fy - y0 as f32;
+                        let r0 = y0 * sw * 4;
+                        let r1 = y1 * sw * 4;
+                        for x in 0..w {
+                            let fx = x as f32 * sx_step;
+                            let x0 = (fx as usize).min(sw.saturating_sub(1));
+                            let x1 = (x0 + 1).min(sw.saturating_sub(1));
+                            let wx = fx - x0 as f32;
+                            let i00 = r0 + x0 * 4;
+                            let i10 = r0 + x1 * 4;
+                            let i01 = r1 + x0 * 4;
+                            let i11 = r1 + x1 * 4;
+                            let w00 = (1.0 - wx) * (1.0 - wy);
+                            let w10 = wx * (1.0 - wy);
+                            let w01 = (1.0 - wx) * wy;
+                            let w11 = wx * wy;
+                            let r = src[i00] as f32 * w00 + src[i10] as f32 * w10 + src[i01] as f32 * w01 + src[i11] as f32 * w11;
+                            let g = src[i00 + 1] as f32 * w00 + src[i10 + 1] as f32 * w10 + src[i01 + 1] as f32 * w01 + src[i11 + 1] as f32 * w11;
+                            let b = src[i00 + 2] as f32 * w00 + src[i10 + 2] as f32 * w10 + src[i01 + 2] as f32 * w01 + src[i11 + 2] as f32 * w11;
+                            let di = x * 4;
+                            out_row[di] = b as u8;
+                            out_row[di + 1] = g as u8;
+                            out_row[di + 2] = r as u8;
+                            out_row[di + 3] = 255;
+                        }
+                    });
             }
+
             buf.Unlock().map_err(|e| e.to_string())?;
             buf.SetCurrentLength(buf_bytes).map_err(|e| e.to_string())?;
 
             let smp: IMFSample = MFCreateSample().map_err(|e| e.to_string())?;
             smp.AddBuffer(&buf).map_err(|e| e.to_string())?;
-            smp.SetSampleTime(fi as i64 * frame_dur_hns).map_err(|e| e.to_string())?;
-            smp.SetSampleDuration(frame_dur_hns).map_err(|e| e.to_string())?;
-            writer
-                .WriteSample(vid_stream, &smp)
+            smp.SetSampleTime(frame_idx as i64 * self.frame_dur_hns).map_err(|e| e.to_string())?;
+            smp.SetSampleDuration(self.frame_dur_hns).map_err(|e| e.to_string())?;
+            self.writer
+                .WriteSample(self.vid_stream, &smp)
                 .map_err(|e| format!("MF WriteSample(video) failed: {e}"))?;
         }
+        Ok(())
+    }
 
-        // Write optional PCM audio chunks into AAC encoder
-        if let Some(as_idx) = aud_stream {
-            let chunk_frames = 1024usize;
-            let mut offset = 0usize;
-            while offset < audio_slice.len() {
-                let end = (offset + chunk_frames).min(audio_slice.len());
-                let slice = &audio_slice[offset..end];
-                let n_bytes = (slice.len() * 4) as u32;
-                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(n_bytes).map_err(|e| e.to_string())?;
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
-                let dst = std::slice::from_raw_parts_mut(ptr, n_bytes as usize);
-                for (i, &(l, r)) in slice.iter().enumerate() {
-                    let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
-                    let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
-                    dst[i * 4..i * 4 + 2].copy_from_slice(&li.to_le_bytes());
-                    dst[i * 4 + 2..i * 4 + 4].copy_from_slice(&ri.to_le_bytes());
+    /// Write optional audio mixdown and finalize the `.mp4` container!
+    pub fn finish(self, audio_stereo: &[(f32, f32)], audio_sr: u32) -> Result<usize, String> {
+        let owned_resampled: Option<Vec<(f32, f32)>> =
+            if self.aud_stream.is_some() && !audio_stereo.is_empty() && audio_sr > 0 && audio_sr != self.aud_sr {
+                Some(crate::audio::resample_speed(
+                    audio_stereo,
+                    audio_sr as f32 / self.aud_sr as f32,
+                ))
+            } else {
+                None
+            };
+        let audio_slice: &[(f32, f32)] = owned_resampled.as_deref().unwrap_or(audio_stereo);
+
+        unsafe {
+            if let Some(as_idx) = self.aud_stream {
+                if !audio_slice.is_empty() {
+                    let chunk_frames = 1024usize;
+                    let mut offset = 0usize;
+                    while offset < audio_slice.len() {
+                        let end = (offset + chunk_frames).min(audio_slice.len());
+                        let slice = &audio_slice[offset..end];
+                        let n_bytes = (slice.len() * 4) as u32;
+                        let buf: IMFMediaBuffer = MFCreateMemoryBuffer(n_bytes).map_err(|e| e.to_string())?;
+                        let mut ptr: *mut u8 = std::ptr::null_mut();
+                        buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
+                        let dst = std::slice::from_raw_parts_mut(ptr, n_bytes as usize);
+                        for (i, &(l, r)) in slice.iter().enumerate() {
+                            let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+                            let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+                            dst[i * 4..i * 4 + 2].copy_from_slice(&li.to_le_bytes());
+                            dst[i * 4 + 2..i * 4 + 4].copy_from_slice(&ri.to_le_bytes());
+                        }
+                        let _ = buf.Unlock();
+                        let _ = buf.SetCurrentLength(n_bytes);
+                        let smp: IMFSample = MFCreateSample().map_err(|e| e.to_string())?;
+                        let _ = smp.AddBuffer(&buf);
+                        let t_hns = (offset as i64 * 10_000_000) / self.aud_sr as i64;
+                        let d_hns = (slice.len() as i64 * 10_000_000) / self.aud_sr as i64;
+                        let _ = smp.SetSampleTime(t_hns);
+                        let _ = smp.SetSampleDuration(d_hns);
+                        let _ = self.writer.WriteSample(as_idx, &smp);
+                        offset = end;
+                    }
                 }
-                let _ = buf.Unlock();
-                let _ = buf.SetCurrentLength(n_bytes);
-                let smp: IMFSample = MFCreateSample().map_err(|e| e.to_string())?;
-                let _ = smp.AddBuffer(&buf);
-                let t_hns = (offset as i64 * 10_000_000) / aud_sr as i64;
-                let d_hns = (slice.len() as i64 * 10_000_000) / aud_sr as i64;
-                let _ = smp.SetSampleTime(t_hns);
-                let _ = smp.SetSampleDuration(d_hns);
-                writer
-                    .WriteSample(as_idx, &smp)
-                    .map_err(|e| format!("MF WriteSample(audio) failed: {e}"))?;
-                offset = end;
             }
+            self.writer
+                .Finalize()
+                .map_err(|e| format!("MF Finalize failed: {e}"))?;
         }
-
-        writer.Finalize().map_err(|e| format!("MF Finalize failed: {e}"))?;
+        let bytes = std::fs::metadata(&self.path).map(|m| m.len() as usize).unwrap_or(0);
+        if bytes == 0 {
+            let _ = std::fs::remove_file(&self.path);
+            return Err("Media Foundation produced an empty MP4 file".into());
+        }
+        Ok(bytes)
     }
 
-    let bytes = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-    if bytes == 0 {
-        return Err("Media Foundation produced an empty MP4 file".into());
+    /// Abort export and remove incomplete output file cleanly!
+    pub fn abort(self) {
+        let p = self.path.clone();
+        drop(self);
+        let _ = std::fs::remove_file(p);
     }
-    Ok(bytes)
 }
