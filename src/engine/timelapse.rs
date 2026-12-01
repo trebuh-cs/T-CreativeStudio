@@ -27,12 +27,15 @@ pub struct TimelapseRecorder {
     frames: Vec<CompressedFrame>,
 }
 
+/// Maximum total compressed bytes kept in RAM per document for background timelapse (~24 MB cap).
+const MAX_TIMELAPSE_BYTES: usize = 24 * 1024 * 1024;
+
 impl Default for TimelapseRecorder {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_dim: 640,
-            max_frames: 600,
+            max_dim: 480,
+            max_frames: 300,
             frames: Vec::new(),
         }
     }
@@ -43,8 +46,13 @@ impl TimelapseRecorder {
         self.frames.len()
     }
 
+    pub fn total_bytes(&self) -> usize {
+        self.frames.iter().map(|f| f.compressed_rgba.len()).sum()
+    }
+
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.frames.shrink_to_fit();
     }
 
     pub fn record(&mut self, composite: &Surface, action_label: impl Into<String>) {
@@ -61,8 +69,10 @@ impl TimelapseRecorder {
             action_label: action_label.into(),
             compressed_rgba,
         });
-        if self.frames.len() > self.max_frames {
-            // Decimate odd frames to preserve the entire artwork history from stroke 1 to finish!
+        while self.frames.len() > self.max_frames
+            || (self.frames.len() > 16 && self.total_bytes() > MAX_TIMELAPSE_BYTES)
+        {
+            // Decimate odd frames to preserve the entire artwork history from stroke 1 to finish within RAM budget!
             let mut thinned = Vec::with_capacity(self.frames.len() / 2 + 2);
             for (i, f) in self.frames.drain(..).enumerate() {
                 if i == 0 || i % 2 == 0 {

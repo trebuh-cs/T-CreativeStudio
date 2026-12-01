@@ -150,14 +150,10 @@ pub enum AppAction {
     CancelInteractive,
 }
 
-pub enum ActiveExportSink {
-    #[cfg(windows)]
-    Mp4Stream(crate::video::win_mf::NativeMp4StreamWriter),
-    BufferedFrames {
-        format: crate::ui::dialogs::VideoExportFormat,
-        frames: Vec<Surface>,
-        jpeg_quality: u8,
-    },
+pub struct BackgroundExportHandle {
+    pub frames_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub done_rx: std::sync::mpsc::Receiver<Result<(PathBuf, usize, f64), String>>,
 }
 
 pub struct VideoExportJob {
@@ -172,13 +168,7 @@ pub struct VideoExportJob {
     pub aa_3d: u8,
     pub include_audio: bool,
     pub start_instant: std::time::Instant,
-    pub sink: Option<ActiveExportSink>,
-    pub saved_ph: f64,
-    pub saved_3d_ov: bool,
-    pub saved_flat: bool,
-    pub saved_playing: bool,
-    pub saved_cam: crate::studio3d::Camera3D,
-    pub saved_cam_ov: bool,
+    pub handle: Option<BackgroundExportHandle>,
     pub finished: Option<Result<(PathBuf, usize, f64), String>>,
 }
 
@@ -935,8 +925,10 @@ impl PaintItApp {
                     .insert(doc.id, (doc.composite_revision, nearest));
             }
 
-            // Feature #10: Quick Mask ruby-red overlay texture sync!
-            if doc.quick_mask_mode && (self.quick_mask_dirty || self.quick_mask_tex.is_none()) {
+            // Feature #10: Quick Mask ruby-red overlay texture sync (freed immediately when disabled!)
+            if !doc.quick_mask_mode {
+                self.quick_mask_tex = None;
+            } else if self.quick_mask_dirty || self.quick_mask_tex.is_none() {
                 let w = doc.width as usize;
                 let h = doc.height as usize;
                 let mut rgba = vec![0u8; w * h * 4];
@@ -965,21 +957,26 @@ impl PaintItApp {
                 self.toast = Some((notice, self.last_time, self.last_time + 3.5));
             }
 
-            // Layer & Mask thumbnails
+            // Layer & Mask thumbnails — update IN-PLACE via `tex.set()` (zero per-stroke GPU texture leaks!)
             for layer in &doc.layers {
                 let stale = self
                     .layer_thumbnails
                     .get(&layer.id)
                     .map(|(rev, _)| *rev != layer.revision)
                     .unwrap_or(true);
-                if stale && !layer.is_group() {
+                if stale && !layer.is_group() && !layer.is_adjustment() && layer.surface.width > 0 && layer.surface.height > 0 {
                     let thumb = layer.surface.make_thumbnail(44);
                     let ci = ColorImage::from_rgba_unmultiplied(
                         [thumb.width as usize, thumb.height as usize],
                         &thumb.data,
                     );
-                    let tex = ctx.load_texture(format!("layer_thumb_{}", layer.id), ci, TextureOptions::LINEAR);
-                    self.layer_thumbnails.insert(layer.id, (layer.revision, tex));
+                    if let Some((rev, tex)) = self.layer_thumbnails.get_mut(&layer.id) {
+                        tex.set(ci, TextureOptions::LINEAR);
+                        *rev = layer.revision;
+                    } else {
+                        let tex = ctx.load_texture(format!("layer_thumb_{}", layer.id), ci, TextureOptions::LINEAR);
+                        self.layer_thumbnails.insert(layer.id, (layer.revision, tex));
+                    }
                 }
 
                 if let Some(m) = &layer.mask {
@@ -992,26 +989,51 @@ impl PaintItApp {
                         let tw = 28usize;
                         let th = 22usize;
                         let mut rgba = vec![255u8; tw * th * 4];
-                        let w = layer.surface.width as usize;
-                        let h = layer.surface.height as usize;
-                        for ty in 0..th {
-                            let sy = (ty * h) / th;
-                            for tx in 0..tw {
-                                let sx = (tx * w) / tw;
-                                let v = m[sy * w + sx];
-                                let i = (ty * tw + tx) * 4;
-                                rgba[i] = v;
-                                rgba[i + 1] = v;
-                                rgba[i + 2] = v;
-                                rgba[i + 3] = 255;
+                        let w = doc.width as usize;
+                        let h = doc.height as usize;
+                        if w > 0 && h > 0 && m.len() >= w * h {
+                            for ty in 0..th {
+                                let sy = (ty * h) / th;
+                                for tx in 0..tw {
+                                    let sx = (tx * w) / tw;
+                                    let v = m[sy * w + sx];
+                                    let i = (ty * tw + tx) * 4;
+                                    rgba[i] = v;
+                                    rgba[i + 1] = v;
+                                    rgba[i + 2] = v;
+                                    rgba[i + 3] = 255;
+                                }
                             }
                         }
                         let ci = ColorImage::from_rgba_unmultiplied([tw, th], &rgba);
-                        let tex = ctx.load_texture(format!("mask_thumb_{}", layer.id), ci, TextureOptions::LINEAR);
-                        self.mask_thumbnails.insert(layer.id, (layer.revision, tex));
+                        if let Some((rev, tex)) = self.mask_thumbnails.get_mut(&layer.id) {
+                            tex.set(ci, TextureOptions::LINEAR);
+                            *rev = layer.revision;
+                        } else {
+                            let tex = ctx.load_texture(format!("mask_thumb_{}", layer.id), ci, TextureOptions::LINEAR);
+                            self.mask_thumbnails.insert(layer.id, (layer.revision, tex));
+                        }
                     }
                 }
             }
+        } else {
+            self.quick_mask_tex = None;
+        }
+
+        // Prune orphaned GPU layer/mask thumbnails when layers or masks were deleted/merged/flattened!
+        if self.layer_thumbnails.len() > 48 || self.mask_thumbnails.len() > 24 {
+            let mut live_layers = std::collections::HashSet::new();
+            let mut live_masks = std::collections::HashSet::new();
+            for doc in &self.documents {
+                for l in &doc.layers {
+                    live_layers.insert(l.id);
+                    if l.mask.is_some() {
+                        live_masks.insert(l.id);
+                    }
+                }
+            }
+            self.layer_thumbnails.retain(|id, _| live_layers.contains(id));
+            self.mask_thumbnails.retain(|id, _| live_masks.contains(id));
         }
 
         for doc in &mut self.documents {
@@ -1027,8 +1049,12 @@ impl PaintItApp {
                     [thumb.width as usize, thumb.height as usize],
                     &thumb.data,
                 );
-                let tex = ctx.load_texture(format!("doc_thumb_{}", doc.id), ci, TextureOptions::LINEAR);
-                self.doc_thumbnails.insert(doc.id, tex);
+                if let Some(tex) = self.doc_thumbnails.get_mut(&doc.id) {
+                    tex.set(ci, TextureOptions::LINEAR);
+                } else {
+                    let tex = ctx.load_texture(format!("doc_thumb_{}", doc.id), ci, TextureOptions::LINEAR);
+                    self.doc_thumbnails.insert(doc.id, tex);
+                }
                 self.doc_thumb_rev.insert(doc.id, doc.composite_revision);
             }
         }
@@ -1495,6 +1521,15 @@ impl PaintItApp {
                             self.layer_thumbnails.remove(&l.id);
                             self.mask_thumbnails.remove(&l.id);
                         }
+                        for fr in &removed.animation.frames {
+                            for l in &fr.layers {
+                                self.layer_thumbnails.remove(&l.id);
+                                self.mask_thumbnails.remove(&l.id);
+                            }
+                        }
+                        self.quick_mask_tex = None;
+                        self.history_graph.clear_cache();
+                        self.timeline_ui.clear_cache();
                         // Clean up AnimFrame/LiveDocument/LiveAnimation clips referencing the closed document!
                         self.video_project.clips.retain(|c| !matches!(
                             c.source,
@@ -3219,21 +3254,34 @@ impl PaintItApp {
             .layers
             .iter()
             .filter(|l| !l.is_scene3d() && !l.is_video())
-            .fold(0u64, |acc, l| {
+            .fold(doc.layers.len() as u64, |acc, l| {
                 acc.wrapping_mul(31)
+                    .wrapping_add(l.id.wrapping_mul(131))
                     .wrapping_add(l.revision)
+                    .wrapping_add(l.style_revision.wrapping_mul(17))
                     .wrapping_add((l.visible as u64) << 1)
                     .wrapping_add((l.opacity as u64) << 8)
                     .wrapping_add((l.blend_mode as u64) << 16)
                     .wrapping_add((l.mask.is_some() as u64) << 24)
-                    .wrapping_add((l.style.is_active() as u64) << 25)
+                    .wrapping_add((l.mask_enabled as u64) << 25)
+                    .wrapping_add((l.clipped as u64) << 26)
+                    .wrapping_add((l.style.is_active() as u64) << 27)
             });
-        // Include ALL state affecting unified output (doc_id, frame, overlay, playing, interacting, active_3d_clip, has_visible_3d)!
+        // NOTE: NEVER include `doc.composite_revision` here! `sync_unified_dynamic_layers` marks `doc` dirty,
+        // which increments `doc.composite_revision` on the very next `update_composite()` -> permanent 100% CPU cache-bust loop!
         let extra_state_hash: u64 = active_doc_id
             .wrapping_mul(1315423911)
             .wrapping_add((doc.animation.current_frame as u64).wrapping_mul(2654435761))
-            .wrapping_add(doc.composite_revision.wrapping_mul(40503))
-            .wrapping_add(if doc.overlay.is_some() { 0xA5A5_1111 } else { 0 })
+            .wrapping_add(
+                doc.overlay
+                    .as_ref()
+                    .map(|ov| {
+                        0xA5A5_1111u64
+                            .wrapping_add((ov.target_layer_index as u64) << 8)
+                            .wrapping_add(ov.surface.data.len() as u64)
+                    })
+                    .unwrap_or(0),
+            )
             .wrapping_add(if has_visible_3d { 1 } else { 0 })
             .wrapping_add(if self.video_project.playing { 2 } else { 0 })
             .wrapping_add(if self.is_3d_interacting { 4 } else { 0 })
@@ -3340,15 +3388,25 @@ impl PaintItApp {
             if let Some(doc_ref) = self.documents.get(self.active_doc_idx) {
                 for (idx, layer) in doc_ref.layers.iter().enumerate() {
                     if let LayerKind::Video { clip_id } = layer.kind {
-                        let surf = if scene3d_owns_unified {
-                            Surface::new(doc_w, doc_h)
+                        if scene3d_owns_unified {
+                            // Only clear if not already empty (avoids allocating 8.3 MB/frame per Video layer!)
+                            let already_empty = layer.surface.data.iter().skip(3).step_by(4).all(|&a| a == 0);
+                            if !already_empty {
+                                rendered_video_layers.push((idx, Surface::new(doc_w, doc_h)));
+                            }
                         } else {
-                            clip_surfaces
-                                .get(&clip_id)
-                                .cloned()
-                                .unwrap_or_else(|| Surface::new(doc_w, doc_h))
-                        };
-                        rendered_video_layers.push((idx, surf));
+                            let surf = if has_3d_layers {
+                                clip_surfaces
+                                    .get(&clip_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| Surface::new(doc_w, doc_h))
+                            } else {
+                                clip_surfaces
+                                    .remove(&clip_id)
+                                    .unwrap_or_else(|| Surface::new(doc_w, doc_h))
+                            };
+                            rendered_video_layers.push((idx, surf));
+                        }
                     }
                 }
             }
@@ -3540,9 +3598,19 @@ impl PaintItApp {
             let rendered_3d =
                 render_scene_3d(&self.scene_3d, doc_w, doc_h, show_gizmos_now, &ext_tex);
             if let Some(doc_mut) = self.documents.get_mut(self.active_doc_idx) {
+                let s3d_count = doc_mut.layers.iter().filter(|l| l.is_scene3d()).count();
+                let mut moved_3d = Some(rendered_3d);
+                let mut remaining = s3d_count;
                 for layer in &mut doc_mut.layers {
                     if layer.is_scene3d() {
-                        layer.surface = rendered_3d.clone();
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            if let Some(s) = moved_3d.take() {
+                                layer.surface = s;
+                            }
+                        } else if let Some(ref s) = moved_3d {
+                            layer.surface = s.clone();
+                        }
                     }
                 }
             }
@@ -3748,8 +3816,10 @@ impl PaintItApp {
         self.video_export_dialog = Some(dlg);
     }
 
-    /// Launch a non-blocking **Streaming Video Export Job** (renders & encodes in ~35ms UI-friendly slices
-    /// with a real-time loading bar, ETA, and Cancel button — ZERO UI freeze & ZERO giant RAM spike!).
+    /// Launch a **2-Stage Background Pipelined Video Export Job** (`tcs-vid-render` -> `sync_channel(4)` -> `tcs-vid-encode`):
+    /// - Runs frame rendering & hardware NV12 H.264 / streaming AVI / streaming GIF encoding in parallel on background threads!
+    /// - Zero UI-thread VSync stalls, zero per-frame OpenGL texture uploads, zero multi-GB AVI/GIF RAM spikes!
+    /// - Caches static 2D layers & flattened animation frames across the entire export, renders directly at `min(out, doc)` resolution!
     pub fn start_video_export_job(
         &mut self,
         path: PathBuf,
@@ -3758,6 +3828,8 @@ impl PaintItApp {
         out_w: u32,
         out_h: u32,
     ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
         use crate::ui::dialogs::VideoExportFormat;
 
         self.commit_interactive();
@@ -3765,85 +3837,503 @@ impl PaintItApp {
         let total_frames = ((dur_secs * fps as f64).ceil() as usize).clamp(1, 18000);
         let bitrate_bps = dlg.computed_bitrate_bps(out_w, out_h);
 
-        let saved_ph = self.video_project.playhead_secs;
-        let saved_3d_ov = self.show_3d_overlay;
-        let saved_flat = self.flat_edit_2d;
-        let saved_playing = self.video_project.playing;
-        let saved_cam = self.scene_3d.camera.clone();
-        let saved_cam_ov = self.scene_3d.camera_view_overridden;
-
-        // Clean final render state: hide gizmos, exit flat 2D edit, use actual keyframed camera & chosen 3D SSAA!
         self.video_project.playing = false;
         self.audio_engine.stop();
-        self.show_3d_overlay = false;
-        self.flat_edit_2d = false;
-        self.is_3d_interacting = false;
-        self.exporting_exact_video = true;
-        self.export_3d_aa_override = Some(dlg.aa_3d);
-        self.scene_3d.reset_view_to_actual_camera(0.0);
 
-        let mut actual_path = path.clone();
-        let (sink, format_label) = match dlg.format {
-            VideoExportFormat::Mp4 => {
-                #[cfg(windows)]
-                {
-                    match crate::video::win_mf::NativeMp4StreamWriter::new(
-                        &path,
-                        out_w,
-                        out_h,
-                        fps,
-                        bitrate_bps,
-                        dlg.include_audio,
-                        44100,
-                    ) {
-                        Ok(wtr) => (Some(ActiveExportSink::Mp4Stream(wtr)), "MP4 H.264".to_string()),
-                        Err(_) => {
-                            // Automatic pure-Rust MJPEG-AVI fallback if MF H.264 isn't available
-                            actual_path = path.with_extension("avi");
-                            (
-                                Some(ActiveExportSink::BufferedFrames {
-                                    format: VideoExportFormat::Avi,
-                                    frames: Vec::with_capacity(total_frames),
-                                    jpeg_quality: dlg.quality.clamp(50, 98),
-                                }),
-                                "AVI MJPEG".to_string(),
-                            )
-                        }
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    actual_path = path.with_extension("avi");
-                    (
-                        Some(ActiveExportSink::BufferedFrames {
-                            format: VideoExportFormat::Avi,
-                            frames: Vec::with_capacity(total_frames),
-                            jpeg_quality: dlg.quality.clamp(50, 98),
-                        }),
-                        "AVI MJPEG".to_string(),
-                    )
-                }
-            }
-            VideoExportFormat::Avi => (
-                Some(ActiveExportSink::BufferedFrames {
-                    format: VideoExportFormat::Avi,
-                    frames: Vec::with_capacity(total_frames),
-                    jpeg_quality: dlg.quality.clamp(50, 98),
-                }),
-                "AVI MJPEG".to_string(),
-            ),
-            VideoExportFormat::Gif => (
-                Some(ActiveExportSink::BufferedFrames {
-                    format: VideoExportFormat::Gif,
-                    frames: Vec::with_capacity(total_frames),
-                    jpeg_quality: dlg.quality,
-                }),
-                "Animated GIF".to_string(),
-            ),
+        // Pre-mix audio ONCE before spawning threads (~15ms for 60s!) so MP4 can interleave audio on the fly!
+        let audio_mix: Vec<(f32, f32)> = if dlg.include_audio {
+            self.video_project.mixdown_audio(0.0, dur_secs, 44100)
+        } else {
+            Vec::new()
         };
 
+        // Snapshot lightweight export state (ZERO history stack, ZERO timelapse, ZERO onion_composite!)
+        let Some(active_doc) = self.documents.get(self.active_doc_idx) else {
+            self.set_toast("No active document to export!".into());
+            return;
+        };
+        let doc_id = active_doc.id;
+        let doc_w = active_doc.width;
+        let doc_h = active_doc.height;
+        let mut export_doc = Document::new_blank(&active_doc.title, doc_w, doc_h, ColorRgba::TRANSPARENT);
+        export_doc.id = doc_id;
+        export_doc.layers = active_doc.layers.clone();
+        export_doc.animation.frames = active_doc.animation.frames.clone();
+        export_doc.animation.current_frame = active_doc.animation.current_frame;
+        export_doc.animation.fps = active_doc.animation.fps;
+        export_doc.animation.onion_skin = false;
+        export_doc.overlay = active_doc.overlay.clone();
+        export_doc.timelapse.enabled = false;
+        // Ensure active frame slot in export_doc.animation.frames is synced once!
+        if let Some(fr) = export_doc.animation.frames.get_mut(export_doc.animation.current_frame) {
+            if fr.layers.is_empty() {
+                fr.layers = export_doc.layers.clone();
+            }
+        }
+
+        let export_vp = self.video_project.clone_for_export();
+        let mut export_scene3d = self.scene_3d.clone();
+        export_scene3d.reset_view_to_actual_camera(0.0);
+
+        let aa_3d = dlg.aa_3d;
+        let jpeg_quality = dlg.quality.clamp(50, 98);
+        let req_format = dlg.format;
+        let include_audio = dlg.include_audio && !audio_mix.is_empty();
+
+        let format_label = match req_format {
+            #[cfg(windows)]
+            VideoExportFormat::Mp4 => "MP4 H.264 (HW NV12)".to_string(),
+            #[cfg(not(windows))]
+            VideoExportFormat::Mp4 => "AVI MJPEG".to_string(),
+            VideoExportFormat::Avi => "AVI MJPEG".to_string(),
+            VideoExportFormat::Gif => "Animated GIF".to_string(),
+        };
+
+        let frames_done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(PathBuf, usize, f64), String>>();
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<(usize, Surface)>(4);
+
+        let frames_done_enc = frames_done.clone();
+        let cancel_enc = cancel.clone();
+        let cancel_rnd = cancel.clone();
+        let path_enc = path.clone();
+        let start_inst = std::time::Instant::now();
+
+        // STAGE 2: Dedicated Background ENCODE Thread (overlaps HW H.264 / JPEG / GIF encoding with rendering!)
+        let _enc_spawn = std::thread::Builder::new()
+            .name("tcs-vid-encode".into())
+            .spawn(move || {
+                enum EncBackend {
+                    #[cfg(windows)]
+                    Mp4(crate::video::win_mf::NativeMp4StreamWriter, Vec<(f32, f32)>),
+                    Avi {
+                        path: PathBuf,
+                        jpegs: Vec<Vec<u8>>,
+                        quality: u8,
+                    },
+                    Gif(video_io::StreamingGifWriter),
+                }
+
+                let mut actual_path = path_enc.clone();
+                let mut backend: Result<EncBackend, String> = match req_format {
+                    VideoExportFormat::Mp4 => {
+                        #[cfg(windows)]
+                        {
+                            match crate::video::win_mf::NativeMp4StreamWriter::new(
+                                &path_enc,
+                                out_w,
+                                out_h,
+                                fps,
+                                bitrate_bps,
+                                include_audio,
+                                44100,
+                            ) {
+                                Ok(wtr) => {
+                                    let sr = wtr.audio_sample_rate();
+                                    let resampled = if include_audio && sr != 44100 {
+                                        crate::audio::resample_speed(&audio_mix, 44100.0 / sr as f32)
+                                    } else {
+                                        audio_mix.clone()
+                                    };
+                                    Ok(EncBackend::Mp4(wtr, resampled))
+                                }
+                                Err(_) => {
+                                    actual_path = path_enc.with_extension("avi");
+                                    Ok(EncBackend::Avi {
+                                        path: actual_path.clone(),
+                                        jpegs: Vec::with_capacity(total_frames),
+                                        quality: jpeg_quality,
+                                    })
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            actual_path = path_enc.with_extension("avi");
+                            Ok(EncBackend::Avi {
+                                path: actual_path.clone(),
+                                jpegs: Vec::with_capacity(total_frames),
+                                quality: jpeg_quality,
+                            })
+                        }
+                    }
+                    VideoExportFormat::Avi => Ok(EncBackend::Avi {
+                        path: actual_path.clone(),
+                        jpegs: Vec::with_capacity(total_frames),
+                        quality: jpeg_quality,
+                    }),
+                    VideoExportFormat::Gif => {
+                        video_io::StreamingGifWriter::new(&actual_path, fps).map(EncBackend::Gif)
+                    }
+                };
+
+                let mut enc_err: Option<String> = None;
+                if let Ok(ref mut b) = backend {
+                    for (fi, surf) in frame_rx {
+                        if cancel_enc.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let step_res = match b {
+                            #[cfg(windows)]
+                            EncBackend::Mp4(wtr, aud_buf) => {
+                                let r = wtr.write_video_frame(&surf, fi);
+                                // Interleave matching stereo audio samples right alongside every 4th video frame!
+                                if r.is_ok() && !aud_buf.is_empty() && (fi % 4 == 3 || fi + 1 == total_frames) {
+                                    let target_samp = (((fi + 1) as f64 / fps as f64) * wtr.audio_sample_rate() as f64).round() as usize;
+                                    wtr.write_audio_up_to(aud_buf, target_samp);
+                                }
+                                r
+                            }
+                            EncBackend::Avi { jpegs, quality, .. } => {
+                                let sized = if surf.width != out_w || surf.height != out_h {
+                                    surf.resize(out_w, out_h, crate::engine::ResampleMethod::Bilinear)
+                                } else {
+                                    surf
+                                };
+                                jpegs.push(video_io::encode_surface_jpeg(&sized, *quality));
+                                Ok(())
+                            }
+                            EncBackend::Gif(gw) => {
+                                let sized = if surf.width != out_w || surf.height != out_h {
+                                    surf.resize(out_w, out_h, crate::engine::ResampleMethod::Bilinear)
+                                } else {
+                                    surf
+                                };
+                                gw.write_frame(sized)
+                            }
+                        };
+                        if let Err(e) = step_res {
+                            enc_err = Some(e);
+                            cancel_enc.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        frames_done_enc.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Err(e) = backend {
+                    cancel_enc.store(true, Ordering::Relaxed);
+                    let _ = done_tx.send(Err(e));
+                    return;
+                }
+
+                if cancel_enc.load(Ordering::Relaxed) {
+                    if let Ok(b) = backend {
+                        match b {
+                            #[cfg(windows)]
+                            EncBackend::Mp4(wtr, _) => wtr.abort(),
+                            EncBackend::Avi { path, .. } => {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            EncBackend::Gif(gw) => gw.abort(),
+                        }
+                    }
+                    if let Some(e) = enc_err {
+                        let _ = done_tx.send(Err(e));
+                    }
+                    return;
+                }
+
+                let fin_res = match backend.unwrap() {
+                    #[cfg(windows)]
+                    EncBackend::Mp4(wtr, aud_buf) => {
+                        let sr = wtr.audio_sample_rate();
+                        wtr.finish(&aud_buf, sr).map(|bytes| (actual_path, bytes))
+                    }
+                    EncBackend::Avi { path, jpegs, .. } => {
+                        video_io::export_mjpeg_avi_from_jpegs(
+                            &path, out_w, out_h, &jpegs, fps, &audio_mix, 44100,
+                        )
+                        .map(|bytes| (path, bytes))
+                    }
+                    EncBackend::Gif(gw) => gw.finish().map(|bytes| (actual_path, bytes)),
+                };
+                let elapsed = start_inst.elapsed().as_secs_f64();
+                let _ = done_tx.send(fin_res.map(|(p, bytes)| (p, bytes, elapsed)));
+            });
+
+        // STAGE 1: Dedicated Background RENDER Thread (runs at 100% CPU, zero VSync/UI stalls!)
+        let _rnd_spawn = std::thread::Builder::new()
+            .name("tcs-vid-render".into())
+            .spawn(move || {
+                // Render directly at target resolution when downscaling (e.g. 720p export of 1080p/4K canvas -> 2.25-9× faster!)
+                let render_w = out_w.min(doc_w).max(16);
+                let render_h = out_h.min(doc_h).max(16);
+                let has_3d_layers = export_doc.layers.iter().any(|l| l.is_scene3d());
+                let has_visible_3d = export_doc.layers.iter().any(|l| l.is_scene3d() && l.visible);
+                let scene3d_owns_unified = has_visible_3d && export_scene3d.show_2d_screen_in_3d;
+                let has_any_anim_frame_clip = export_vp.clips.iter().any(|c| {
+                    matches!(c.source, VideoClipSource::AnimFrame { doc_id: did, .. } if did == doc_id)
+                });
+
+                // Precompute 3D clip start map ONCE!
+                let mut obj_clip_starts: HashMap<u64, f64> = HashMap::new();
+                for c in &export_vp.clips {
+                    if let Some(oid) = c.is_3d_object_ref() {
+                        obj_clip_starts.insert(oid, c.start_secs);
+                    }
+                }
+
+                // Pre-cache static 2D flattened surfaces per animation frame ONCE (never re-flattened 300×!)
+                let mut cached_anim_flats: HashMap<usize, Surface> = HashMap::new();
+                let flatten_2d_layers = |layers: &[Layer], overlay: Option<&crate::engine::FloatingOverlay>| -> Option<Surface> {
+                    let non_3d: Vec<Layer> = layers
+                        .iter()
+                        .filter(|l| !l.is_scene3d() && !l.is_video() && !l.name.starts_with("Draw #") && l.visible)
+                        .cloned()
+                        .collect();
+                    if non_3d.is_empty() {
+                        return None;
+                    }
+                    let mut out = Surface::new(doc_w, doc_h);
+                    crate::engine::Compositor::composite_region(
+                        &non_3d,
+                        &mut out,
+                        crate::engine::IntRect::new(0, 0, doc_w as i32, doc_h as i32),
+                        overlay,
+                    );
+                    Some(out)
+                };
+
+                let static_base_2d: Option<Surface> = if !has_any_anim_frame_clip && export_scene3d.show_2d_screen_in_3d {
+                    flatten_2d_layers(&export_doc.layers, export_doc.overlay.as_ref())
+                } else {
+                    None
+                };
+
+                let mirror_back = matches!(
+                    export_scene3d.screen_back_texture,
+                    crate::studio3d::ScreenBackTexture::MirrorFront
+                );
+                let mut docs_slice = [export_doc];
+
+                for fi in 0..total_frames {
+                    if cancel_rnd.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let t = fi as f64 / fps as f64;
+
+                    // Sync active animation frame directly without thumbnail generation or onion-skinning!
+                    if docs_slice[0].animation.frames.len() > 1 {
+                        let anim_clip_target = export_vp.clips.iter().find_map(|c| {
+                            if let Some((did, fidx)) = c.is_anim_frame() {
+                                if did == doc_id && t >= c.start_secs - 1e-4 && t < c.end_secs() + 1e-4 {
+                                    return Some(fidx);
+                                }
+                            }
+                            None
+                        });
+                        let target_f = anim_clip_target.unwrap_or_else(|| {
+                            let afps = docs_slice[0].animation.fps.max(1.0) as f64;
+                            ((t * afps).floor() as usize) % docs_slice[0].animation.frames.len()
+                        });
+                        if target_f != docs_slice[0].animation.current_frame {
+                            if let Some(fr) = docs_slice[0].animation.frames.get(target_f) {
+                                docs_slice[0].layers = fr.layers.clone();
+                                docs_slice[0].animation.current_frame = target_f;
+                            }
+                        }
+                    }
+
+                    // Evaluate 3D object & camera keyframes at exact time `t`
+                    export_scene3d.apply_timeline_time_with_clips(t, &obj_clip_starts, true);
+
+                    // Render active visual timeline clips (using cached AnimFrame surfaces!)
+                    let mut clip_surfaces: HashMap<u64, Surface> = HashMap::new();
+                    {
+                        let rctx = VideoRenderContext {
+                            documents: &docs_slice,
+                            render_3d_frame: None,
+                            exact_streaming: true,
+                        };
+                        for clip in &export_vp.clips {
+                            if clip.is_audio_only() || clip.is_3d_object_ref().is_some() {
+                                continue;
+                            }
+                            if let Some((did, fidx)) = clip.is_anim_frame() {
+                                if did != doc_id {
+                                    continue;
+                                }
+                                let track_vis = export_vp.tracks.get(clip.track_idx).map(|tr| tr.visible).unwrap_or(false);
+                                if track_vis && t >= clip.start_secs - 1e-4 && t < clip.end_secs() + 1e-4 {
+                                    // Fast cached AnimFrame lookup when clip has identity transform/effects!
+                                    let is_plain = !clip.chroma_key.enabled
+                                        && clip.adjustments.is_identity()
+                                        && clip.filter == crate::video::VideoFilterKind::None
+                                        && clip.effect == crate::video::VideoEffectKind::None
+                                        && clip.anim_in == crate::video::ClipAnimKind::None
+                                        && clip.anim_out == crate::video::ClipAnimKind::None
+                                        && clip.mask_shape == crate::video::ClipMaskShape::None
+                                        && clip.keyframes.is_empty()
+                                        && clip.pos_x.abs() < 1e-4
+                                        && clip.pos_y.abs() < 1e-4
+                                        && (clip.scale - 1.0).abs() < 1e-4
+                                        && clip.rotation_deg.abs() < 1e-4
+                                        && clip.opacity >= 0.995
+                                        && !clip.flip_h
+                                        && !clip.flip_v;
+                                    if is_plain {
+                                        let flat = cached_anim_flats.entry(fidx).or_insert_with(|| {
+                                            let layers_ref = if fidx == docs_slice[0].animation.current_frame {
+                                                &docs_slice[0].layers
+                                            } else if let Some(fr) = docs_slice[0].animation.frames.get(fidx) {
+                                                &fr.layers
+                                            } else {
+                                                &docs_slice[0].layers
+                                            };
+                                            flatten_2d_layers(layers_ref, None)
+                                                .unwrap_or_else(|| Surface::new(doc_w, doc_h))
+                                        });
+                                        clip_surfaces.insert(clip.id, flat.clone());
+                                        continue;
+                                    }
+                                }
+                            }
+                            let track_vis = export_vp.tracks.get(clip.track_idx).map(|tr| tr.visible).unwrap_or(false);
+                            if track_vis && t >= clip.start_secs - 1e-4 && t < clip.end_secs() + 1e-4 {
+                                let s = render_single_clip_surface(clip, t, render_w, render_h, &rctx);
+                                clip_surfaces.insert(clip.id, s);
+                            }
+                        }
+                    }
+
+                    // FAST PATH: When `scene3d_owns_unified` is true and 3D scene covers the whole frame (opaque),
+                    // the 3D render IS the final frame — ZERO redundant 2D layer compositing or clones!
+                    let final_frame = if has_3d_layers && scene3d_owns_unified && (export_scene3d.camera.is_front_default() == false || has_any_anim_frame_clip || static_base_2d.is_some()) {
+                        let rctx = VideoRenderContext {
+                            documents: &docs_slice,
+                            render_3d_frame: None,
+                            exact_streaming: true,
+                        };
+                        let mut ext_video: HashMap<u64, Surface> = HashMap::new();
+                        let mut ext_2d: HashMap<u64, Surface> = HashMap::new();
+                        let mut back_screen_surf: Option<Surface> = None;
+                        let mut back_screen_color = export_scene3d.screen_back_color;
+
+                        for obj in &export_scene3d.objects {
+                            match obj.material.texture_source {
+                                TextureSource3D::LiveVideoClip(cid) => {
+                                    if !ext_video.contains_key(&cid) {
+                                        if let Some(clip) = export_vp.clips.iter().find(|c| c.id == cid) {
+                                            if let Some(tex) = sample_clip_texture_at(clip, t, 512, 512, &rctx) {
+                                                ext_video.insert(cid, tex);
+                                            }
+                                        }
+                                    }
+                                }
+                                TextureSource3D::Live2DLayer(lid) => {
+                                    if !ext_2d.contains_key(&lid) {
+                                        if let Some(l) = docs_slice[0].layers.iter().find(|l| l.id == lid) {
+                                            ext_2d.insert(lid, l.surface.clone());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        match &export_scene3d.screen_back_texture {
+                            crate::studio3d::ScreenBackTexture::SolidColor(col) => back_screen_color = *col,
+                            crate::studio3d::ScreenBackTexture::MirrorFront => {}
+                            crate::studio3d::ScreenBackTexture::CustomImage(s) => back_screen_surf = Some(s.clone()),
+                            crate::studio3d::ScreenBackTexture::LiveVideoClip(cid) => {
+                                if let Some(clip) = export_vp.clips.iter().find(|c| c.id == *cid) {
+                                    back_screen_surf = sample_clip_texture_at(clip, t, 512, 512, &rctx);
+                                }
+                            }
+                            crate::studio3d::ScreenBackTexture::Live2DLayer(lid) => {
+                                back_screen_surf = docs_slice[0].layers.iter().find(|l| l.id == *lid).map(|l| l.surface.clone());
+                            }
+                        }
+
+                        let mut active_obj_base_z: HashMap<u64, f32> = HashMap::new();
+                        for obj in &export_scene3d.objects {
+                            if let Some(bz) = export_vp.eval_3d_object_visibility_and_base_z(obj.id, t) {
+                                active_obj_base_z.insert(obj.id, bz);
+                            }
+                        }
+                        let mut ext_tex = ExternalTextures3D::default();
+                        ext_tex.video_frames = ext_video;
+                        for (k, v) in &ext_2d {
+                            ext_tex.layer_surfaces.insert(*k, v);
+                        }
+                        ext_tex.active_obj_base_z = Some(active_obj_base_z);
+                        ext_tex.opaque_studio_bg = !export_scene3d.camera.is_front_default() || has_any_anim_frame_clip;
+                        ext_tex.interactive_fast = false;
+                        ext_tex.quality_aa = aa_3d;
+
+                        let base_z = if clip_surfaces.is_empty() { 0.0 } else { -0.45 };
+                        if let Some(ref base_s) = static_base_2d {
+                            ext_tex.screen_planes.push(crate::studio3d::ScreenPlane3D {
+                                clip_id: None,
+                                front: base_s,
+                                back: back_screen_surf.as_ref(),
+                                mirror_back,
+                                back_color: back_screen_color,
+                                pos_3d: crate::studio3d::Vec3::new(0.0, 0.0, base_z),
+                                rot_3d_deg: crate::studio3d::Vec3::ZERO,
+                                scale_3d: crate::studio3d::Vec3::ONE,
+                                perspective_3d: false,
+                                opacity: 1.0,
+                            });
+                        }
+                        for clip in &export_vp.clips {
+                            if let Some(csurf) = clip_surfaces.get(&clip.id) {
+                                let local_t = (t - clip.start_secs).max(0.0);
+                                let (p3, r3, s3) = clip.eval_transform_3d(local_t);
+                                let z_w = export_vp.track_base_z(clip.track_idx) + clip.z_offset + p3[2];
+                                ext_tex.screen_planes.push(crate::studio3d::ScreenPlane3D {
+                                    clip_id: Some(clip.id),
+                                    front: csurf,
+                                    back: back_screen_surf.as_ref(),
+                                    mirror_back,
+                                    back_color: back_screen_color,
+                                    pos_3d: crate::studio3d::Vec3::new(p3[0], p3[1], z_w),
+                                    rot_3d_deg: crate::studio3d::Vec3::new(r3[0], r3[1], r3[2]),
+                                    scale_3d: crate::studio3d::Vec3::new(s3[0], s3[1], s3[2]),
+                                    perspective_3d: clip.perspective_3d,
+                                    opacity: 1.0,
+                                });
+                            }
+                        }
+
+                        render_scene_3d(&export_scene3d, render_w, render_h, false, &ext_tex)
+                    } else {
+                        // Pure 2D / Video / Drawing composition path
+                        for clip in &export_vp.clips {
+                            if clip.is_drawing_overlay() || matches!(clip.source, VideoClipSource::Image(_)) {
+                                let track_vis = export_vp.tracks.get(clip.track_idx).map(|tr| tr.visible).unwrap_or(false);
+                                let active = track_vis && t >= clip.start_secs - 1e-4 && t < clip.end_secs() + 1e-4;
+                                let lname = format!("Draw #{}", clip.id);
+                                if let Some(l) = docs_slice[0].layers.iter_mut().find(|l| l.name == lname) {
+                                    l.visible = active;
+                                }
+                            }
+                        }
+                        for layer in &mut docs_slice[0].layers {
+                            if let LayerKind::Video { clip_id } = layer.kind {
+                                layer.surface = clip_surfaces
+                                    .remove(&clip_id)
+                                    .unwrap_or_else(|| Surface::new(doc_w, doc_h));
+                            }
+                        }
+                        let mut out = Surface::new(doc_w, doc_h);
+                        crate::engine::Compositor::composite_region(
+                            &docs_slice[0].layers,
+                            &mut out,
+                            crate::engine::IntRect::new(0, 0, doc_w as i32, doc_h as i32),
+                            docs_slice[0].overlay.as_ref(),
+                        );
+                        out
+                    };
+
+                    if frame_tx.send((fi, final_frame)).is_err() {
+                        break;
+                    }
+                }
+                // Dropping `frame_tx` signals Encode Thread to finalize cleanly!
+            });
+
         self.video_export_job = Some(VideoExportJob {
-            path: actual_path,
+            path,
             format_label,
             out_w,
             out_h,
@@ -3851,49 +4341,29 @@ impl PaintItApp {
             dur_secs,
             total_frames,
             next_frame: 0,
-            aa_3d: dlg.aa_3d,
-            include_audio: dlg.include_audio,
-            start_instant: std::time::Instant::now(),
-            sink,
-            saved_ph,
-            saved_3d_ov,
-            saved_flat,
-            saved_playing,
-            saved_cam,
-            saved_cam_ov,
+            aa_3d,
+            include_audio,
+            start_instant: start_inst,
+            handle: Some(BackgroundExportHandle {
+                frames_done,
+                cancel,
+                done_rx,
+            }),
             finished: None,
         });
     }
 
-    fn restore_after_video_export(&mut self, job: &VideoExportJob) {
-        self.exporting_exact_video = false;
-        self.export_3d_aa_override = None;
-        self.show_3d_overlay = job.saved_3d_ov;
-        self.flat_edit_2d = job.saved_flat;
-        self.video_project.playing = job.saved_playing;
-        self.video_project.playhead_secs = job.saved_ph;
-        self.scene_3d.camera = job.saved_cam.clone();
-        self.scene_3d.camera_view_overridden = job.saved_cam_ov;
-        self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
-        self.sync_unified_dynamic_layers();
-    }
-
-    /// Cancel an active export immediately, clean up the partial file, and restore editor state!
+    /// Cancel an active background export immediately, clean up partial output, and notify the user!
     pub fn cancel_video_export_job(&mut self) {
         if let Some(mut job) = self.video_export_job.take() {
-            if let Some(sink) = job.sink.take() {
-                match sink {
-                    #[cfg(windows)]
-                    ActiveExportSink::Mp4Stream(wtr) => wtr.abort(),
-                    ActiveExportSink::BufferedFrames { .. } => {}
-                }
+            if let Some(h) = job.handle.take() {
+                h.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            self.restore_after_video_export(&job);
             self.set_toast("Video export cancelled".into());
         }
     }
 
-    /// Step the active Video Export Job by a ~35ms UI-friendly slice so the loading bar stays 100% smooth!
+    /// Poll atomic progress of the active background Video Export Job (~0% UI CPU, silky 60fps progress bar!).
     fn step_video_export_job(&mut self, ctx: &Context) {
         let active = self
             .video_export_job
@@ -3903,115 +4373,48 @@ impl PaintItApp {
         if !active {
             return;
         }
-        let mut job = self.video_export_job.take().unwrap();
-        let slice_start = std::time::Instant::now();
-
-        while job.next_frame < job.total_frames {
-            let fi = job.next_frame;
-            let t = fi as f64 / job.fps as f64;
-            self.video_project.playhead_secs = t;
-            self.sync_active_anim_frame_from_playhead(t);
-            self.last_unified_sync_key = (u64::MAX, u64::MAX, u64::MAX, false, false);
-            self.sync_unified_dynamic_layers();
-
-            let frame_surf = self.documents.get_mut(self.active_doc_idx).map(|doc| {
-                doc.update_composite();
-                doc.composite.clone()
-            });
-
-            if let Some(surf) = frame_surf {
-                let write_res = match job.sink.as_mut() {
-                    #[cfg(windows)]
-                    Some(ActiveExportSink::Mp4Stream(wtr)) => wtr.write_video_frame(&surf, fi),
-                    Some(ActiveExportSink::BufferedFrames { frames, .. }) => {
-                        let out_surf = if surf.width != job.out_w || surf.height != job.out_h {
-                            surf.resize(job.out_w, job.out_h, crate::engine::ResampleMethod::Bilinear)
-                        } else {
-                            surf
-                        };
-                        frames.push(out_surf);
-                        Ok(())
+        let mut toast_msg: Option<String> = None;
+        if let Some(job) = self.video_export_job.as_mut() {
+            if let Some(ref h) = job.handle {
+                job.next_frame = h
+                    .frames_done
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(job.total_frames);
+                match h.done_rx.try_recv() {
+                    Ok(Ok((p, bytes, elapsed))) => {
+                        toast_msg = Some(format!(
+                            "Exported {} ({:.2} MB in {:.1}s)!",
+                            p.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
+                            bytes as f64 / (1024.0 * 1024.0),
+                            elapsed
+                        ));
+                        job.next_frame = job.total_frames;
+                        job.path = p.clone();
+                        job.finished = Some(Ok((p, bytes, elapsed)));
+                        job.handle = None;
+                        ctx.request_repaint();
                     }
-                    None => Err("Export sink missing".into()),
-                };
-                if let Err(e) = write_res {
-                    if let Some(sink) = job.sink.take() {
-                        #[cfg(windows)]
-                        if let ActiveExportSink::Mp4Stream(wtr) = sink {
-                            wtr.abort();
-                        }
+                    Ok(Err(e)) => {
+                        toast_msg = Some(format!("Video export failed: {e}"));
+                        job.finished = Some(Err(e));
+                        job.handle = None;
+                        ctx.request_repaint();
                     }
-                    self.restore_after_video_export(&job);
-                    job.finished = Some(Err(e));
-                    self.video_export_job = Some(job);
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-            job.next_frame += 1;
-
-            // Yield back to egui every ~35ms so the loading bar & Cancel button stay buttery smooth!
-            if slice_start.elapsed().as_millis() >= 35 {
-                break;
-            }
-        }
-
-        // Finalize once all frames are rendered & written!
-        if job.next_frame >= job.total_frames {
-            let mix = if job.include_audio {
-                self.video_project.mixdown_audio(0.0, job.dur_secs, 44100)
-            } else {
-                Vec::new()
-            };
-            let sink = job.sink.take();
-            let fin_res = match sink {
-                #[cfg(windows)]
-                Some(ActiveExportSink::Mp4Stream(wtr)) => {
-                    wtr.finish(&mix, 44100).map(|b| (job.path.clone(), b))
-                }
-                Some(ActiveExportSink::BufferedFrames {
-                    format,
-                    frames,
-                    jpeg_quality,
-                }) => match format {
-                    crate::ui::dialogs::VideoExportFormat::Gif => {
-                        video_io::export_video_gif(&job.path, &frames, job.fps)
-                            .map(|b| (job.path.clone(), b))
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        // Gentle 20 Hz UI progress bar poll — zero wasted CPU/GPU!
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
-                    _ => video_io::export_mjpeg_avi(
-                        &job.path,
-                        &frames,
-                        job.fps,
-                        &mix,
-                        44100,
-                        jpeg_quality,
-                    )
-                    .map(|b| (job.path.clone(), b)),
-                },
-                None => Err("Export sink was empty".into()),
-            };
-
-            let elapsed = job.start_instant.elapsed().as_secs_f64();
-            self.restore_after_video_export(&job);
-            match fin_res {
-                Ok((p, bytes)) => {
-                    self.set_toast(format!(
-                        "Exported {} ({:.2} MB in {:.1}s)!",
-                        p.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
-                        bytes as f64 / (1024.0 * 1024.0),
-                        elapsed
-                    ));
-                    job.finished = Some(Ok((p, bytes, elapsed)));
-                }
-                Err(e) => {
-                    self.set_toast(format!("Video export failed: {e}"));
-                    job.finished = Some(Err(e));
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        job.finished = Some(Err("Export worker exited unexpectedly".into()));
+                        job.handle = None;
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
-
-        self.video_export_job = Some(job);
-        ctx.request_repaint();
+        if let Some(msg) = toast_msg {
+            self.set_toast(msg);
+        }
     }
 
     /// Extrude the currently selected shape from SVG Logo Studio into a live 3D mesh!
@@ -4523,6 +4926,11 @@ impl eframe::App for PaintItApp {
                 &mut audio_sigs,
             );
             self.show_audio_popout = open_audio;
+        }
+
+        // Auto-release WASAPI stream & mixdown buffer once natural EOF is reached (prevents lingering audio thread & RAM!)
+        if !self.audio_engine.is_playing() && self.audio_engine.has_active_stream() {
+            self.audio_engine.stop();
         }
 
         // Poll background streaming audio & refresh smoothly ONLY while a scrubbed frame is landing (0% idle CPU!)

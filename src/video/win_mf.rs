@@ -14,16 +14,17 @@ use windows::Win32::Media::MediaFoundation::{
     IMFSourceReader, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_H264,
-    MFVideoFormat_RGB32, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MF_API_VERSION,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFMediaType_Audio, MFMediaType_Video,
+    MFSTARTUP_NOSOCKET, MF_API_VERSION, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_LOW_LATENCY, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -39,8 +40,12 @@ impl MfGuard {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let com_inited = hr.is_ok();
-            MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET)
-                .map_err(|e| format!("Windows Media Foundation startup failed: {e}"))?;
+            if let Err(e) = MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) {
+                if com_inited {
+                    CoUninitialize();
+                }
+                return Err(format!("Windows Media Foundation startup failed: {e}"));
+            }
             Ok(Self {
                 com_inited,
                 mf_started: true,
@@ -175,9 +180,8 @@ pub fn probe_and_poster_native(
                 }
             }
             if let Some(smp) = sample {
-                if let Some(surf) = extract_rgb32_frame(&smp, w, h, stride) {
-                    let cropped = crop_visible_aperture(surf, vis_w, vis_h);
-                    poster = Some(downscale_if_large(cropped, max_dim));
+                if let Some(surf) = extract_rgb32_cropped_scaled(&smp, w, h, vis_w, vis_h, stride, max_dim) {
+                    poster = Some(surf);
                     break;
                 }
             }
@@ -203,52 +207,68 @@ pub fn decode_audio_standalone(path: &Path, max_secs: f64) -> Result<(Vec<(f32, 
     }
 }
 
-/// Persistent worker loop keeping ONE `IMFSourceReader` open for blazing-fast 1-3ms sequential
-/// playback and non-blocking scrub seeks (automatically coalesces queued scrub jumps!).
-pub fn run_streaming_reader_loop<F>(
+/// Persistent worker loop keeping ONE `IMFSourceReader` open during active playback/scrubbing,
+/// and automatically releasing its COM/file/DXVA handle after 12s of inactivity (lazy-reopening
+/// seamlessly if Undo/scrub touches the clip again!).
+pub fn run_streaming_reader_loop<F, I>(
     path: &Path,
     fps: f32,
     max_dim: u32,
     req_rx: std::sync::mpsc::Receiver<(i64, Option<std::sync::mpsc::SyncSender<std::sync::Arc<Surface>>>)>,
     mut on_frame: F,
+    mut on_idle: I,
 ) where
     F: FnMut(i64, Option<Surface>) -> Option<std::sync::Arc<Surface>>,
+    I: FnMut(),
 {
     let Ok(_guard) = MfGuard::new() else {
         return;
     };
     let url = HSTRING::from(path.as_os_str());
+    let frame_hns: i64 = (10_000_000.0 / fps.max(1.0) as f64).round() as i64;
+
     unsafe {
-        let mut attrs: Option<IMFAttributes> = None;
-        if MFCreateAttributes(&mut attrs, 2).is_err() {
-            return;
-        }
-        let Some(attrs) = attrs else { return };
-        let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
-        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        let open_reader = || -> Option<(IMFSourceReader, u32, u32, u32, u32, i32)> {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 2).ok()?;
+            let attrs = attrs?;
+            let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
 
-        let Ok(reader) = MFCreateSourceReaderFromURL(&url, &attrs) else {
-            return;
+            let reader = MFCreateSourceReaderFromURL(&url, &attrs).ok()?;
+            let vid_type = MFCreateMediaType().ok()?;
+            let _ = vid_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = vid_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            reader
+                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &vid_type)
+                .ok()?;
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true);
+            let (w, h, vis_w, vis_h, stride, _) = read_video_type_info(&reader).ok()?;
+            Some((reader, w, h, vis_w, vis_h, stride))
         };
-        let Ok(vid_type) = MFCreateMediaType() else { return };
-        let _ = vid_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-        let _ = vid_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
-        if reader
-            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &vid_type)
-            .is_err()
-        {
-            return;
-        }
-        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
-        let _ = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true);
 
-        let Ok((mut w, mut h, mut vis_w, mut vis_h, mut stride, _)) = read_video_type_info(&reader) else {
-            return;
-        };
-        let mut last_decoded_idx: i64 = -100;
-        let frame_hns: i64 = (10_000_000.0 / fps.max(1.0) as f64).round() as i64;
+        let mut active: Option<(IMFSourceReader, u32, u32, u32, u32, i32, i64)> = None;
 
-        while let Ok(mut first) = req_rx.recv() {
+        loop {
+            // Release IMFSourceReader + file lock + DXVA surfaces after 12s idle (zero leak in undo stack!)
+            let mut first = if active.is_some() {
+                match req_rx.recv_timeout(std::time::Duration::from_secs(12)) {
+                    Ok(msg) => msg,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        active = None;
+                        on_idle();
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match req_rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                }
+            };
+
             // Coalesce bursty non-blocking scrub requests so we ALWAYS jump straight to the newest frame!
             while first.1.is_none() {
                 match req_rx.try_recv() {
@@ -257,11 +277,25 @@ pub fn run_streaming_reader_loop<F>(
                 }
             }
             let (target_idx, reply_tx) = first;
-            let target_hns = (target_idx.max(0)) * frame_hns;
+
+            if active.is_none() {
+                if let Some((r, w, h, vw, vh, st)) = open_reader() {
+                    active = Some((r, w, h, vw, vh, st, -100));
+                } else {
+                    let _ = on_frame(target_idx, None);
+                    continue;
+                }
+            }
+            let Some((ref reader, ref mut w, ref mut h, ref mut vis_w, ref mut vis_h, ref mut stride, ref mut last_decoded_idx)) = active else {
+                continue;
+            };
+
+            let target_hns = target_idx.max(0) * frame_hns;
 
             // Only seek if we aren't already within 1..=4 sequential frames ahead!
-            let delta_f = target_idx - last_decoded_idx;
-            if !(1..=4).contains(&delta_f) {
+            let delta_f = target_idx - *last_decoded_idx;
+            let at_start_fresh = *last_decoded_idx == -100 && target_idx <= 4;
+            if !at_start_fresh && !(1..=4).contains(&delta_f) {
                 let pv = PROPVARIANT::from(target_hns);
                 let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
             }
@@ -286,24 +320,25 @@ pub fn run_streaming_reader_loop<F>(
                     break;
                 }
                 if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                    if let Ok(info) = read_video_type_info(&reader) {
-                        w = info.0;
-                        h = info.1;
-                        vis_w = info.2;
-                        vis_h = info.3;
-                        stride = info.4;
+                    if let Ok(info) = read_video_type_info(reader) {
+                        *w = info.0;
+                        *h = info.1;
+                        *vis_w = info.2;
+                        *vis_h = info.3;
+                        *stride = info.4;
                     }
                 }
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                     break;
                 }
                 if let Some(smp) = sample {
-                    let reached = ts + frame_hns / 2 >= target_hns || (1..=1).contains(&delta_f);
+                    let reached = ts + frame_hns / 2 >= target_hns || delta_f == 1;
                     if reached {
-                        if let Some(surf) = extract_rgb32_frame(&smp, w, h, stride) {
-                            let cropped = crop_visible_aperture(surf, vis_w, vis_h);
-                            decoded = Some(downscale_if_large(cropped, max_dim));
-                            last_decoded_idx = target_idx;
+                        if let Some(surf) = extract_rgb32_cropped_scaled(
+                            &smp, *w, *h, *vis_w, *vis_h, *stride, max_dim,
+                        ) {
+                            decoded = Some(surf);
+                            *last_decoded_idx = target_idx;
                             break;
                         }
                     }
@@ -317,6 +352,107 @@ pub fn run_streaming_reader_loop<F>(
             }
         }
     }
+}
+
+/// Fused single-pass parallel BGRA -> RGBA + visible-aperture crop + downscale!
+/// Eliminates 2 redundant 8–33 MB full-res intermediate `Surface` allocations per decoded frame.
+unsafe fn extract_rgb32_cropped_scaled(
+    sample: &IMFSample,
+    width: u32,
+    height: u32,
+    vis_w: u32,
+    vis_h: u32,
+    default_stride: i32,
+    max_dim: u32,
+) -> Option<Surface> {
+    let buf: IMFMediaBuffer = sample.ConvertToContiguousBuffer().ok()?;
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let cw = (vis_w.min(width).max(1)) as usize;
+    let ch = (vis_h.min(height).max(1)) as usize;
+    let (ow, oh) = if cw as u32 <= max_dim && ch as u32 <= max_dim {
+        (cw, ch)
+    } else {
+        let scale = (max_dim as f32 / cw.max(ch) as f32).min(1.0);
+        let nw = (((cw as f32 * scale).round() as u32).max(2) & !1) as usize;
+        let nh = (((ch as f32 * scale).round() as u32).max(2) & !1) as usize;
+        (nw, nh)
+    };
+
+    let convert = |scan0: *const u8, pitch: i32| -> Surface {
+        let mut out = Surface::new(ow as u32, oh as u32);
+        let scan_addr = scan0 as usize;
+        let same_size = ow == cw && oh == ch;
+        out.data
+            .par_chunks_exact_mut(ow * 4)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let sy = if same_size { y } else { ((y * ch) / oh).min(ch - 1) };
+                let src_row_ptr = if pitch >= 0 {
+                    (scan_addr as *const u8).add(sy * pitch as usize)
+                } else {
+                    (scan_addr as *const u8).sub(sy * (-pitch) as usize)
+                };
+                let src_slice = std::slice::from_raw_parts(src_row_ptr, cw * 4);
+                if same_size {
+                    for x in 0..ow {
+                        let i = x * 4;
+                        dst_row[i] = src_slice[i + 2];
+                        dst_row[i + 1] = src_slice[i + 1];
+                        dst_row[i + 2] = src_slice[i];
+                        dst_row[i + 3] = 255;
+                    }
+                } else {
+                    for x in 0..ow {
+                        let sx = ((x * cw) / ow).min(cw - 1);
+                        let si = sx * 4;
+                        let di = x * 4;
+                        dst_row[di] = src_slice[si + 2];
+                        dst_row[di + 1] = src_slice[si + 1];
+                        dst_row[di + 2] = src_slice[si];
+                        dst_row[di + 3] = 255;
+                    }
+                }
+            });
+        out
+    };
+
+    if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+        let mut scan0: *mut u8 = std::ptr::null_mut();
+        let mut pitch: i32 = 0;
+        if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() && !scan0.is_null() {
+            let surf = convert(scan0, pitch);
+            let _ = buf2d.Unlock2D();
+            return Some(surf);
+        }
+    }
+
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut max_len: u32 = 0;
+    let mut cur_len: u32 = 0;
+    buf.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len)).ok()?;
+    let pitch = if default_stride != 0 {
+        default_stride
+    } else {
+        (w * 4) as i32
+    };
+    let abs_pitch = pitch.unsigned_abs() as usize;
+    let needed = (h - 1).saturating_mul(abs_pitch).saturating_add(w * 4);
+    if ptr.is_null() || abs_pitch < w * 4 || (cur_len as usize) < needed {
+        let _ = buf.Unlock();
+        return None;
+    }
+    let base = if pitch < 0 {
+        ptr.add((h - 1) * abs_pitch)
+    } else {
+        ptr
+    };
+    let surf = convert(base, pitch);
+    let _ = buf.Unlock();
+    Some(surf)
 }
 
 /// Convert a Media Foundation RGB32 (BGRA) buffer into an RGBA `Surface` safely handling
@@ -699,12 +835,14 @@ pub fn encode_mp4_native_with_bitrate(
     writer.finish(audio_stereo, audio_sr)
 }
 
-/// **High-Speed Streaming Native Windows H.264 MP4 + AAC Writer**:
-/// - Streams each frame directly to Media Foundation hardware/software H.264 encoder (ZERO giant RAM frame buffer!).
-/// - Parallelizes RGBA -> BGRA + optional bilinear scaling across all CPU cores via `rayon`!
-/// - Powers the non-blocking Video Export Progress Bar + Cancel button!
+/// **High-Speed Hardware-Accelerated Streaming Native Windows H.264 MP4 + AAC Writer**:
+/// - Uses **native `MFVideoFormat_NV12`** input (unlocks NVENC / Intel QuickSync / AMD AMF GPU encoding,
+///   eliminates slow single-threaded CPU `CColorConvertDMO`, cuts memory traffic by 62.5%!) with seamless
+///   fallback to `RGB32`.
+/// - Sets `MF_SINK_WRITER_DISABLE_THROTTLING = 1` so offline exports run at maximum hardware speed!
+/// - Parallelizes RGBA -> NV12 (fused with precomputed integer LUT bilinear scaling) across all CPU cores!
+/// - Declares `_guard: MfGuard` **LAST** so `IMFSinkWriter::Release()` runs strictly BEFORE `MFShutdown()`!
 pub struct NativeMp4StreamWriter {
-    _guard: MfGuard,
     path: std::path::PathBuf,
     writer: IMFSinkWriter,
     vid_stream: u32,
@@ -713,6 +851,10 @@ pub struct NativeMp4StreamWriter {
     h: u32,
     frame_dur_hns: i64,
     aud_sr: u32,
+    use_nv12: bool,
+    audio_written_samples: usize,
+    // MUST BE LAST FIELD so `writer` is released strictly BEFORE `MFShutdown()` & `CoUninitialize()`!
+    _guard: MfGuard,
 }
 
 impl NativeMp4StreamWriter {
@@ -756,9 +898,11 @@ impl NativeMp4StreamWriter {
 
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
-            let _ = MFCreateAttributes(&mut attrs, 1);
+            let _ = MFCreateAttributes(&mut attrs, 3);
             if let Some(a) = &attrs {
                 let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+                let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(&url, None, attrs.as_ref())
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
@@ -777,17 +921,31 @@ impl NativeMp4StreamWriter {
                 .AddStream(&out_vid)
                 .map_err(|e| format!("MF AddStream(H264) failed: {e}"))?;
 
-            // Input RGB32 video type — positive stride (+w*4) = TOP-DOWN row order!
-            let in_vid: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
-            in_vid.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            in_vid.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.to_string())?;
-            in_vid.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
-            in_vid.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
-            in_vid.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
-            in_vid.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).map_err(|e| e.to_string())?;
-            writer
-                .SetInputMediaType(vid_stream, &in_vid, None)
-                .map_err(|e| format!("MF SetInputMediaType(RGB32) failed: {e}"))?;
+            // Prefer native NV12 (GPU HW encoder native format! 2.67× smaller & bypasses CPU CColorConvertDMO!)
+            let in_nv12: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
+            in_nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            in_nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
+            in_nv12.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
+            in_nv12.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
+            in_nv12.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
+            in_nv12.SetUINT32(&MF_MT_DEFAULT_STRIDE, w).map_err(|e| e.to_string())?;
+
+            let use_nv12 = if writer.SetInputMediaType(vid_stream, &in_nv12, None).is_ok() {
+                true
+            } else {
+                // Graceful fallback to top-down RGB32 if any quirky driver rejects NV12
+                let in_vid: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
+                in_vid.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+                in_vid.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.to_string())?;
+                in_vid.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
+                in_vid.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(w, h)).map_err(|e| e.to_string())?;
+                in_vid.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps_i, 1)).map_err(|e| e.to_string())?;
+                in_vid.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).map_err(|e| e.to_string())?;
+                writer
+                    .SetInputMediaType(vid_stream, &in_vid, None)
+                    .map_err(|e| format!("MF SetInputMediaType(NV12/RGB32) failed: {e}"))?;
+                false
+            };
 
             // 2. Optional AAC Audio stream
             let mut aud_stream: Option<u32> = None;
@@ -825,7 +983,6 @@ impl NativeMp4StreamWriter {
                 .map_err(|e| format!("MF BeginWriting failed: {e}"))?;
 
             Ok(Self {
-                _guard: guard,
                 path: path.to_path_buf(),
                 writer,
                 vid_stream,
@@ -834,18 +991,75 @@ impl NativeMp4StreamWriter {
                 h,
                 frame_dur_hns: 10_000_000 / fps_i as i64,
                 aud_sr,
+                use_nv12,
+                audio_written_samples: 0,
+                _guard: guard,
             })
         }
     }
 
-    /// Encode ONE RGBA `Surface` straight into the H.264 hardware/MF stream using parallel `rayon` row conversion!
+    pub fn audio_sample_rate(&self) -> u32 {
+        self.aud_sr
+    }
+
+    /// Stream an interleaved chunk of stereo audio samples up to `target_sample_end` alongside video frames!
+    /// Eliminates MP4 sink inter-stream buffering & makes `Finalize()` near-instant!
+    pub fn write_audio_up_to(&mut self, audio_at_sr: &[(f32, f32)], target_sample_end: usize) {
+        let Some(as_idx) = self.aud_stream else {
+            return;
+        };
+        let end_total = target_sample_end.min(audio_at_sr.len());
+        if self.audio_written_samples >= end_total {
+            return;
+        }
+        let chunk_frames = 2048usize;
+        unsafe {
+            while self.audio_written_samples < end_total {
+                let end = (self.audio_written_samples + chunk_frames).min(end_total);
+                let slice = &audio_at_sr[self.audio_written_samples..end];
+                let n_bytes = (slice.len() * 4) as u32;
+                let Ok(buf) = MFCreateMemoryBuffer(n_bytes) else {
+                    break;
+                };
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                if buf.Lock(&mut ptr, None, None).is_err() {
+                    break;
+                }
+                let dst = std::slice::from_raw_parts_mut(ptr, n_bytes as usize);
+                for (i, &(l, r)) in slice.iter().enumerate() {
+                    let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    dst[i * 4..i * 4 + 2].copy_from_slice(&li.to_le_bytes());
+                    dst[i * 4 + 2..i * 4 + 4].copy_from_slice(&ri.to_le_bytes());
+                }
+                let _ = buf.Unlock();
+                let _ = buf.SetCurrentLength(n_bytes);
+                if let Ok(smp) = MFCreateSample() {
+                    let _ = smp.AddBuffer(&buf);
+                    let t_hns = (self.audio_written_samples as i64 * 10_000_000) / self.aud_sr as i64;
+                    let d_hns = (slice.len() as i64 * 10_000_000) / self.aud_sr as i64;
+                    let _ = smp.SetSampleTime(t_hns);
+                    let _ = smp.SetSampleDuration(d_hns);
+                    let _ = self.writer.WriteSample(as_idx, &smp);
+                }
+                self.audio_written_samples = end;
+            }
+        }
+    }
+
+    /// Encode ONE RGBA `Surface` straight into the H.264 hardware/MF stream using parallel `rayon` NV12 (or RGB32) conversion!
     pub fn write_video_frame(&mut self, surf: &Surface, frame_idx: usize) -> Result<(), String> {
         let w = self.w as usize;
         let h = self.h as usize;
-        let buf_bytes = (w * h * 4) as u32;
         let sw = surf.width as usize;
         let sh = surf.height as usize;
         let src = &surf.data;
+
+        let buf_bytes = if self.use_nv12 {
+            (w * h * 3 / 2) as u32
+        } else {
+            (w * h * 4) as u32
+        };
 
         unsafe {
             let buf: IMFMediaBuffer = MFCreateMemoryBuffer(buf_bytes).map_err(|e| e.to_string())?;
@@ -853,8 +1067,118 @@ impl NativeMp4StreamWriter {
             buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
             let dst = std::slice::from_raw_parts_mut(ptr, buf_bytes as usize);
 
-            if sw == w && sh == h {
-                // Ultra-fast parallel 1:1 RGBA -> BGRA copy!
+            if self.use_nv12 {
+                let (y_plane, uv_plane) = dst.split_at_mut(w * h);
+                if sw == w && sh == h {
+                    // Ultra-fast parallel 1:1 RGBA -> NV12 (2 luma rows + 1 UV row per rayon task!)
+                    y_plane
+                        .par_chunks_exact_mut(w * 2)
+                        .zip(uv_plane.par_chunks_exact_mut(w))
+                        .enumerate()
+                        .for_each(|(cy, (y_pair, uv_row))| {
+                            let sy0 = cy * 2;
+                            let sy1 = sy0 + 1;
+                            let s0 = &src[sy0 * sw * 4..(sy0 + 1) * sw * 4];
+                            let s1 = &src[sy1 * sw * 4..(sy1 + 1) * sw * 4];
+                            let (y0_row, y1_row) = y_pair.split_at_mut(w);
+                            for cx in 0..(w / 2) {
+                                let x0 = cx * 2;
+                                let x1 = x0 + 1;
+                                let o0 = x0 * 4;
+                                let o1 = x1 * 4;
+
+                                let r00 = s0[o0] as i32;
+                                let g00 = s0[o0 + 1] as i32;
+                                let b00 = s0[o0 + 2] as i32;
+                                let r10 = s0[o1] as i32;
+                                let g10 = s0[o1 + 1] as i32;
+                                let b10 = s0[o1 + 2] as i32;
+                                let r01 = s1[o0] as i32;
+                                let g01 = s1[o0 + 1] as i32;
+                                let b01 = s1[o0 + 2] as i32;
+                                let r11 = s1[o1] as i32;
+                                let g11 = s1[o1 + 1] as i32;
+                                let b11 = s1[o1 + 2] as i32;
+
+                                y0_row[x0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                y0_row[x1] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                y1_row[x0] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                y1_row[x1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+                                let ra = (r00 + r10 + r01 + r11 + 2) >> 2;
+                                let ga = (g00 + g10 + g01 + g11 + 2) >> 2;
+                                let ba = (b00 + b10 + b01 + b11 + 2) >> 2;
+                                uv_row[cx * 2] = (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128).clamp(16, 240) as u8;
+                                uv_row[cx * 2 + 1] = (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128).clamp(16, 240) as u8;
+                            }
+                        });
+                } else {
+                    // Fused parallel fixed-point bilinear resize + RGBA -> NV12 using precomputed X LUT!
+                    let sx_step = (sw.saturating_sub(1)) as f32 / (w.saturating_sub(1).max(1)) as f32;
+                    let sy_step = (sh.saturating_sub(1)) as f32 / (h.saturating_sub(1).max(1)) as f32;
+                    let x_lut: Vec<(usize, usize, u32)> = (0..w)
+                        .map(|x| {
+                            let fx = x as f32 * sx_step;
+                            let x0 = (fx as usize).min(sw.saturating_sub(1));
+                            let x1 = (x0 + 1).min(sw.saturating_sub(1));
+                            let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+                            (x0 * 4, x1 * 4, wx)
+                        })
+                        .collect();
+
+                    let sample_rgb = |sy: usize, x: usize| -> (i32, i32, i32) {
+                        let fy = sy as f32 * sy_step;
+                        let y0 = (fy as usize).min(sh.saturating_sub(1));
+                        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+                        let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+                        let iwy = 256 - wy;
+                        let (x0o, x1o, wx) = x_lut[x];
+                        let iwx = 256 - wx;
+                        let w00 = iwx * iwy;
+                        let w10 = wx * iwy;
+                        let w01 = iwx * wy;
+                        let w11 = wx * wy;
+                        let r0 = y0 * sw * 4;
+                        let r1 = y1 * sw * 4;
+                        let i00 = r0 + x0o;
+                        let i10 = r0 + x1o;
+                        let i01 = r1 + x0o;
+                        let i11 = r1 + x1o;
+                        let r = ((src[i00] as u32 * w00 + src[i10] as u32 * w10 + src[i01] as u32 * w01 + src[i11] as u32 * w11 + 32768) >> 16) as i32;
+                        let g = ((src[i00 + 1] as u32 * w00 + src[i10 + 1] as u32 * w10 + src[i01 + 1] as u32 * w01 + src[i11 + 1] as u32 * w11 + 32768) >> 16) as i32;
+                        let b = ((src[i00 + 2] as u32 * w00 + src[i10 + 2] as u32 * w10 + src[i01 + 2] as u32 * w01 + src[i11 + 2] as u32 * w11 + 32768) >> 16) as i32;
+                        (r, g, b)
+                    };
+
+                    y_plane
+                        .par_chunks_exact_mut(w * 2)
+                        .zip(uv_plane.par_chunks_exact_mut(w))
+                        .enumerate()
+                        .for_each(|(cy, (y_pair, uv_row))| {
+                            let sy0 = cy * 2;
+                            let sy1 = sy0 + 1;
+                            let (y0_row, y1_row) = y_pair.split_at_mut(w);
+                            for cx in 0..(w / 2) {
+                                let x0 = cx * 2;
+                                let x1 = x0 + 1;
+                                let (r00, g00, b00) = sample_rgb(sy0, x0);
+                                let (r10, g10, b10) = sample_rgb(sy0, x1);
+                                let (r01, g01, b01) = sample_rgb(sy1, x0);
+                                let (r11, g11, b11) = sample_rgb(sy1, x1);
+                                y0_row[x0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                y0_row[x1] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                y1_row[x0] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                y1_row[x1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                                let ra = (r00 + r10 + r01 + r11 + 2) >> 2;
+                                let ga = (g00 + g10 + g01 + g11 + 2) >> 2;
+                                let ba = (b00 + b10 + b01 + b11 + 2) >> 2;
+                                uv_row[cx * 2] = (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128).clamp(16, 240) as u8;
+                                uv_row[cx * 2 + 1] = (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128).clamp(16, 240) as u8;
+                            }
+                        });
+                }
+            } else if sw == w && sh == h {
+                // RGB32 fallback: parallel 1:1 RGBA -> BGRA copy
                 dst.par_chunks_exact_mut(w * 4)
                     .enumerate()
                     .for_each(|(y, out_row)| {
@@ -868,38 +1192,45 @@ impl NativeMp4StreamWriter {
                         }
                     });
             } else {
-                // Parallel bilinear scaled RGBA -> BGRA straight into MF buffer (ZERO extra Surface allocation!)
+                // RGB32 fallback: fixed-point bilinear resize
                 let sx_step = (sw.saturating_sub(1)) as f32 / (w.saturating_sub(1).max(1)) as f32;
                 let sy_step = (sh.saturating_sub(1)) as f32 / (h.saturating_sub(1).max(1)) as f32;
+                let x_lut: Vec<(usize, usize, u32)> = (0..w)
+                    .map(|x| {
+                        let fx = x as f32 * sx_step;
+                        let x0 = (fx as usize).min(sw.saturating_sub(1));
+                        let x1 = (x0 + 1).min(sw.saturating_sub(1));
+                        let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+                        (x0 * 4, x1 * 4, wx)
+                    })
+                    .collect();
                 dst.par_chunks_exact_mut(w * 4)
                     .enumerate()
                     .for_each(|(y, out_row)| {
                         let fy = y as f32 * sy_step;
                         let y0 = (fy as usize).min(sh.saturating_sub(1));
                         let y1 = (y0 + 1).min(sh.saturating_sub(1));
-                        let wy = fy - y0 as f32;
+                        let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+                        let iwy = 256 - wy;
                         let r0 = y0 * sw * 4;
                         let r1 = y1 * sw * 4;
-                        for x in 0..w {
-                            let fx = x as f32 * sx_step;
-                            let x0 = (fx as usize).min(sw.saturating_sub(1));
-                            let x1 = (x0 + 1).min(sw.saturating_sub(1));
-                            let wx = fx - x0 as f32;
-                            let i00 = r0 + x0 * 4;
-                            let i10 = r0 + x1 * 4;
-                            let i01 = r1 + x0 * 4;
-                            let i11 = r1 + x1 * 4;
-                            let w00 = (1.0 - wx) * (1.0 - wy);
-                            let w10 = wx * (1.0 - wy);
-                            let w01 = (1.0 - wx) * wy;
+                        for (x, &(x0o, x1o, wx)) in x_lut.iter().enumerate() {
+                            let iwx = 256 - wx;
+                            let w00 = iwx * iwy;
+                            let w10 = wx * iwy;
+                            let w01 = iwx * wy;
                             let w11 = wx * wy;
-                            let r = src[i00] as f32 * w00 + src[i10] as f32 * w10 + src[i01] as f32 * w01 + src[i11] as f32 * w11;
-                            let g = src[i00 + 1] as f32 * w00 + src[i10 + 1] as f32 * w10 + src[i01 + 1] as f32 * w01 + src[i11 + 1] as f32 * w11;
-                            let b = src[i00 + 2] as f32 * w00 + src[i10 + 2] as f32 * w10 + src[i01 + 2] as f32 * w01 + src[i11 + 2] as f32 * w11;
+                            let i00 = r0 + x0o;
+                            let i10 = r0 + x1o;
+                            let i01 = r1 + x0o;
+                            let i11 = r1 + x1o;
+                            let r = ((src[i00] as u32 * w00 + src[i10] as u32 * w10 + src[i01] as u32 * w01 + src[i11] as u32 * w11 + 32768) >> 16) as u8;
+                            let g = ((src[i00 + 1] as u32 * w00 + src[i10 + 1] as u32 * w10 + src[i01 + 1] as u32 * w01 + src[i11 + 1] as u32 * w11 + 32768) >> 16) as u8;
+                            let b = ((src[i00 + 2] as u32 * w00 + src[i10 + 2] as u32 * w10 + src[i01 + 2] as u32 * w01 + src[i11 + 2] as u32 * w11 + 32768) >> 16) as u8;
                             let di = x * 4;
-                            out_row[di] = b as u8;
-                            out_row[di + 1] = g as u8;
-                            out_row[di + 2] = r as u8;
+                            out_row[di] = b;
+                            out_row[di + 1] = g;
+                            out_row[di + 2] = r;
                             out_row[di + 3] = 255;
                         }
                     });
@@ -919,8 +1250,8 @@ impl NativeMp4StreamWriter {
         Ok(())
     }
 
-    /// Write optional audio mixdown and finalize the `.mp4` container!
-    pub fn finish(self, audio_stereo: &[(f32, f32)], audio_sr: u32) -> Result<usize, String> {
+    /// Write any remaining unwritten audio mixdown and finalize the `.mp4` container!
+    pub fn finish(mut self, audio_stereo: &[(f32, f32)], audio_sr: u32) -> Result<usize, String> {
         let owned_resampled: Option<Vec<(f32, f32)>> =
             if self.aud_stream.is_some() && !audio_stereo.is_empty() && audio_sr > 0 && audio_sr != self.aud_sr {
                 Some(crate::audio::resample_speed(
@@ -931,39 +1262,11 @@ impl NativeMp4StreamWriter {
                 None
             };
         let audio_slice: &[(f32, f32)] = owned_resampled.as_deref().unwrap_or(audio_stereo);
+        if !audio_slice.is_empty() {
+            self.write_audio_up_to(audio_slice, audio_slice.len());
+        }
 
         unsafe {
-            if let Some(as_idx) = self.aud_stream {
-                if !audio_slice.is_empty() {
-                    let chunk_frames = 1024usize;
-                    let mut offset = 0usize;
-                    while offset < audio_slice.len() {
-                        let end = (offset + chunk_frames).min(audio_slice.len());
-                        let slice = &audio_slice[offset..end];
-                        let n_bytes = (slice.len() * 4) as u32;
-                        let buf: IMFMediaBuffer = MFCreateMemoryBuffer(n_bytes).map_err(|e| e.to_string())?;
-                        let mut ptr: *mut u8 = std::ptr::null_mut();
-                        buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
-                        let dst = std::slice::from_raw_parts_mut(ptr, n_bytes as usize);
-                        for (i, &(l, r)) in slice.iter().enumerate() {
-                            let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
-                            let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
-                            dst[i * 4..i * 4 + 2].copy_from_slice(&li.to_le_bytes());
-                            dst[i * 4 + 2..i * 4 + 4].copy_from_slice(&ri.to_le_bytes());
-                        }
-                        let _ = buf.Unlock();
-                        let _ = buf.SetCurrentLength(n_bytes);
-                        let smp: IMFSample = MFCreateSample().map_err(|e| e.to_string())?;
-                        let _ = smp.AddBuffer(&buf);
-                        let t_hns = (offset as i64 * 10_000_000) / self.aud_sr as i64;
-                        let d_hns = (slice.len() as i64 * 10_000_000) / self.aud_sr as i64;
-                        let _ = smp.SetSampleTime(t_hns);
-                        let _ = smp.SetSampleDuration(d_hns);
-                        let _ = self.writer.WriteSample(as_idx, &smp);
-                        offset = end;
-                    }
-                }
-            }
             self.writer
                 .Finalize()
                 .map_err(|e| format!("MF Finalize failed: {e}"))?;

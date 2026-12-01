@@ -246,6 +246,7 @@ pub fn render_audio_studio_popout(
         state.owns_engine = false;
         state.linked_timeline_clip_id = None;
         state.window_hovered = false;
+        state.spectrogram_cache = None;
     }
     *open_flag = open;
 }
@@ -265,6 +266,9 @@ pub fn render_audio_studio(
         ctx.request_repaint();
     } else {
         if !engine.is_playing() {
+            if state.owns_engine && engine.has_active_stream() {
+                engine.stop();
+            }
             state.owns_engine = false;
         }
         if engine.is_recording() {
@@ -666,7 +670,7 @@ fn render_multitrack_timeline(
         t += sec_step;
     }
 
-    // Rebuild spectrogram preview for selected track if enabled (keyed by revision + selected_track!)
+    // Rebuild spectrogram preview for selected track if enabled (keyed by revision + selected_track, reuses GPU texture!)
     if project.show_spectrogram {
         let spec_key = (project.revision, project.selected_track);
         let need_rebuild = state
@@ -675,15 +679,22 @@ fn render_multitrack_timeline(
             .map(|(k, _)| *k != spec_key)
             .unwrap_or(true);
         if need_rebuild {
-            let dur = project.total_duration_secs().max(1.0);
+            let dur = project.total_duration_secs().clamp(1.0, 120.0);
             let buf = project.render_track_range(project.selected_track, 0.0, dur);
             let w = 512u32;
             let h = 96u32;
             let rgba = compute_spectrogram_rgba(&buf, w, h);
             let ci = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            let tex = ctx.load_texture("tcs_audio_spec", ci, TextureOptions::LINEAR);
-            state.spectrogram_cache = Some((spec_key, tex));
+            if let Some((k, tex)) = &mut state.spectrogram_cache {
+                tex.set(ci, TextureOptions::LINEAR);
+                *k = spec_key;
+            } else {
+                let tex = ctx.load_texture("tcs_audio_spec", ci, TextureOptions::LINEAR);
+                state.spectrogram_cache = Some((spec_key, tex));
+            }
         }
+    } else if state.spectrogram_cache.is_some() {
+        state.spectrogram_cache = None;
     }
 
     // Track Rows

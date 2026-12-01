@@ -826,6 +826,29 @@ impl Default for VideoProject {
 
 #[allow(dead_code)]
 impl VideoProject {
+    /// Lightweight snapshot for background video export (shares Arc media handles, skips undo/redo stacks!).
+    pub fn clone_for_export(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bg_color: self.bg_color,
+            tracks: self.tracks.clone(),
+            clips: self.clips.clone(),
+            selected_clip_id: self.selected_clip_id,
+            selected_keyframe_idx: self.selected_keyframe_idx,
+            playhead_secs: self.playhead_secs,
+            playing: false,
+            snap_enabled: self.snap_enabled,
+            zoom_px_per_sec: self.zoom_px_per_sec,
+            scroll_secs: self.scroll_secs,
+            next_id: self.next_id,
+            revision: self.revision,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
     pub fn new(width: u32, height: u32, fps: f32) -> Self {
         Self {
             width,

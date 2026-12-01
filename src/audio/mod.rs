@@ -3,6 +3,7 @@ pub mod playback;
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -21,29 +22,29 @@ pub use playback::LiveAudioEngine;
 
 const PEAK_BLOCK_SIZE: usize = 256;
 
-/// One non-destructive audio clip placed on a track.
+/// One non-destructive audio clip placed on a track (`Arc`-shared PCM & peaks -> 0 extra RAM on Undo/Redo!).
 #[derive(Clone)]
 pub struct AudioClip {
     pub id: u64,
     pub name: String,
     pub start_secs: f64,
-    pub samples: Vec<(f32, f32)>,
+    pub samples: Arc<Vec<(f32, f32)>>,
     pub gain_db: f32,
     pub fade_in_secs: f32,
     pub fade_out_secs: f32,
     pub color_rgb: [u8; 3],
     /// Precomputed min/max peaks per `PEAK_BLOCK_SIZE` samples so waveform rendering runs at 144 FPS!
-    pub peaks: Vec<(f32, f32)>,
+    pub peaks: Arc<Vec<(f32, f32)>>,
 }
 
 impl AudioClip {
     pub fn new(id: u64, name: impl Into<String>, start_secs: f64, samples: Vec<(f32, f32)>) -> Self {
-        let peaks = Self::build_peaks(&samples);
+        let peaks = Arc::new(Self::build_peaks(&samples));
         Self {
             id,
             name: name.into(),
             start_secs: start_secs.max(0.0),
-            samples,
+            samples: Arc::new(samples),
             gain_db: 0.0,
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
@@ -73,7 +74,7 @@ impl AudioClip {
     }
 
     pub fn rebuild_peaks(&mut self) {
-        self.peaks = Self::build_peaks(&self.samples);
+        self.peaks = Arc::new(Self::build_peaks(&self.samples));
     }
 
     pub fn duration_secs(&self, sample_rate: u32) -> f64 {
@@ -181,6 +182,9 @@ impl AudioProject {
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(std::mem::replace(&mut self.tracks, prev));
+            if self.redo_stack.len() > 24 {
+                self.redo_stack.remove(0);
+            }
             self.selected_track = self.selected_track.min(self.tracks.len().saturating_sub(1));
             self.revision = self.revision.wrapping_add(1);
             true
@@ -400,15 +404,15 @@ impl AudioProject {
                 rebuilt.extend_from_slice(&clip.samples[..i0]);
                 rebuilt.extend_from_slice(&processed);
                 rebuilt.extend_from_slice(&clip.samples[i1..]);
-                clip.samples = rebuilt;
+                clip.samples = Arc::new(rebuilt);
                 clip.rebuild_peaks();
             } else {
-                clip.samples = apply_audio_effect(
+                clip.samples = Arc::new(apply_audio_effect(
                     &clip.samples,
                     self.sample_rate,
                     effect,
                     prof_clone.as_ref(),
-                );
+                ));
                 clip.rebuild_peaks();
             }
         }
@@ -434,7 +438,7 @@ impl AudioProject {
         self.push_undo();
         let clip = &mut self.tracks[t_idx].clips[pos_idx];
         let split_sample = (((ph - clip.start_secs) * sr).round() as usize).clamp(1, clip.samples.len() - 1);
-        let right_samples = clip.samples.split_off(split_sample);
+        let right_samples = Arc::make_mut(&mut clip.samples).split_off(split_sample);
         let right_name = format!("{} (2)", clip.name);
         let right_color = clip.color_rgb;
         let right_gain = clip.gain_db;
@@ -493,7 +497,7 @@ impl AudioProject {
                 let i0 = i0.min(clip.samples.len());
                 let i1 = i1.min(clip.samples.len());
                 if ripple {
-                    clip.samples.drain(i0..i1);
+                    Arc::make_mut(&mut clip.samples).drain(i0..i1);
                     if !clip.samples.is_empty() {
                         if lo < cs {
                             clip.start_secs = lo;
@@ -509,7 +513,7 @@ impl AudioProject {
                         None
                     };
                     if i0 > 0 {
-                        clip.samples.truncate(i0);
+                        Arc::make_mut(&mut clip.samples).truncate(i0);
                         clip.rebuild_peaks();
                         new_clips.push(clip);
                     }
@@ -609,7 +613,7 @@ impl AudioProject {
         self.push_undo();
         for clip in &mut self.tracks[self.selected_track].clips {
             let c0 = (clip.start_secs * sr).round() as usize;
-            for (i, s) in clip.samples.iter_mut().enumerate() {
+            for (i, s) in Arc::make_mut(&mut clip.samples).iter_mut().enumerate() {
                 let g = gain_curve.get(c0 + i).copied().unwrap_or(1.0);
                 s.0 *= g;
                 s.1 *= g;

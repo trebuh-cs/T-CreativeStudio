@@ -582,7 +582,7 @@ impl Mesh3D {
             let p0 = norm_pts[i];
             let p1 = norm_pts[j];
             let edge = Vec3::new(p1[0] - p0[0], p1[1] - p0[1], 0.0);
-            let sn = edge.cross(Vec3::new(0.0, 0.0, -1.0)).normalized();
+            let sn = edge.cross(Vec3::new(0.0, 0.0, 1.0)).normalized();
             let sbase = vertices.len();
             let u0 = i as f32 / n as f32;
             let u1 = (i + 1) as f32 / n as f32;

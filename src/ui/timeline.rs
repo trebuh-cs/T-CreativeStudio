@@ -38,20 +38,38 @@ pub struct TimelineUiState {
 }
 
 impl TimelineUiState {
+    pub fn clear_cache(&mut self) {
+        self.thumb_cache.clear();
+        self.cached_doc_id = 0;
+        self.cached_rev = 0;
+    }
+
     pub fn sync_thumbs(&mut self, ctx: &Context, doc: &Document) {
         if self.cached_doc_id == doc.id && self.cached_rev == doc.animation.revision {
             return;
         }
-        self.thumb_cache.clear();
+        if self.cached_doc_id != doc.id {
+            self.thumb_cache.clear();
+        }
+        let n_frames = doc.animation.frames.len();
+        self.thumb_cache
+            .retain(|&(did, idx), _| did == doc.id && idx < n_frames);
         for (idx, frame) in doc.animation.frames.iter().enumerate() {
             let t = &frame.thumb;
+            if t.width == 0 || t.height == 0 {
+                continue;
+            }
             let ci = ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.data);
-            let handle = ctx.load_texture(
-                format!("anim_thumb_{}_{}", doc.id, idx),
-                ci,
-                TextureOptions::LINEAR,
-            );
-            self.thumb_cache.insert((doc.id, idx), handle);
+            if let Some(handle) = self.thumb_cache.get_mut(&(doc.id, idx)) {
+                handle.set(ci, TextureOptions::LINEAR);
+            } else {
+                let handle = ctx.load_texture(
+                    format!("anim_thumb_{}_{}", doc.id, idx),
+                    ci,
+                    TextureOptions::LINEAR,
+                );
+                self.thumb_cache.insert((doc.id, idx), handle);
+            }
         }
         self.cached_doc_id = doc.id;
         self.cached_rev = doc.animation.revision;

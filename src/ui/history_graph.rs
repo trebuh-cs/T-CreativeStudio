@@ -51,6 +51,12 @@ impl Default for HistoryGraphWindow {
 }
 
 impl HistoryGraphWindow {
+    /// Release all cached GPU node preview textures (called on CloseDoc or window close!).
+    pub fn clear_cache(&mut self) {
+        self.thumb_cache.clear();
+        self.hovered_node = None;
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -60,12 +66,20 @@ impl HistoryGraphWindow {
     ) -> Vec<HistoryGraphAction> {
         let mut actions = Vec::new();
         if !self.open {
+            if !self.thumb_cache.is_empty() {
+                self.thumb_cache.clear();
+            }
             return actions;
         }
         if self.cached_doc_id != doc.id {
             self.thumb_cache.clear();
             self.cached_doc_id = doc.id;
             self.hovered_node = None;
+        } else if !self.thumb_cache.is_empty() {
+            // Prune deleted / pruned history node GPU textures immediately!
+            let did = doc.id;
+            self.thumb_cache
+                .retain(|&(d, nid), _| d == did && doc.history.nodes.contains_key(&nid));
         }
 
         let mut is_open = self.open;

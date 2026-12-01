@@ -498,6 +498,7 @@ impl<'a> Default for ExternalTextures3D<'a> {
 }
 
 /// Complete Unified Blender-Lite 3D Scene (renders directly with unified Z-depth across 2D, Video & 3D!).
+#[derive(Clone)]
 #[allow(dead_code)]
 pub struct Scene3D {
     pub objects: Vec<Object3D>,
@@ -539,8 +540,8 @@ impl Default for Scene3D {
 #[allow(dead_code)]
 impl Scene3D {
     pub fn new_starter() -> Self {
-        // Sleek floating TPX Emerald Cube starting slightly in front (+Z = 0.65) of the Z=0 2D Screen!
-        let mut cube = Object3D::from_primitive(1, Primitive3D::Cube, Vec3::new(0.0, 0.0, 0.65));
+        // Sleek floating TPX Emerald Cube starting cleanly in front (+Z = 0.90) of the Z=0 2D Screen!
+        let mut cube = Object3D::from_primitive(1, Primitive3D::Cube, Vec3::new(0.0, 0.0, 0.90));
         cube.name = "TPX Cube".into();
         cube.rotation_deg = Vec3::new(14.0, 28.0, 0.0);
         cube.scale = Vec3::new(1.15, 1.15, 1.15);
@@ -626,7 +627,7 @@ impl Scene3D {
         self.next_id += 1;
         let offset_x = ((self.objects.len() % 4) as f32 - 1.0) * 0.65;
         let y = if kind == Primitive3D::Plane { -0.5 } else { 0.35 };
-        let mut obj = Object3D::from_primitive(id, kind, Vec3::new(offset_x, y, 0.0));
+        let mut obj = Object3D::from_primitive(id, kind, Vec3::new(offset_x, y, 1.0));
         if kind == Primitive3D::Plane {
             obj.scale = Vec3::new(4.0, 1.0, 4.0);
             obj.material.double_sided = true;
@@ -641,7 +642,7 @@ impl Scene3D {
     pub fn add_custom_mesh(&mut self, name: impl Into<String>, mesh: Mesh3D, color: ColorRgba) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let mut obj = Object3D::from_primitive(id, Primitive3D::Cube, Vec3::new(0.0, 0.35, 0.0));
+        let mut obj = Object3D::from_primitive(id, Primitive3D::Cube, Vec3::new(0.0, 0.35, 1.0));
         obj.name = name.into();
         obj.base_mesh = mesh.clone();
         obj.cached_mesh = mesh;

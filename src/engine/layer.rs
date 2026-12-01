@@ -123,8 +123,9 @@ impl Layer {
         l
     }
 
-    pub fn new_group(name: impl Into<String>, width: u32, height: u32) -> Self {
-        let mut l = Self::new(name, width, height);
+    pub fn new_group(name: impl Into<String>, _width: u32, _height: u32) -> Self {
+        // Group folders never store pixel data — allocate 1×1 (4 bytes instead of 8–33 MB!).
+        let mut l = Self::new(name, 1, 1);
         l.kind = LayerKind::Group { collapsed: false };
         l
     }

@@ -427,6 +427,44 @@ impl Compositor {
         for pass in &passes[start_idx..] {
             let op = pass.opacity;
             let update_clip = any_clipped && !pass.clipped;
+            // Ultra-fast Normal unmasked/unclipped row fast path (direct copy for opaque pixels, zero inner branches!)
+            if !any_clipped
+                && pass.mask.is_none()
+                && pass.alt_before.is_none()
+                && pass.mode == BlendMode::Normal
+            {
+                let src_row = &pass.surface.data[y * width * 4..];
+                if op == 255 {
+                    for x in x0..x1 {
+                        let i = x * 4;
+                        let sa = src_row[i + 3];
+                        if sa == 0 {
+                            continue;
+                        }
+                        if sa == 255 {
+                            out_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
+                        } else {
+                            let dst = [out_row[i], out_row[i + 1], out_row[i + 2], out_row[i + 3]];
+                            let src = [src_row[i], src_row[i + 1], src_row[i + 2], sa];
+                            let res = BlendMode::Normal.composite(dst, src, 255);
+                            out_row[i..i + 4].copy_from_slice(&res);
+                        }
+                    }
+                } else {
+                    for x in x0..x1 {
+                        let i = x * 4;
+                        let sa = src_row[i + 3];
+                        if sa == 0 {
+                            continue;
+                        }
+                        let dst = [out_row[i], out_row[i + 1], out_row[i + 2], out_row[i + 3]];
+                        let src = [src_row[i], src_row[i + 1], src_row[i + 2], sa];
+                        let res = BlendMode::Normal.composite(dst, src, op);
+                        out_row[i..i + 4].copy_from_slice(&res);
+                    }
+                }
+                continue;
+            }
             for x in x0..x1 {
                 let mut src = Self::sample_pass_pixel(pass, y, x, width);
                 if update_clip {

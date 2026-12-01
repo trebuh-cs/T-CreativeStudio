@@ -857,6 +857,108 @@ fn composite_clip_onto_canvas(
 
     let cx = dw * (0.5 + pos_x);
     let cy = dh * (0.5 + pos_y);
+    let dw_u = dst.width as usize;
+    let dh_u = dst.height as usize;
+    let sw_u = src.width as usize;
+    let sh_u = src.height as usize;
+
+    // Ultra-fast axis-aligned fast path (ZERO per-pixel trig/rotation/mask SDF!) — 5-8× faster for normal video/image clips!
+    if rotation_deg.abs() < 1e-3 && mask_shape == ClipMaskShape::None && wipe_l <= 0.001 && wipe_r >= 0.999 {
+        let half_w = sw * total_scale * 0.5;
+        let half_h = sh * total_scale * 0.5;
+        let x_min = ((cx - half_w).floor() as isize).clamp(0, dw_u as isize) as usize;
+        let x_max = ((cx + half_w).ceil() as isize).clamp(0, dw_u as isize) as usize;
+        let y_min = ((cy - half_h).floor() as isize).clamp(0, dh_u as isize) as usize;
+        let y_max = ((cy + half_h).ceil() as isize).clamp(0, dh_u as isize) as usize;
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+        let op_u8 = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+        if op_u8 == 0 {
+            return;
+        }
+        // Direct 1:1 fullscreen opaque fast-copy when sizes & position match!
+        if !flip_h
+            && !flip_v
+            && blend == BlendMode::Normal
+            && op_u8 == 255
+            && sw_u == dw_u
+            && sh_u == dh_u
+            && pos_x.abs() < 1e-4
+            && pos_y.abs() < 1e-4
+            && (scale - 1.0).abs() < 1e-4
+        {
+            dst.data
+                .par_chunks_exact_mut(dw_u * 4)
+                .zip(src.data.par_chunks_exact(sw_u * 4))
+                .for_each(|(drow, srow)| {
+                    for x in 0..dw_u {
+                        let i = x * 4;
+                        let sa = srow[i + 3];
+                        if sa == 0 {
+                            continue;
+                        }
+                        if sa == 255 {
+                            drow[i..i + 4].copy_from_slice(&srow[i..i + 4]);
+                        } else {
+                            let out_px = BlendMode::Normal.composite(
+                                [drow[i], drow[i + 1], drow[i + 2], drow[i + 3]],
+                                [srow[i], srow[i + 1], srow[i + 2], sa],
+                                255,
+                            );
+                            drow[i..i + 4].copy_from_slice(&out_px);
+                        }
+                    }
+                });
+            return;
+        }
+
+        // Precompute source X byte offset LUT once for the visible horizontal span!
+        let x_lut: Vec<usize> = (x_min..x_max)
+            .map(|x| {
+                let mut u = ((x as f32 + 0.5 - cx) * inv_scale) / sw + 0.5;
+                if flip_h {
+                    u = 1.0 - u;
+                }
+                ((u * sw).clamp(0.0, sw - 1.001) as usize) * 4
+            })
+            .collect();
+        let src_data = &src.data;
+        let is_normal_opaque = blend == BlendMode::Normal && op_u8 == 255;
+
+        dst.data[y_min * dw_u * 4..y_max * dw_u * 4]
+            .par_chunks_exact_mut(dw_u * 4)
+            .enumerate()
+            .for_each(|(dy_i, row)| {
+                let y = y_min + dy_i;
+                let mut v = ((y as f32 + 0.5 - cy) * inv_scale) / sh + 0.5;
+                if flip_v {
+                    v = 1.0 - v;
+                }
+                let sy = (v * sh).clamp(0.0, sh - 1.001) as usize;
+                let srow_off = sy * sw_u * 4;
+                for (dx_i, &sx_off) in x_lut.iter().enumerate() {
+                    let si = srow_off + sx_off;
+                    let sa = src_data[si + 3];
+                    if sa == 0 {
+                        continue;
+                    }
+                    let di = (x_min + dx_i) * 4;
+                    if is_normal_opaque && sa == 255 {
+                        row[di..di + 4].copy_from_slice(&src_data[si..si + 4]);
+                    } else {
+                        let out_px = blend.composite(
+                            [row[di], row[di + 1], row[di + 2], row[di + 3]],
+                            [src_data[si], src_data[si + 1], src_data[si + 2], sa],
+                            op_u8,
+                        );
+                        row[di..di + 4].copy_from_slice(&out_px);
+                    }
+                }
+            });
+        return;
+    }
+
     let rad = -rotation_deg.to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();

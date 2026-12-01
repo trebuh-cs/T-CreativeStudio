@@ -197,10 +197,18 @@ impl LiveAudioEngine {
         Ok(())
     }
 
-    /// Stop playback immediately and release the audio stream (0% idle CPU).
+    /// Returns true if an OS WASAPI output stream is still open (even after natural EOF).
+    pub fn has_active_stream(&self) -> bool {
+        self.out_stream.is_some()
+    }
+
+    /// Stop playback immediately, release the WASAPI audio stream, and free mixdown RAM (0% idle CPU/RAM).
     pub fn stop(&mut self) {
         self.playing.store(false, Ordering::Relaxed);
         self.out_stream = None;
+        if let Ok(mut buf) = self.buffer.lock() {
+            *buf = Vec::new();
+        }
         self.peak_l.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.peak_r.store(0.0f32.to_bits(), Ordering::Relaxed);
     }

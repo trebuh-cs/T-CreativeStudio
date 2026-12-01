@@ -140,7 +140,12 @@ impl Document {
         let selection = Selection::new(width, height);
         let composite = Compositor::flatten(&layers, width, height);
         let thumb = composite.make_thumbnail(64);
-        let animation = AnimationState::new(layers.clone(), 0, width, height);
+        // Leave `frames[0].layers` empty for single-frame documents so we don't permanently double RGBA RAM!
+        // `sync_active_to_frame()` populates it automatically whenever a 2nd frame is added or exported.
+        let mut animation = AnimationState::new(Vec::new(), 0, width, height);
+        if let Some(f0) = animation.frames.first_mut() {
+            f0.thumb = composite.make_thumbnail(54);
+        }
         let snapshot = DocumentSnapshot::capture(
             width,
             height,
@@ -293,7 +298,11 @@ impl Document {
     pub fn push_history(&mut self, action_name: impl Into<String>) {
         let name = action_name.into();
         self.update_composite();
-        self.sync_active_to_frame();
+        // Only mirror active layers into `animation.frames` for multi-frame animations!
+        // Avoids permanently doubling uncompressed layer RAM & cloning every RGBA layer on every brush stroke!
+        if self.animation.frames.len() > 1 {
+            self.sync_active_to_frame();
+        }
         let snap = DocumentSnapshot::capture(
             self.width,
             self.height,
@@ -325,7 +334,7 @@ impl Document {
         } else {
             self.animation.frames = vec![AnimFrame::from_layers(
                 "Frame 1",
-                self.layers.clone(),
+                Vec::new(),
                 self.active_layer,
                 w,
                 h,
@@ -341,7 +350,9 @@ impl Document {
         self.animation.revision = self.animation.revision.wrapping_add(1);
         self.mark_dirty_all();
         self.update_composite();
-        self.sync_active_to_frame();
+        if self.animation.frames.len() > 1 {
+            self.sync_active_to_frame();
+        }
         self.dirty_saved = true;
     }
 

@@ -756,7 +756,7 @@ fn render_layer_styles_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
 
 /// Feature #5: Refine Selection Dialog (Feather, Expand/Contract, Smooth, Border)
 fn render_refine_selection_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
-    let Some(mut dlg) = app.refine_sel_dialog.clone() else {
+    let Some(mut dlg) = app.refine_sel_dialog.take() else {
         return;
     };
     let mut open = true;
@@ -986,7 +986,7 @@ fn render_export_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
 }
 
 fn render_effect_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
-    let Some(mut dlg) = app.effect_dialog.clone() else {
+    let Some(mut dlg) = app.effect_dialog.take() else {
         return;
     };
 
@@ -1557,7 +1557,7 @@ fn render_jpeg_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
 }
 
 fn render_color_range_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
-    let Some(mut dlg) = app.color_range_dialog.clone() else {
+    let Some(mut dlg) = app.color_range_dialog.take() else {
         return;
     };
     let mut open = true;
@@ -1659,8 +1659,14 @@ fn render_timelapse_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
                             [surf.width as usize, surf.height as usize],
                             &surf.data,
                         );
-                        let tex = ctx.load_texture("timelapse_preview", ci, TextureOptions::LINEAR);
-                        dlg.preview_tex = Some((dlg.frame_idx, tex, lbl.to_string()));
+                        if let Some((idx, tex, text)) = &mut dlg.preview_tex {
+                            tex.set(ci, TextureOptions::LINEAR);
+                            *idx = dlg.frame_idx;
+                            *text = lbl.to_string();
+                        } else {
+                            let tex = ctx.load_texture("timelapse_preview", ci, TextureOptions::LINEAR);
+                            dlg.preview_tex = Some((dlg.frame_idx, tex, lbl.to_string()));
+                        }
                     }
                 }
             }

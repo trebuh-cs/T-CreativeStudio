@@ -92,6 +92,7 @@ pub struct DocumentSnapshot {
     pub height: u32,
     pub active_layer: usize,
     layers: Vec<CompressedLayer>,
+    selection_hash: Option<(u64, u64)>,
     compressed_selection: Option<Arc<Vec<u8>>>,
     /// Full Animation Studio state so Undo/Redo/Alternate-Timelines work 100% seamlessly with multi-frame animations!
     pub current_frame: usize,
@@ -803,6 +804,10 @@ impl DocumentSnapshot {
                     seed_layer(cl);
                 }
             }
+            if let (Some(sh), Some(cs)) = (p.selection_hash, &p.compressed_selection) {
+                let sel_len = (p.width as usize) * (p.height as usize);
+                reuse_pool.insert((sel_len, sh), Arc::clone(cs));
+            }
         }
 
         let compressed_layers: Vec<CompressedLayer> = layers
@@ -810,10 +815,13 @@ impl DocumentSnapshot {
             .map(|l| compress_layer(l, &mut reuse_pool))
             .collect();
 
-        let compressed_selection = selection
-            .mask
-            .as_ref()
-            .map(|m| compress_or_reuse(m, &mut reuse_pool).1);
+        let (selection_hash, compressed_selection) = match &selection.mask {
+            Some(m) => {
+                let (sh, sa) = compress_or_reuse(m, &mut reuse_pool);
+                (Some(sh), Some(sa))
+            }
+            None => (None, None),
+        };
 
         let (current_frame, anim_frames, base_layers) = if let Some(anim) = animation {
             let cur = anim.current_frame.min(anim.frames.len().saturating_sub(1));
@@ -854,6 +862,7 @@ impl DocumentSnapshot {
             height,
             active_layer,
             layers: compressed_layers,
+            selection_hash,
             compressed_selection,
             current_frame,
             anim_frames,

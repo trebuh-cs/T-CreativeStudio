@@ -30,6 +30,20 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Encode a single RGBA `Surface` into compact JPEG bytes (used for low-RAM streaming MJPEG-AVI!).
+pub fn encode_surface_jpeg(s: &Surface, jpeg_quality: u8) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((s.width * s.height * 3) as usize);
+    for px in s.data.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut buf = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, jpeg_quality.clamp(50, 98));
+    let _ = enc.encode(&rgb, s.width, s.height, image::ExtendedColorType::Rgb8);
+    buf
+}
+
 /// Pure-Rust MJPEG-AVI Video + 16-bit Stereo PCM Audio Writer!
 /// Works 100% natively on EVERY Windows PC with ZERO external binaries required!
 pub fn export_mjpeg_avi(
@@ -45,27 +59,30 @@ pub fn export_mjpeg_avi(
     }
     let w = frames[0].width;
     let h = frames[0].height;
-    let fps_i = fps.round().clamp(1.0, 120.0) as u32;
-    let has_audio = !audio_stereo.is_empty() && audio_sr > 0;
-    let num_frames = frames.len() as u32;
-
-    // Pre-encode JPEG frames in parallel via rayon!
     use rayon::prelude::*;
     let jpeg_frames: Vec<Vec<u8>> = frames
         .par_iter()
-        .map(|s| {
-            let mut rgb = Vec::with_capacity((s.width * s.height * 3) as usize);
-            for px in s.data.chunks_exact(4) {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            let mut buf = Vec::new();
-            let mut enc = JpegEncoder::new_with_quality(&mut buf, jpeg_quality.clamp(50, 98));
-            let _ = enc.encode(&rgb, s.width, s.height, image::ExtendedColorType::Rgb8);
-            buf
-        })
+        .map(|s| encode_surface_jpeg(s, jpeg_quality))
         .collect();
+    export_mjpeg_avi_from_jpegs(path, w, h, &jpeg_frames, fps, audio_stereo, audio_sr)
+}
+
+/// Write an MJPEG-AVI container directly from pre-encoded compact JPEG frames (30-50× less RAM than raw RGBA!).
+pub fn export_mjpeg_avi_from_jpegs(
+    path: &Path,
+    w: u32,
+    h: u32,
+    jpeg_frames: &[Vec<u8>],
+    fps: f32,
+    audio_stereo: &[(f32, f32)],
+    audio_sr: u32,
+) -> Result<usize, String> {
+    if jpeg_frames.is_empty() {
+        return Err("No frames to export".into());
+    }
+    let fps_i = fps.round().clamp(1.0, 120.0) as u32;
+    let has_audio = !audio_stereo.is_empty() && audio_sr > 0;
+    let num_frames = jpeg_frames.len() as u32;
 
     let max_frame_bytes = jpeg_frames.iter().map(|b| b.len() as u32).max().unwrap_or(0);
     let mut pcm_bytes: Vec<u8> = Vec::new();
@@ -359,6 +376,46 @@ pub fn export_video_mp4_or_avi(
 
     let bytes = export_mjpeg_avi(path, frames, fps, audio_stereo, audio_sr, 90)?;
     Ok((path.to_path_buf(), bytes, false))
+}
+
+/// Streaming Animated GIF Writer (encodes each frame directly to disk — ZERO multi-GB RAM buffering!).
+pub struct StreamingGifWriter {
+    path: PathBuf,
+    enc: GifEncoder<BufWriter<File>>,
+    delay_ms: u32,
+}
+
+impl StreamingGifWriter {
+    pub fn new(path: &Path, fps: f32) -> Result<Self, String> {
+        let file = File::create(path).map_err(|e| format!("GIF create failed: {e}"))?;
+        let mut enc = GifEncoder::new_with_speed(BufWriter::new(file), 10);
+        enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        let delay_ms = (1000.0 / fps.clamp(1.0, 50.0)).round() as u32;
+        Ok(Self {
+            path: path.to_path_buf(),
+            enc,
+            delay_ms,
+        })
+    }
+
+    pub fn write_frame(&mut self, surf: Surface) -> Result<(), String> {
+        let img = RgbaImage::from_raw(surf.width, surf.height, surf.data)
+            .ok_or_else(|| "Invalid RGBA frame buffer".to_string())?;
+        let fr = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(self.delay_ms, 1));
+        self.enc.encode_frame(fr).map_err(|e| format!("GIF encode error: {e}"))
+    }
+
+    pub fn finish(self) -> Result<usize, String> {
+        let p = self.path.clone();
+        drop(self.enc);
+        Ok(std::fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0))
+    }
+
+    pub fn abort(self) {
+        let p = self.path.clone();
+        drop(self.enc);
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// Export video frames as an Animated GIF (pure Rust).

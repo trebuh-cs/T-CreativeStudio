@@ -140,9 +140,19 @@ pub fn load_pit(path: &Path) -> Result<(u32, u32, Vec<Layer>), String> {
         let mut raw = Vec::with_capacity(expected_raw);
         dec.read_to_end(&mut raw)
             .map_err(|e| format!("Failed to decompress layer '{}': {e}", meta.name))?;
-        if raw.len() != expected_raw {
-            return Err(format!("Layer '{}' pixel buffer size mismatch", meta.name));
-        }
+        let is_group = matches!(meta.kind, LayerKind::Group { .. });
+        let surf = if is_group {
+            // Group folders hold no pixels — accept both compact 1×1 (4-byte) and legacy full-canvas blobs!
+            if raw.len() != 4 && raw.len() != expected_raw {
+                return Err(format!("Layer '{}' pixel buffer size mismatch", meta.name));
+            }
+            Surface::new(1, 1)
+        } else {
+            if raw.len() != expected_raw {
+                return Err(format!("Layer '{}' pixel buffer size mismatch", meta.name));
+            }
+            Surface::from_rgba_vec(header.width, header.height, raw)
+        };
 
         let mask = if meta.compressed_mask_len > 0 {
             let mut mblob = vec![0u8; meta.compressed_mask_len as usize];
@@ -160,10 +170,7 @@ pub fn load_pit(path: &Path) -> Result<(u32, u32, Vec<Layer>), String> {
             None
         };
 
-        let mut layer = Layer::from_surface(
-            meta.name,
-            Surface::from_rgba_vec(header.width, header.height, raw),
-        );
+        let mut layer = Layer::from_surface(meta.name, surf);
         if meta.id != 0 {
             layer.id = meta.id;
         }

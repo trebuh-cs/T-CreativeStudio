@@ -17,6 +17,8 @@ struct FrameCache {
     map: HashMap<i64, Arc<Surface>>,
     lru: VecDeque<i64>,
     last_good: Arc<Surface>,
+    /// Lowest frame index known to hit EOF/undecodable (prevents infinite 41 FPS EOF retry spin!).
+    eof_floor: Option<i64>,
 }
 
 impl FrameCache {
@@ -29,6 +31,7 @@ impl FrameCache {
             map,
             lru,
             last_good: poster,
+            eof_floor: None,
         }
     }
 
@@ -52,6 +55,25 @@ impl FrameCache {
                     self.map.remove(&old);
                 }
             }
+        }
+    }
+
+    fn mark_eof(&mut self, idx: i64) {
+        self.eof_floor = Some(self.eof_floor.map(|e| e.min(idx)).unwrap_or(idx));
+        let fallback = self.nearest(idx.saturating_sub(1));
+        self.insert(idx, fallback);
+    }
+
+    /// Reclaim ~96 MB of cached frames after idle timeout (keeping only poster frame 0!).
+    fn trim_to_poster(&mut self) {
+        if let Some(poster) = self.map.get(&0).cloned() {
+            self.map.clear();
+            self.map.shrink_to_fit();
+            self.lru.clear();
+            self.lru.shrink_to_fit();
+            self.map.insert(0, poster.clone());
+            self.lru.push_back(0);
+            self.last_good = poster;
         }
     }
 
@@ -119,34 +141,50 @@ impl StreamingVideoHandle {
                 .ok();
         }
 
-        // 2. Persistent Windows Media Foundation Reader worker thread!
+        // 2. Persistent Windows Media Foundation Reader worker thread (auto-releases COM/DXVA after 12s idle!)
         let (req_tx, req_rx) =
             std::sync::mpsc::channel::<(i64, Option<std::sync::mpsc::SyncSender<Arc<Surface>>>)>();
         {
             let p = path.to_path_buf();
             let cache_bg = cache.clone();
+            let cache_idle = cache.clone();
             let pend_bg = pending_idx.clone();
             let fps_bg = fps.max(1.0);
             std::thread::Builder::new()
                 .name("tcs-vid-stream".into())
                 .spawn(move || {
-                    super::win_mf::run_streaming_reader_loop(&p, fps_bg, 960, req_rx, |fidx, maybe_surf| {
-                        // ALWAYS clear pending_idx even on EOF/decode miss so UI never spins at 41 FPS idle!
-                        if let Ok(mut pd) = pend_bg.lock() {
-                            if *pd == Some(fidx) {
-                                *pd = None;
+                    super::win_mf::run_streaming_reader_loop(
+                        &p,
+                        fps_bg,
+                        960,
+                        req_rx,
+                        |fidx, maybe_surf| {
+                            // ALWAYS clear pending_idx even on EOF/decode miss so UI never spins at 41 FPS idle!
+                            if let Ok(mut pd) = pend_bg.lock() {
+                                if *pd == Some(fidx) {
+                                    *pd = None;
+                                }
                             }
-                        }
-                        if let Some(surf) = maybe_surf {
-                            let s = Arc::new(surf);
-                            if let Ok(mut c) = cache_bg.lock() {
-                                c.insert(fidx, s.clone());
+                            if let Some(surf) = maybe_surf {
+                                let s = Arc::new(surf);
+                                if let Ok(mut c) = cache_bg.lock() {
+                                    c.insert(fidx, s.clone());
+                                }
+                                Some(s)
+                            } else {
+                                if let Ok(mut c) = cache_bg.lock() {
+                                    c.mark_eof(fidx);
+                                    return Some(c.nearest(fidx));
+                                }
+                                None
                             }
-                            Some(s)
-                        } else {
-                            None
-                        }
-                    });
+                        },
+                        move || {
+                            if let Ok(mut c) = cache_idle.lock() {
+                                c.trim_to_poster();
+                            }
+                        },
+                    );
                 })
                 .map_err(|e| format!("Failed to spawn streaming video thread: {e}"))?;
         }
@@ -173,15 +211,21 @@ impl StreamingVideoHandle {
     /// Returns cached frame in 0.001ms, or requests background decode + returns nearest cached frame immediately.
     pub fn sample_frame_fast(&self, local_secs: f64) -> Arc<Surface> {
         let max_idx = ((self.duration_secs * self.fps as f64).floor() as i64).max(0);
-        let idx = ((local_secs.max(0.0) * self.fps as f64).round() as i64).clamp(0, max_idx);
+        let mut idx = ((local_secs.max(0.0) * self.fps as f64).round() as i64).clamp(0, max_idx);
 
         if let Ok(mut c) = self.cache.lock() {
+            if let Some(eof) = c.eof_floor {
+                if idx >= eof {
+                    idx = eof.saturating_sub(1);
+                }
+            }
             if let Some(hit) = c.get(idx) {
-                // Pre-warm next frame in background for buttery-smooth sequential playback!
+                // Pre-warm next frame ONLY if strictly before eof_floor & not already cached!
                 #[cfg(windows)]
                 {
                     let next_idx = (idx + 1).min(max_idx);
-                    if !c.map.contains_key(&next_idx) {
+                    let past_eof = c.eof_floor.map(|e| next_idx >= e).unwrap_or(false);
+                    if next_idx > idx && !past_eof && !c.map.contains_key(&next_idx) {
                         if let Ok(mut pd) = self.pending_idx.lock() {
                             if *pd != Some(next_idx) {
                                 *pd = Some(next_idx);
@@ -207,12 +251,32 @@ impl StreamingVideoHandle {
         Arc::new(Surface::new(self.width.max(16), self.height.max(16)))
     }
 
-    /// Synchronous exact frame decode (used for crisp final video export!).
+    /// Synchronous exact frame decode with read-ahead pipelining (`idx + 1` pre-warmed while frame `idx` encodes!).
     pub fn sample_frame_exact(&self, local_secs: f64) -> Arc<Surface> {
         let max_idx = ((self.duration_secs * self.fps as f64).floor() as i64).max(0);
-        let idx = ((local_secs.max(0.0) * self.fps as f64).round() as i64).clamp(0, max_idx);
+        let mut idx = ((local_secs.max(0.0) * self.fps as f64).round() as i64).clamp(0, max_idx);
+
+        let prefetch_next = |cur_idx: i64, next_idx: i64| {
+            #[cfg(windows)]
+            if next_idx > cur_idx && next_idx <= max_idx {
+                if let Ok(c) = self.cache.lock() {
+                    let past_eof = c.eof_floor.map(|e| next_idx >= e).unwrap_or(false);
+                    if !past_eof && !c.map.contains_key(&next_idx) {
+                        let _ = self.req_tx.send((next_idx, None));
+                    }
+                }
+            }
+        };
+
         if let Ok(mut c) = self.cache.lock() {
+            if let Some(eof) = c.eof_floor {
+                if idx >= eof {
+                    idx = eof.saturating_sub(1);
+                }
+            }
             if let Some(hit) = c.get(idx) {
+                drop(c);
+                prefetch_next(idx, (idx + 1).min(max_idx));
                 return hit;
             }
         }
@@ -221,6 +285,7 @@ impl StreamingVideoHandle {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             if self.req_tx.send((idx, Some(tx))).is_ok() {
                 if let Ok(s) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                    prefetch_next(idx, (idx + 1).min(max_idx));
                     return s;
                 }
             }
@@ -233,8 +298,9 @@ impl StreamingVideoHandle {
         self.pending_idx.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
-    /// Retrieve decoded stereo audio once background extraction finishes!
+    /// Transfer decoded stereo audio ONCE when background extraction finishes (frees duplicate PCM Arc
+    /// and guarantees detached audio NEVER re-attaches on the next frame!).
     pub fn audio_if_ready(&self) -> Option<(Arc<Vec<(f32, f32)>>, u32)> {
-        self.audio_ready.lock().ok().and_then(|g| g.clone())
+        self.audio_ready.lock().ok().and_then(|mut g| g.take())
     }
 }

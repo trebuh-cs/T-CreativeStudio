@@ -1785,3 +1785,103 @@ fn test_v260_ssaa_filmic_3d_streaming_mp4_and_big_logo() {
         let _ = std::fs::remove_file(&mp4_path);
     }
 }
+
+#[test]
+fn test_v270_msaa_3d_edges_nv12_speed_and_resource_efficiency() {
+    use std::sync::Arc;
+    use std::time::Instant;
+    use crate::audio::{AudioClip, AudioProject};
+    use crate::studio3d::{render_scene_3d, ExternalTextures3D, Scene3D};
+
+    // 1. 4× RGSS MSAA 3D Cube Edge Smoothness + No Flat-Face Neon Rim Glitch + 720p Speed Benchmark
+    let scene = Scene3D::new_starter();
+    let mut ext = ExternalTextures3D::default();
+    ext.opaque_studio_bg = true;
+    ext.quality_aa = 0; // Live viewport now gets crisp 4× RGSS MSAA!
+
+    // Warm up thread-local scratch buffers
+    let _warm = render_scene_3d(&scene, 640, 360, true, &ext);
+    let t0 = Instant::now();
+    let img_720p = render_scene_3d(&scene, 1280, 720, false, &ext);
+    let ms_3d = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[T-CreativeStudio v2.7 3D 4x RGSS MSAA] 1280x720 rendered in {ms_3d:.2} ms");
+    assert_eq!((img_720p.width, img_720p.height), (1280, 720));
+
+    // Verify smooth anti-aliased edge pixels exist between cube and dark studio sky!
+    let mut partial_edge_px = 0usize;
+    let mut cube_px = 0usize;
+    for y in 120..600u32 {
+        for x in 320..960u32 {
+            let p = img_720p.get_pixel(x, y);
+            // Green cube interior has high G relative to R/B; sky is dark slate (r<30, g<40, b<45)
+            if p[1] > 140 && p[1] > p[0] + 50 {
+                cube_px += 1;
+            } else if p[1] > 45 && p[1] <= 140 && p[1] > p[0] + 10 {
+                partial_edge_px += 1;
+            }
+        }
+    }
+    assert!(cube_px > 5000, "Starter TPX Cube must render cleanly (cube_px={cube_px})");
+    assert!(
+        partial_edge_px > 40,
+        "4x RGSS MSAA must produce smooth intermediate AA edge pixels (got {partial_edge_px})!"
+    );
+
+    // 2. AudioProject Undo/Redo shares PCM via Arc (ZERO multi-GB deep-clone explosion!)
+    let mut ap = AudioProject::new();
+    let big_pcm = vec![(0.25f32, -0.25f32); 44100];
+    ap.tracks[0].clips.push(AudioClip::new(1, "Voice", 0.0, big_pcm));
+    let ptr_before = Arc::clone(&ap.tracks[0].clips[0].samples);
+    ap.push_undo();
+    ap.tracks[0].clips[0].start_secs = 2.5; // Metadata edit must NOT clone PCM!
+    ap.push_undo();
+    assert!(
+        Arc::ptr_eq(&ptr_before, &ap.tracks[0].clips[0].samples),
+        "AudioClip PCM buffer must remain Arc-shared across undo snapshots!"
+    );
+    assert!(ap.undo());
+    assert!(Arc::ptr_eq(&ptr_before, &ap.tracks[0].clips[0].samples));
+
+    // 3. Group layer uses 1x1 (4 bytes) instead of full-canvas RGBA surface, & single-frame doc doesn't duplicate layers!
+    let grp = crate::engine::Layer::new_group("Folder", 1920, 1080);
+    assert_eq!(grp.surface.data.len(), 4, "Group layer must NOT allocate 8.3 MB pixel buffer!");
+    let doc = Document::new_blank("MemCheck", 512, 512, ColorRgba::WHITE);
+    assert!(
+        doc.animation.frames[0].layers.is_empty(),
+        "Single-frame doc must NOT permanently duplicate uncompressed layers in animation.frames[0]!"
+    );
+
+    // 4. Native Windows MF NV12 H.264 Streaming Throughput Benchmark
+    #[cfg(windows)]
+    {
+        let mp4_path = std::env::temp_dir().join("tcs_v270_nv12_bench.mp4");
+        let _ = std::fs::remove_file(&mp4_path);
+        let t_enc = Instant::now();
+        let mut wtr = crate::video::win_mf::NativeMp4StreamWriter::new(
+            &mp4_path,
+            1280,
+            720,
+            30.0,
+            8_000_000,
+            true,
+            44100,
+        )
+        .expect("Open NV12 HW NativeMp4StreamWriter");
+        let audio = vec![(0.04f32, -0.04f32); 44100];
+        for fi in 0..30usize {
+            wtr.write_video_frame(&img_720p, fi).expect("Write 720p NV12 frame");
+            if fi % 4 == 3 || fi == 29 {
+                let target = (((fi + 1) as f64 / 30.0) * 44100.0).round() as usize;
+                wtr.write_audio_up_to(&audio, target);
+            }
+        }
+        let bytes = wtr.finish(&audio, 44100).expect("Finalize 720p NV12 MP4");
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        let enc_fps = 30.0 / (enc_ms / 1000.0);
+        println!(
+            "[T-CreativeStudio v2.7 NV12 H.264+AAC] 30 frames @ 1280x720 encoded in {enc_ms:.1} ms ({enc_fps:.1} fps, {bytes} bytes)"
+        );
+        assert!(bytes > 2048);
+        let _ = std::fs::remove_file(&mp4_path);
+    }
+}
