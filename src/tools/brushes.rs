@@ -949,15 +949,27 @@ fn stamp_procedural_dab(
                     if dist > r + 0.5 {
                         continue;
                     }
-                    let edge = ((r + 0.5 - dist) / 0.9).clamp(0.0, 1.0);
+                    let edge = if !ctx.antialiasing {
+                        if dist <= r { 1.0 } else { 0.0 }
+                    } else {
+                        let inner_r = r * ctx.hardness.clamp(0.0, 1.0);
+                        let feather = (r - inner_r).max(0.9);
+                        if dist <= inner_r {
+                            1.0
+                        } else {
+                            let u = ((r + 0.5 - dist) / (feather + 0.5)).clamp(0.0, 1.0);
+                            u * u * (3.0 - 2.0 * u)
+                        }
+                    };
                     (edge, color)
                 }
                 BrushPreset::SoftKneadedEraser => {
                     if dist > r + 0.5 {
                         continue;
                     }
-                    let t = ((r + 0.5 - dist) / (r + 0.5)).clamp(0.0, 1.0);
-                    (t * t * 0.35 * press_op, color)
+                    let inner_r = r * (ctx.hardness.clamp(0.0, 1.0) * 0.5);
+                    let t = ((r + 0.5 - dist) / (r + 0.5 - inner_r).max(0.5)).clamp(0.0, 1.0);
+                    (t * t * 0.45 * press_op, color)
                 }
                 BrushPreset::SketchGrainEraser => {
                     if dist > r + 0.5 {

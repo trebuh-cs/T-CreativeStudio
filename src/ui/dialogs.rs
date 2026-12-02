@@ -303,7 +303,77 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut V
     render_effect_dialog(ctx, app);
     render_jpeg_dialog(ctx, app);
     render_about_dialog(ctx, app);
+    render_paste_expand_dialog(ctx, app);
     render_quit_confirm_dialog(ctx, app);
+}
+
+/// Classic Paint.NET "Image is larger than canvas" Paste prompt (`Expand Canvas` / `Keep Canvas Size` / `Cancel`)!
+fn render_paste_expand_dialog(ctx: &egui::Context, app: &mut PaintItApp) {
+    let Some((surf, into_new_layer)) = app.paste_expand_dialog.take() else {
+        return;
+    };
+    let (doc_w, doc_h) = app
+        .active_doc()
+        .map(|d| (d.width, d.height))
+        .unwrap_or((1280, 720));
+    let (pw, ph) = (surf.width, surf.height);
+    let mut choice: Option<u8> = None; // 1 = Expand, 2 = Keep, 3 = Cancel
+    let mut open = true;
+
+    Window::new("Paste — Image Larger Than Canvas")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(370.0);
+            ui.label(
+                RichText::new(format!(
+                    "The clipboard image ({pw} × {ph} px) is larger than the current canvas ({doc_w} × {doc_h} px)."
+                ))
+                .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "In both modes, you can immediately scale, move, and rotate the pasted image with 8 side/corner handles!",
+                )
+                .size(11.0)
+                .color(TPX_MINT),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Expand Canvas")
+                                .strong()
+                                .color(Color32::from_rgb(12, 20, 16)),
+                        )
+                        .fill(TPX_EMERALD),
+                    )
+                    .clicked()
+                {
+                    choice = Some(1);
+                }
+                if ui.button(RichText::new("Keep Canvas Size").strong()).clicked() {
+                    choice = Some(2);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(3);
+                }
+            });
+        });
+
+    if !open {
+        choice = Some(3);
+    }
+    match choice {
+        Some(1) => app.start_paste_surface(surf, into_new_layer, true),
+        Some(2) => app.start_paste_surface(surf, into_new_layer, false),
+        None => app.paste_expand_dialog = Some((surf, into_new_layer)),
+        Some(_) => {}
+    }
 }
 
 fn bg_mode_color(mode: NewBgMode, primary: ColorRgba, secondary: ColorRgba) -> ColorRgba {

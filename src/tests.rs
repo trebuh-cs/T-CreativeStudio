@@ -163,13 +163,15 @@ fn test_tools_brush_fill_gradient_shapes_curve_text() {
                 secondary: ColorRgba::BLACK,
                 kind,
                 mode: GradientMode::Color,
+                repeat: crate::tools::GradientRepeat::NoRepeat,
+                alpha_blending: true,
                 swapped: false,
             },
         );
         assert_eq!(out.get_pixel(10, 10)[3], 255);
     }
 
-    // All 9 shape kinds + Cubic Bézier Curve
+    // All 15 Paint.NET shape kinds + Cubic Bézier Curve
     for kind in ShapeKind::ALL {
         let mut s = Surface::new(120, 120);
         let s_sel = Selection::new(120, 120);
@@ -178,13 +180,18 @@ fn test_tools_brush_fill_gradient_shapes_curve_text() {
             &s_sel,
             &InteractiveShape {
                 rect: [20.0, 20.0, 100.0, 100.0],
+                angle: 0.0,
+                pivot_offset: [0.0, 0.0],
                 kind,
                 draw_mode: ShapeDrawMode::FilledWithOutline,
                 stroke_color: ColorRgba::BLACK,
                 fill_color: ColorRgba::TPX_MINT,
                 stroke_width: 3.0,
                 corner_radius: 10.0,
+                dash_style: DashStyle::Solid,
                 antialiasing: true,
+                alpha_blending: true,
+                swapped: false,
                 editing_layer_idx: None,
             },
         );
@@ -203,6 +210,8 @@ fn test_tools_brush_fill_gradient_shapes_curve_text() {
             arrow_start: true,
             arrow_end: true,
             antialiasing: true,
+            alpha_blending: true,
+            swapped: false,
             spline_mode: true,
         },
     );
@@ -444,11 +453,13 @@ fn test_masks_clipping_styles_groups_smart_layers_and_pit_v2() {
         bold: true,
         italic: false,
         underline: false,
+        strikethrough: false,
         align: TextAlign::Left,
         antialiasing: true,
     });
     doc.add_shape_layer(ShapeLayerData {
         rect: [40.0, 30.0, 120.0, 90.0],
+        angle: 0.0,
         kind: ShapeKind::Star5,
         draw_mode: ShapeDrawMode::FilledWithOutline,
         stroke_color: ColorRgba::BLACK,
@@ -632,6 +643,8 @@ fn test_v030_fast_line_curve_spline_benchmark() {
         arrow_start: false,
         arrow_end: true,
         antialiasing: true,
+        alpha_blending: true,
+        swapped: false,
         spline_mode: true,
     };
 
@@ -1884,4 +1897,192 @@ fn test_v270_msaa_3d_edges_nv12_speed_and_resource_efficiency() {
         assert!(bytes > 2048);
         let _ = std::fs::remove_file(&mp4_path);
     }
+}
+
+#[test]
+fn test_v280_paintnet_basic_tools_parity() {
+    use crate::tools::{
+        apply_box_corner_drag, apply_box_edge_drag, apply_box_rotate_around_pivot,
+        snap_angle_15deg, FillPattern, FloatingPixels, FloatingSelection, GradientRepeat,
+        TransformSampling,
+    };
+
+    // 1. Exact Paint.NET 8-handle Opposite-Edge & Opposite-Corner Scaling + Shift Aspect Lock + Custom Pivot Rotation!
+    let mut center = [100.0f32, 100.0];
+    let mut size = [80.0f32, 40.0]; // left=60, right=140, top=80, bottom=120
+    // Drag Right edge (1) to x=180 -> Left edge MUST stay anchored at x=60 -> width=120, center.x=120!
+    apply_box_edge_drag(&mut center, &mut size, 0.0, 1, [180.0, 100.0]);
+    assert!((size[0] - 120.0).abs() < 1e-3 && (center[0] - 120.0).abs() < 1e-3);
+    assert!((size[1] - 40.0).abs() < 1e-3);
+
+    // Drag Bottom-Right corner (2) with Shift aspect lock (2:1) -> Top-Left (60, 80) MUST stay anchored!
+    let mut c2 = [100.0f32, 100.0];
+    let mut s2 = [80.0f32, 40.0];
+    apply_box_corner_drag(&mut c2, &mut s2, 0.0, 2, [220.0, 140.0], true, 2.0);
+    assert!((s2[0] - 160.0).abs() < 1e-3 && (s2[1] - 80.0).abs() < 1e-3);
+    assert!((c2[0] - s2[0] * 0.5 - 60.0).abs() < 1e-3, "Top-left X must stay anchored!");
+    assert!((c2[1] - s2[1] * 0.5 - 80.0).abs() < 1e-3, "Top-left Y must stay anchored!");
+
+    // Custom pivot rotation: rotate 90° around world pivot (100, 50) -> center (100, 100) orbits to (50, 50), pivot stays fixed!
+    let mut cp = [100.0f32, 100.0];
+    let mut piv_off = [0.0f32, -50.0]; // world pivot = (100, 50)
+    let mut ang = 0.0f32;
+    let target_90 = snap_angle_15deg(88.0f32.to_radians());
+    assert!((target_90.to_degrees() - 90.0).abs() < 1e-3);
+    apply_box_rotate_around_pivot(&mut cp, &mut piv_off, &mut ang, target_90);
+    assert!((cp[0] + piv_off[0] - 100.0).abs() < 1e-2 && (cp[1] + piv_off[1] - 50.0).abs() < 1e-2);
+    assert!((cp[0] - 50.0).abs() < 1e-2 && (cp[1] - 50.0).abs() < 1e-2);
+
+    // 2. FloatingPixels Nearest vs Bilinear + Flip H + Live sync_selection marching ants!
+    let mut patch = Surface::new(4, 4);
+    for y in 0..4 {
+        for x in 0..4 {
+            patch.set_pixel(x, y, if x < 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+        }
+    }
+    let fp = FloatingPixels {
+        pixels: patch,
+        orig_bounds: IntRect::new(20, 20, 4, 4),
+        center: [60.0, 60.0],
+        size: [40.0, 40.0],
+        angle: 0.0,
+        pivot_offset: [0.0, 0.0],
+        flip_h: true,
+        flip_v: false,
+        sampling: TransformSampling::Nearest,
+        orig_sel_mask: None,
+        orig_mask_dims: (128, 128),
+        layer_backup: Surface::new(128, 128),
+        layer_index: 0,
+        is_paste: true,
+        is_new_layer_paste: false,
+    };
+    let mut dst = Surface::new(128, 128);
+    fp.render_into(&mut dst);
+    // Because flip_h = true, left half (x=45) MUST be pure crisp blue [0,0,255,255] with Nearest sampling!
+    assert_eq!(dst.get_pixel(45, 60), [0, 0, 255, 255]);
+    assert_eq!(dst.get_pixel(75, 60), [255, 0, 0, 255]);
+    let mut live_sel = Selection::new(128, 128);
+    fp.sync_selection(&mut live_sel);
+    assert!(live_sel.contains(60, 60) && !live_sel.contains(10, 10));
+
+    // 3. FloatingSelection affine transform (Move Selection 8-handle parity!)
+    let mut fs_sel = Selection::new(128, 128);
+    fs_sel.select_rect(IntRect::new(10, 10, 20, 20), SelectionCombineMode::Replace);
+    let mut fs = FloatingSelection::from_selection(&fs_sel).expect("FloatingSelection");
+    fs.center = [80.0, 80.0];
+    fs.size = [40.0, 20.0];
+    fs.apply_to(&mut fs_sel);
+    assert!(fs_sel.contains(80, 80) && !fs_sel.contains(15, 15));
+
+    // 4. Rotated Shapes + DashStyle + New Shapes (Heart, Cross, Lightning)
+    let mut sh_surf = Surface::new(128, 128);
+    shapes::render_shape(
+        &mut sh_surf,
+        &Selection::new(128, 128),
+        &InteractiveShape {
+            rect: [30.0, 30.0, 98.0, 98.0],
+            angle: 30.0f32.to_radians(),
+            pivot_offset: [0.0, 0.0],
+            kind: ShapeKind::Heart,
+            draw_mode: ShapeDrawMode::FilledWithOutline,
+            stroke_color: ColorRgba::BLACK,
+            fill_color: ColorRgba::from_rgb(240, 40, 90),
+            stroke_width: 3.0,
+            corner_radius: 8.0,
+            dash_style: DashStyle::Dashed,
+            antialiasing: true,
+            alpha_blending: true,
+            swapped: false,
+            editing_layer_idx: None,
+        },
+    );
+    assert!(sh_surf.get_pixel(64, 64)[0] > 180, "Rotated Heart center must be filled!");
+
+    // 5. GradientRepeat::Mirror & Wrap
+    let g_base = Surface::filled(120, 40, ColorRgba::WHITE);
+    let mut g_out = Surface::new(120, 40);
+    gradient::render_gradient(
+        &g_base,
+        &mut g_out,
+        &Selection::new(120, 40),
+        &InteractiveGradient {
+            start: [0.0, 20.0],
+            end: [40.0, 20.0],
+            primary: ColorRgba::BLACK,
+            secondary: ColorRgba::WHITE,
+            kind: GradientKind::Linear,
+            mode: GradientMode::Color,
+            repeat: GradientRepeat::Mirror,
+            alpha_blending: true,
+            swapped: false,
+        },
+    );
+    // At x=0 (t=0) black; x=40 (t=1) white; x=80 (mirror t=2 -> 0) black again!
+    assert!(g_out.get_pixel(1, 20)[0] < 30);
+    assert!(g_out.get_pixel(40, 20)[0] > 225);
+    assert!(g_out.get_pixel(80, 20)[0] < 30);
+
+    // 6. Patterned Paint Bucket (Checkerboard using Primary + Secondary!)
+    let mut b_surf = Surface::filled(32, 32, ColorRgba::WHITE);
+    let sample_copy = b_surf.clone();
+    let b_dirty = fill::paint_bucket_fill_patterned(
+        &mut b_surf,
+        &sample_copy,
+        &Selection::new(32, 32),
+        16,
+        16,
+        ColorRgba::from_rgb(255, 0, 0),
+        ColorRgba::from_rgb(0, 255, 0),
+        FillPattern::Checkerboard,
+        10.0,
+        FloodMode::Contiguous,
+        true,
+        0,
+        0,
+    );
+    assert!(!b_dirty.is_empty());
+    let has_red = b_surf.data.chunks_exact(4).any(|p| p == [255, 0, 0, 255]);
+    let has_green = b_surf.data.chunks_exact(4).any(|p| p == [0, 255, 0, 255]);
+    assert!(has_red && has_green, "Checkerboard Paint Bucket must alternate Primary & Secondary colors!");
+
+    // 7. Translucent Pencil skip_first (zero double-blending at segment joints!)
+    let mut p_surf = Surface::new(32, 32);
+    let p_sel = Selection::new(32, 32);
+    let semi = ColorRgba::new(255, 0, 0, 128);
+    raster::stroke_pencil_segment_ex(&mut p_surf, &p_sel, [2, 10], [8, 10], semi, true, false);
+    raster::stroke_pencil_segment_ex(&mut p_surf, &p_sel, [8, 10], [14, 10], semi, true, true);
+    assert_eq!(p_surf.get_pixel(8, 10)[3], 128, "Joint pixel (8,10) must NOT double-blend!");
+
+    // 8. Text strikethrough + multi-line caret measurement!
+    let mut t_surf = Surface::new(220, 120);
+    text::render_text_ex(
+        &mut t_surf,
+        &Selection::new(220, 120),
+        "Line 1\nLine 2",
+        [10.0, 10.0],
+        ColorRgba::BLACK,
+        "Segoe UI",
+        24.0,
+        false,
+        false,
+        false,
+        true,
+        TextAlign::Left,
+        true,
+        true,
+    );
+    let (caret_line2, lh, bounds) = text::measure_text_caret_and_bounds(
+        "Line 1\nLine 2",
+        9,
+        [10.0, 10.0],
+        "Segoe UI",
+        24.0,
+        false,
+        false,
+        TextAlign::Left,
+    );
+    assert!(caret_line2[1] >= 10.0 + lh - 1.0, "Caret on Line 2 must advance vertically!");
+    assert!(bounds[3] > bounds[1] + lh * 1.5);
+    assert!(t_surf.data.iter().skip(3).step_by(4).any(|&a| a > 0));
 }

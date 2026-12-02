@@ -237,7 +237,81 @@ pub fn paint_bucket_fill_smart(
         dilate_mask(&mut mask, w, h, expand_px.min(4));
     }
 
-    let px = fill_color.to_array();
+    paint_mask_with_pattern(target_surface, selection, &mask, fill_color, fill_color, super::FillPattern::Solid, alpha_blending)
+}
+
+/// Smart Paint Bucket with Paint.NET Fill Patterns (Solid, Hatch, Crosshatch, Checkerboard, Polka Dots)!
+#[allow(clippy::too_many_arguments)]
+pub fn paint_bucket_fill_patterned(
+    target_surface: &mut Surface,
+    sample_surface: &Surface,
+    selection: &Selection,
+    seed_x: u32,
+    seed_y: u32,
+    primary_color: ColorRgba,
+    secondary_color: ColorRgba,
+    pattern: super::FillPattern,
+    tolerance: f32,
+    flood_mode: FloodMode,
+    alpha_blending: bool,
+    close_gap_px: u32,
+    expand_px: u32,
+) -> IntRect {
+    if pattern == super::FillPattern::Solid {
+        return paint_bucket_fill_smart(
+            target_surface,
+            sample_surface,
+            selection,
+            seed_x,
+            seed_y,
+            primary_color,
+            tolerance,
+            flood_mode,
+            alpha_blending,
+            close_gap_px,
+            expand_px,
+        );
+    }
+    let w = sample_surface.width as usize;
+    let h = sample_surface.height as usize;
+    if seed_x >= sample_surface.width || seed_y >= sample_surface.height {
+        return IntRect::default();
+    }
+    if !selection.contains(seed_x, seed_y) {
+        return IntRect::default();
+    }
+    let mut mask = compute_flood_mask(
+        sample_surface,
+        seed_x,
+        seed_y,
+        tolerance,
+        flood_mode,
+        Some(selection),
+    );
+    if expand_px > 0 {
+        dilate_mask(&mut mask, w, h, expand_px.min(4));
+    }
+    paint_mask_with_pattern(
+        target_surface,
+        selection,
+        &mask,
+        primary_color,
+        secondary_color,
+        pattern,
+        alpha_blending,
+    )
+}
+
+fn paint_mask_with_pattern(
+    target_surface: &mut Surface,
+    selection: &Selection,
+    mask: &[u8],
+    primary: ColorRgba,
+    secondary: ColorRgba,
+    pattern: super::FillPattern,
+    alpha_blending: bool,
+) -> IntRect {
+    let w = target_surface.width as usize;
     let mut min_x = target_surface.width;
     let mut min_y = target_surface.height;
     let mut max_x = 0u32;
@@ -253,6 +327,7 @@ pub fn paint_bucket_fill_smart(
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
+                let px = pattern.pick_color(x, y, primary, secondary).to_array();
                 if alpha_blending {
                     target_surface.blend_pixel(x, y, px);
                 } else {

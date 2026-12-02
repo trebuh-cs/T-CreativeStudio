@@ -4,9 +4,10 @@ use crate::app::{AppAction, PaintItApp};
 use crate::effects::{procedural::ProceduralTexKind, CurveChannel, DitherMode, EffectConfig};
 use crate::engine::{AlignKind, ColorRgba, SelectionCombineMode};
 use crate::tools::{
-    text::system_fonts, BooleanOp, BrushPreset, DashStyle, FloodMode, GradientKind, GradientMode,
-    LiquifyMode, LogoShapeKind, PickerSampleMode, ShapeDrawMode, ShapeKind, SymmetryMode,
-    TextAlign, ToolId, VectorEditMode,
+    text::system_fonts, BooleanOp, BrushPreset, DashStyle, FillPattern, FloodMode, GradientKind,
+    GradientMode, GradientRepeat, LiquifyMode, LogoShapeKind, PickerAfterClick, PickerSampleMode,
+    RecolorSamplingMode, SelectionConstraint, ShapeDrawMode, ShapeKind, SymmetryMode, TextAlign,
+    ToolId, TransformSampling, VectorEditMode,
 };
 
 use super::{TPX_EMERALD, TPX_MINT};
@@ -1122,20 +1123,64 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
             ToolId::RectSelect | ToolId::EllipseSelect | ToolId::LassoSelect => {
                 ui.label("Mode:");
                 ComboBox::from_id_salt("sel_combine_mode")
+                    .width(96.0)
                     .selected_text(app.tool_settings.selection_mode.name())
                     .show_ui(ui, |ui| {
                         for m in SelectionCombineMode::ALL {
                             ui.selectable_value(&mut app.tool_settings.selection_mode, m, m.name());
                         }
                     });
+                if matches!(app.active_tool, ToolId::RectSelect | ToolId::EllipseSelect) {
+                    ComboBox::from_id_salt("sel_constraint")
+                        .width(96.0)
+                        .selected_text(app.tool_settings.selection_constraint.name())
+                        .show_ui(ui, |ui| {
+                            for c in SelectionConstraint::ALL {
+                                ui.selectable_value(
+                                    &mut app.tool_settings.selection_constraint,
+                                    c,
+                                    c.name(),
+                                );
+                            }
+                        });
+                    if app.tool_settings.selection_constraint != SelectionConstraint::Normal {
+                        let suffix = if app.tool_settings.selection_constraint == SelectionConstraint::FixedSize {
+                            " px"
+                        } else {
+                            ""
+                        };
+                        ui.add(
+                            egui::DragValue::new(&mut app.tool_settings.selection_fixed_w)
+                                .range(1.0..=16384.0)
+                                .prefix("W:")
+                                .suffix(suffix),
+                        );
+                        if ui.small_button("⇄").on_hover_text("Swap Width and Height").clicked() {
+                            std::mem::swap(
+                                &mut app.tool_settings.selection_fixed_w,
+                                &mut app.tool_settings.selection_fixed_h,
+                            );
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut app.tool_settings.selection_fixed_h)
+                                .range(1.0..=16384.0)
+                                .prefix("H:")
+                                .suffix(suffix),
+                        );
+                    }
+                }
                 if app.active_doc().map(|d| d.selection.is_active()).unwrap_or(false) {
-                    if ui.small_button("Refine Selection...").clicked() {
+                    if ui.small_button("Crop to Sel").on_hover_text("Crop canvas to selection (Ctrl+Shift+X)").clicked() {
+                        actions.push(AppAction::CropToSelection);
+                    }
+                    if ui.small_button("Refine...").clicked() {
                         actions.push(AppAction::OpenRefineSelectionDialog);
                     }
                 }
             }
             ToolId::MagicWand => {
                 ComboBox::from_id_salt("wand_combine")
+                    .width(96.0)
                     .selected_text(app.tool_settings.selection_mode.name())
                     .show_ui(ui, |ui| {
                         for m in SelectionCombineMode::ALL {
@@ -1145,22 +1190,45 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Contiguous, "Contiguous");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Global, "Global");
                 ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
+                ui.selectable_value(&mut app.tool_settings.wand_sample_all, false, "Layer")
+                    .on_hover_text("Sample colors from the active layer only");
+                ui.selectable_value(&mut app.tool_settings.wand_sample_all, true, "Image")
+                    .on_hover_text("Sample colors from the merged image (all visible layers)");
+                if app.active_doc().map(|d| d.selection.is_active()).unwrap_or(false) {
+                    if ui.small_button("Crop to Sel").clicked() {
+                        actions.push(AppAction::CropToSelection);
+                    }
+                    if ui.small_button("Refine...").clicked() {
+                        actions.push(AppAction::OpenRefineSelectionDialog);
+                    }
+                }
             }
             ToolId::PaintBucket => {
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Contiguous, "Contiguous");
                 ui.selectable_value(&mut app.tool_settings.flood_mode, FloodMode::Global, "Global");
                 ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
+                ComboBox::from_id_salt("bucket_pattern")
+                    .width(110.0)
+                    .selected_text(app.tool_settings.bucket_pattern.name())
+                    .show_ui(ui, |ui| {
+                        for pat in FillPattern::ALL {
+                            ui.selectable_value(&mut app.tool_settings.bucket_pattern, pat, pat.name());
+                        }
+                    });
                 ui.checkbox(&mut app.tool_settings.bucket_sample_all, "All Layers")
                     .on_hover_text("Sample line-art from all visible layers while filling cleanly on active Color Layer!");
-                ui.add(egui::DragValue::new(&mut app.tool_settings.bucket_close_gap).range(0..=6).prefix("CloseGap:").suffix("px"))
+                ui.add(egui::DragValue::new(&mut app.tool_settings.bucket_close_gap).range(0..=6).prefix("Gap:").suffix("px"))
                     .on_hover_text("Auto-close tiny gaps in hand-drawn line art!");
-                ui.add(egui::DragValue::new(&mut app.tool_settings.bucket_expand_px).range(0..=4).prefix("Expand:").suffix("px"))
+                ui.add(egui::DragValue::new(&mut app.tool_settings.bucket_expand_px).range(0..=4).prefix("Exp:").suffix("px"))
                     .on_hover_text("Expand fill slightly under anti-aliased lines (zero white halos!)");
-                ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha");
+                ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal")
+                    .on_hover_text("Blend color over existing pixels using alpha");
+                ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite")
+                    .on_hover_text("Replace destination RGBA directly (Paint.NET Overwrite mode)");
             }
             ToolId::Paintbrush => {
                 ComboBox::from_id_salt("quick_brush_preset")
-                    .width(155.0)
+                    .width(142.0)
                     .selected_text(app.tool_settings.brush_preset.name())
                     .show_ui(ui, |ui| {
                         for p in BrushPreset::ALL_DRAW {
@@ -1182,6 +1250,11 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                         .text("Size"),
                 );
                 ui.add(
+                    egui::Slider::new(&mut app.tool_settings.hardness, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Hard"),
+                );
+                ui.add(
                     egui::Slider::new(&mut app.tool_settings.brush_opacity, 0.05..=1.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
                         .text("Flow"),
@@ -1191,9 +1264,12 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
                         .text("Smooth"),
                 );
+                ui.checkbox(&mut app.tool_settings.antialiasing, "AA");
+                ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal");
+                ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite");
                 ui.checkbox(&mut app.tool_settings.velocity_pressure, "Taper");
                 ComboBox::from_id_salt("brush_sym")
-                    .width(115.0)
+                    .width(102.0)
                     .selected_text(app.tool_settings.symmetry.name())
                     .show_ui(ui, |ui| {
                         for s in SymmetryMode::ALL {
@@ -1206,7 +1282,7 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
             }
             ToolId::Eraser => {
                 ComboBox::from_id_salt("quick_eraser_preset")
-                    .width(155.0)
+                    .width(148.0)
                     .selected_text(app.tool_settings.eraser_preset.name())
                     .show_ui(ui, |ui| {
                         for p in BrushPreset::ALL_ERASERS {
@@ -1221,10 +1297,16 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                         .text("Size"),
                 );
                 ui.add(
+                    egui::Slider::new(&mut app.tool_settings.hardness, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Hard"),
+                );
+                ui.add(
                     egui::Slider::new(&mut app.tool_settings.brush_opacity, 0.05..=1.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
                         .text("Strength"),
                 );
+                ui.checkbox(&mut app.tool_settings.antialiasing, "AA");
                 if app.tool_settings.eraser_preset == BrushPreset::BackgroundSmartEraser {
                     ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 2.0..=80.0).text("Tol %"));
                 }
@@ -1235,12 +1317,38 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                         .logarithmic(true)
                         .text("Size"),
                 );
+                ui.add(
+                    egui::Slider::new(&mut app.tool_settings.hardness, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Hard"),
+                );
                 if app.active_tool == ToolId::Recolor {
                     ui.add(egui::Slider::new(&mut app.tool_settings.tolerance, 0.0..=100.0).text("Tol %"));
-                } else if let Some(anchor) = app.clone_anchor {
-                    ui.label(RichText::new(format!("Source: ({:.0}, {:.0})", anchor[0], anchor[1])).color(TPX_EMERALD));
+                    ComboBox::from_id_salt("recolor_sampling")
+                        .width(126.0)
+                        .selected_text(app.tool_settings.recolor_mode.name())
+                        .show_ui(ui, |ui| {
+                            for m in RecolorSamplingMode::ALL {
+                                ui.selectable_value(&mut app.tool_settings.recolor_mode, m, m.name());
+                            }
+                        });
+                    ui.checkbox(&mut app.tool_settings.antialiasing, "AA");
+                    ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal");
+                    ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite");
                 } else {
-                    ui.label(RichText::new("Ctrl+Click to pick clean source point").weak());
+                    if app.active_tool == ToolId::CloneStamp {
+                        ui.checkbox(&mut app.tool_settings.clone_aligned, "Aligned")
+                            .on_hover_text("Keep the same source-to-target offset across strokes (Paint.NET default)");
+                        ui.checkbox(&mut app.tool_settings.clone_sample_all, "All Layers")
+                            .on_hover_text("Sample clone pixels from merged image (all visible layers)");
+                        ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal");
+                        ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite");
+                    }
+                    if let Some(anchor) = app.clone_anchor {
+                        ui.label(RichText::new(format!("Src: ({:.0},{:.0})", anchor[0], anchor[1])).color(TPX_EMERALD));
+                    } else {
+                        ui.label(RichText::new("Ctrl+Click or Alt+Click to pick source").weak());
+                    }
                 }
             }
             ToolId::ContentAwareRemove => {
@@ -1283,16 +1391,34 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 );
             }
             ToolId::Pencil => {
-                ui.checkbox(&mut app.tool_settings.alpha_blending, "Alpha Blend");
-                ui.label(RichText::new("1px crisp pixel-art pencil").weak());
+                ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal");
+                ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite");
+                ui.label(RichText::new("1px crisp pixel-art pencil · Shift+Click for straight lines").weak());
             }
             ToolId::ColorPicker => {
-                ui.selectable_value(&mut app.tool_settings.picker_sample_mode, PickerSampleMode::Image, "Image (Merged)");
-                ui.selectable_value(&mut app.tool_settings.picker_sample_mode, PickerSampleMode::Layer, "Active Layer");
-                ui.checkbox(&mut app.tool_settings.picker_switch_back, "Auto-return");
+                ui.selectable_value(&mut app.tool_settings.picker_sample_mode, PickerSampleMode::Image, "Image");
+                ui.selectable_value(&mut app.tool_settings.picker_sample_mode, PickerSampleMode::Layer, "Layer");
+                ui.separator();
+                ui.label("Sample:");
+                ui.selectable_value(&mut app.tool_settings.picker_sample_radius, 0, "1×1");
+                ui.selectable_value(&mut app.tool_settings.picker_sample_radius, 1, "3×3");
+                ui.selectable_value(&mut app.tool_settings.picker_sample_radius, 2, "5×5");
+                ui.separator();
+                ui.label("After click:");
+                ComboBox::from_id_salt("picker_after_click")
+                    .width(122.0)
+                    .selected_text(app.tool_settings.picker_after_click.name())
+                    .show_ui(ui, |ui| {
+                        for a in PickerAfterClick::ALL {
+                            if ui.selectable_value(&mut app.tool_settings.picker_after_click, a, a.name()).changed() {
+                                app.tool_settings.picker_switch_back = a == PickerAfterClick::PreviousTool;
+                            }
+                        }
+                    });
             }
             ToolId::Gradient => {
                 ComboBox::from_id_salt("grad_kind")
+                    .width(110.0)
                     .selected_text(app.tool_settings.gradient_kind.name())
                     .show_ui(ui, |ui| {
                         for k in GradientKind::ALL {
@@ -1304,12 +1430,29 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Color, "Color").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
-                if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Transparency, "Transparency").changed() {
+                if ui.selectable_value(&mut app.tool_settings.gradient_mode, GradientMode::Transparency, "Alpha").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                ComboBox::from_id_salt("grad_repeat")
+                    .width(116.0)
+                    .selected_text(app.tool_settings.gradient_repeat.name())
+                    .show_ui(ui, |ui| {
+                        for rep in GradientRepeat::ALL {
+                            if ui.selectable_value(&mut app.tool_settings.gradient_repeat, rep, rep.name()).changed() {
+                                actions.push(AppAction::RefreshInteractiveOverlay);
+                            }
+                        }
+                    });
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
             }
             ToolId::Shapes => {
                 ComboBox::from_id_salt("shape_kind")
+                    .width(120.0)
                     .selected_text(app.tool_settings.shape_kind.name())
                     .show_ui(ui, |ui| {
                         for k in ShapeKind::ALL {
@@ -1319,6 +1462,7 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                         }
                     });
                 ComboBox::from_id_salt("shape_draw_mode")
+                    .width(110.0)
                     .selected_text(app.tool_settings.shape_draw_mode.name())
                     .show_ui(ui, |ui| {
                         for m in ShapeDrawMode::ALL {
@@ -1330,15 +1474,41 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.add(egui::Slider::new(&mut app.tool_settings.brush_width, 1.0..=100.0).text("Stroke")).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
+                ComboBox::from_id_salt("shape_dash")
+                    .width(86.0)
+                    .selected_text(app.tool_settings.dash_style.name())
+                    .show_ui(ui, |ui| {
+                        for d in DashStyle::ALL {
+                            if ui.selectable_value(&mut app.tool_settings.dash_style, d, d.name()).changed() {
+                                actions.push(AppAction::RefreshInteractiveOverlay);
+                            }
+                        }
+                    });
                 if app.tool_settings.shape_kind == ShapeKind::RoundedRectangle {
                     if ui.add(egui::Slider::new(&mut app.tool_settings.corner_radius, 0.0..=120.0).text("Radius")).changed() {
                         actions.push(AppAction::RefreshInteractiveOverlay);
                     }
                 }
+                if let Some(sh) = &mut app.interactive_shape {
+                    let mut deg = sh.angle.to_degrees();
+                    if ui.add(egui::DragValue::new(&mut deg).speed(1.0).prefix("Rot:").suffix("°")).changed() {
+                        sh.angle = deg.to_radians();
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+                if ui.checkbox(&mut app.tool_settings.antialiasing, "AA").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
                 ui.checkbox(&mut app.tool_settings.create_smart_layers, "Editable Layer");
             }
             ToolId::LineCurve => {
-                if ui.selectable_value(&mut app.tool_settings.curve_spline_mode, true, "Spline (Smooth)").changed() {
+                if ui.selectable_value(&mut app.tool_settings.curve_spline_mode, true, "Spline").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 if ui.selectable_value(&mut app.tool_settings.curve_spline_mode, false, "Cubic Bezier").changed() {
@@ -1348,6 +1518,7 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 ComboBox::from_id_salt("curve_dash")
+                    .width(86.0)
                     .selected_text(app.tool_settings.dash_style.name())
                     .show_ui(ui, |ui| {
                         for d in DashStyle::ALL {
@@ -1356,10 +1527,19 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                             }
                         }
                     });
-                if ui.checkbox(&mut app.tool_settings.arrow_start, "Start Arrow").changed() {
+                if ui.checkbox(&mut app.tool_settings.arrow_start, "Start ◀").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
-                if ui.checkbox(&mut app.tool_settings.arrow_end, "End Arrow").changed() {
+                if ui.checkbox(&mut app.tool_settings.arrow_end, "End ▶").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.checkbox(&mut app.tool_settings.antialiasing, "AA").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
             }
@@ -1470,6 +1650,9 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.toggle_value(&mut app.tool_settings.font_underline, RichText::new("U").underline()).changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
+                if ui.toggle_value(&mut app.tool_settings.font_strikethrough, RichText::new("S").strikethrough()).changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
                 if ui.selectable_value(&mut app.tool_settings.text_align, TextAlign::Left, "L").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
@@ -1477,6 +1660,15 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 if ui.selectable_value(&mut app.tool_settings.text_align, TextAlign::Right, "R").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.checkbox(&mut app.tool_settings.antialiasing, "AA").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, true, "Normal").changed() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                if ui.selectable_value(&mut app.tool_settings.alpha_blending, false, "Overwrite").changed() {
                     actions.push(AppAction::RefreshInteractiveOverlay);
                 }
                 ui.checkbox(&mut app.tool_settings.create_smart_layers, "Editable Layer");
@@ -1494,8 +1686,89 @@ fn render_tool_options_bar(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<
                 if ui.button("100%").clicked() {
                     actions.push(AppAction::Zoom100);
                 }
+                ui.label(RichText::new("Click to zoom in · Right-click out · Drag box to fit").weak());
             }
-            ToolId::Pan | ToolId::MoveSelectedPixels | ToolId::MoveSelection | ToolId::PerspectiveWarp => {
+            ToolId::MoveSelectedPixels => {
+                ui.label("Quality:");
+                for s in TransformSampling::ALL {
+                    if ui.selectable_value(&mut app.tool_settings.transform_sampling, s, s.name()).changed() {
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+                if let Some(fp) = &mut app.floating_pixels {
+                    ui.separator();
+                    let mut w = fp.size[0];
+                    let mut h = fp.size[1];
+                    let mut deg = fp.angle.to_degrees();
+                    let mut ch = false;
+                    if ui.add(egui::DragValue::new(&mut w).range(1.0..=16384.0).prefix("W:").suffix("px")).changed() {
+                        fp.size[0] = w.max(1.0);
+                        ch = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).prefix("H:").suffix("px")).changed() {
+                        fp.size[1] = h.max(1.0);
+                        ch = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut deg).speed(1.0).prefix("Rot:").suffix("°")).changed() {
+                        fp.angle = deg.to_radians();
+                        ch = true;
+                    }
+                    if ui.small_button("Flip H").clicked() {
+                        fp.flip_h = !fp.flip_h;
+                        ch = true;
+                    }
+                    if ui.small_button("Flip V").clicked() {
+                        fp.flip_v = !fp.flip_v;
+                        ch = true;
+                    }
+                    if fp.pivot_offset != [0.0, 0.0] && ui.small_button("Reset Pivot").clicked() {
+                        fp.pivot_offset = [0.0, 0.0];
+                    }
+                    if ch {
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                } else {
+                    ui.separator();
+                    ui.label(RichText::new(app.active_tool.status_hint()).weak());
+                }
+            }
+            ToolId::MoveSelection => {
+                if let Some(fs) = &mut app.floating_selection {
+                    let mut w = fs.size[0];
+                    let mut h = fs.size[1];
+                    let mut deg = fs.angle.to_degrees();
+                    let mut ch = false;
+                    if ui.add(egui::DragValue::new(&mut w).range(1.0..=16384.0).prefix("W:").suffix("px")).changed() {
+                        fs.size[0] = w.max(1.0);
+                        ch = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).prefix("H:").suffix("px")).changed() {
+                        fs.size[1] = h.max(1.0);
+                        ch = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut deg).speed(1.0).prefix("Rot:").suffix("°")).changed() {
+                        fs.angle = deg.to_radians();
+                        ch = true;
+                    }
+                    if ui.small_button("Flip H").clicked() {
+                        fs.flip_h = !fs.flip_h;
+                        ch = true;
+                    }
+                    if ui.small_button("Flip V").clicked() {
+                        fs.flip_v = !fs.flip_v;
+                        ch = true;
+                    }
+                    if fs.pivot_offset != [0.0, 0.0] && ui.small_button("Reset Pivot").clicked() {
+                        fs.pivot_offset = [0.0, 0.0];
+                    }
+                    if ch {
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                } else {
+                    ui.label(RichText::new(app.active_tool.status_hint()).weak());
+                }
+            }
+            ToolId::Pan | ToolId::PerspectiveWarp => {
                 ui.label(RichText::new(app.active_tool.status_hint()).weak());
             }
         }

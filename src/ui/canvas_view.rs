@@ -1,19 +1,24 @@
 use std::f32::consts::PI;
 
 use egui::{
-    pos2, vec2, Align, Color32, Key, Layout, Painter, PointerButton, Pos2, Rect, RichText, Sense,
-    Shape, Stroke, Ui,
+    pos2, vec2, Align, Color32, CursorIcon, Key, Layout, Painter, PointerButton, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, Ui,
 };
 
 use crate::app::{AppAction, DragHandle, PaintItApp};
-use crate::engine::{ColorRgba, FloatingOverlay, Guide, GuideAxis, IntRect, Layer, LayerKind, Surface};
+use crate::engine::{
+    ColorRgba, FloatingOverlay, Guide, GuideAxis, IntRect, Layer, LayerKind, SelectionCombineMode,
+    Surface,
+};
 use crate::tools::{
+    apply_box_corner_drag, apply_box_edge_drag, apply_box_rotate_around_pivot,
     brushes::{self, StrokeContext},
     fill, raster, retouch,
     shapes::{eval_cubic_bezier, spline4_to_bezier},
-    BooleanOp, BrushPreset, FloatingPixels, InteractiveCurve, InteractiveGradient,
-    InteractiveShape, InteractiveText, LogoNode, PenNode, PickerSampleMode, SymmetryMode, ToolId,
-    VectorEditMode, VectorLayerData,
+    snap_angle_15deg, BooleanOp, BrushPreset, FloatingPixels, FloatingSelection, FloodMode,
+    InteractiveCurve, InteractiveGradient, InteractiveShape, InteractiveText, LogoNode, PenNode,
+    PickerAfterClick, PickerSampleMode, RecolorSamplingMode, SelectionConstraint, ShapeDrawMode,
+    SymmetryMode, ToolId, VectorEditMode, VectorLayerData,
 };
 
 use super::{draw_checkerboard_tiled, TPX_EMERALD, TPX_MINT};
@@ -470,6 +475,7 @@ fn render_viewport(
                 actions,
                 screen_to_canvas,
                 canvas_to_screen,
+                view_rect,
                 zoom,
             );
         }
@@ -840,6 +846,106 @@ fn draw_rulers(
     painter.line_segment([pos2(left_rect.max.x, left_rect.min.y), pos2(left_rect.max.x, left_rect.max.y)], Stroke::new(1.0, border));
 }
 
+fn ensure_paintable_2d_layer(app: &mut PaintItApp, quick_mask: bool) -> bool {
+    if quick_mask {
+        return true;
+    }
+    let is_bad = |app: &PaintItApp| {
+        app.active_doc()
+            .map(|d| {
+                let l = d.active_layer_ref();
+                l.is_scene3d()
+                    || l.is_video()
+                    || l.is_group()
+                    || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
+            })
+            .unwrap_or(true)
+    };
+    if !is_bad(app) {
+        return true;
+    }
+    app.focus_paintable_2d_target();
+    if is_bad(app) {
+        app.set_toast(
+            "Select a raster 2D layer to edit (Adjustment/Group/3D/Video layers cannot be painted directly)".into(),
+        );
+        return false;
+    }
+    true
+}
+
+fn sample_picker_color(app: &PaintItApp, sx: i32, sy: i32) -> Option<ColorRgba> {
+    let sample_mode = app.tool_settings.picker_sample_mode;
+    let rad = app.tool_settings.picker_sample_radius.min(2) as i32;
+    let doc = app.active_doc()?;
+    let surf = match sample_mode {
+        PickerSampleMode::Image => &doc.composite,
+        PickerSampleMode::Layer => &doc.active_layer_ref().surface,
+    };
+    if rad == 0 {
+        return surf.get_pixel_checked(sx, sy).map(ColorRgba::from_array);
+    }
+    let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            if let Some(px) = surf.get_pixel_checked(sx + dx, sy + dy) {
+                sr += px[0] as u32;
+                sg += px[1] as u32;
+                sb += px[2] as u32;
+                sa += px[3] as u32;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    Some(ColorRgba::new(
+        (sr / cnt) as u8,
+        (sg / cnt) as u8,
+        (sb / cnt) as u8,
+        (sa / cnt) as u8,
+    ))
+}
+
+fn effective_selection_mode(
+    base: SelectionCombineMode,
+    ctrl: bool,
+    alt: bool,
+) -> SelectionCombineMode {
+    match (ctrl, alt) {
+        (true, true) => SelectionCombineMode::Intersect,
+        (true, false) => SelectionCombineMode::Add,
+        (false, true) => SelectionCombineMode::Subtract,
+        (false, false) => base,
+    }
+}
+
+fn resize_cursor_for_angle(rad: f32) -> CursorIcon {
+    // Normalize into [0, PI)
+    let a = rad.rem_euclid(PI);
+    if a < PI * 0.125 || a >= PI * 0.875 {
+        CursorIcon::ResizeHorizontal
+    } else if a < PI * 0.375 {
+        CursorIcon::ResizeNwSe
+    } else if a < PI * 0.625 {
+        CursorIcon::ResizeVertical
+    } else {
+        CursorIcon::ResizeNeSw
+    }
+}
+
+fn snap_line_15deg(origin: [f32; 2], target: [f32; 2]) -> [f32; 2] {
+    let dx = target[0] - origin[0];
+    let dy = target[1] - origin[1];
+    let dist = dx.hypot(dy);
+    if dist < 1e-4 {
+        return target;
+    }
+    let snapped = snap_angle_15deg(dy.atan2(dx));
+    [origin[0] + dist * snapped.cos(), origin[1] + dist * snapped.sin()]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_tool_input(
     ctx: &egui::Context,
@@ -848,10 +954,12 @@ fn handle_tool_input(
     actions: &mut Vec<AppAction>,
     s2c: impl Fn(Pos2) -> [f32; 2],
     c2s: impl Fn([f32; 2]) -> Pos2,
+    view_rect: Rect,
     zoom: f32,
 ) {
     let shift = ctx.input(|i| i.modifiers.shift);
     let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let alt = ctx.input(|i| i.modifiers.alt);
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let secondary_down = ctx.input(|i| i.pointer.secondary_down());
     let primary_pressed = resp.hovered() && ctx.input(|i| i.pointer.primary_pressed());
@@ -1261,21 +1369,119 @@ fn handle_tool_input(
         return;
     }
 
+    // Global temporary Eyedropper (`Alt + Click` / drag) on paint/draw tools!
+    if alt
+        && !ctrl
+        && matches!(
+            app.active_tool,
+            ToolId::Paintbrush
+                | ToolId::Pencil
+                | ToolId::PaintBucket
+                | ToolId::Gradient
+                | ToolId::Shapes
+                | ToolId::LineCurve
+                | ToolId::Recolor
+        )
+    {
+        if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if primary_pressed || secondary_pressed || (resp.hovered() && (primary_down || secondary_down)) {
+            if let Some(p) = pointer {
+                let c = s2c(p);
+                if let Some(col) = sample_picker_color(app, c[0].floor() as i32, c[1].floor() as i32) {
+                    if secondary_pressed || secondary_down {
+                        app.secondary_color = col;
+                    } else {
+                        app.primary_color = col;
+                    }
+                    if app.has_active_interactive() {
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     match app.active_tool {
         ToolId::Pan => {
+            if resp.hovered() {
+                ctx.set_cursor_icon(if primary_down {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::Grab
+                });
+            }
             if resp.dragged_by(PointerButton::Primary) {
                 let d = resp.drag_delta();
                 if let Some(doc) = app.active_doc_mut() {
+                    doc.viewport.target_pan = None;
                     doc.viewport.pan[0] += d.x;
                     doc.viewport.pan[1] += d.y;
                 }
             }
         }
         ToolId::Zoom => {
+            if resp.hovered() {
+                ctx.set_cursor_icon(if secondary_down {
+                    CursorIcon::ZoomOut
+                } else {
+                    CursorIcon::ZoomIn
+                });
+            }
             if primary_pressed {
-                actions.push(AppAction::ZoomIn);
+                if let Some(p) = pointer {
+                    let c = s2c(p);
+                    app.drag_start_canvas = Some(c);
+                    app.drag_cur_canvas = Some(c);
+                }
+            } else if primary_down && app.drag_start_canvas.is_some() {
+                if let Some(p) = pointer {
+                    app.drag_cur_canvas = Some(s2c(p));
+                }
+            } else if app.drag_start_canvas.is_some() && !primary_down {
+                let s = app.drag_start_canvas.take().unwrap();
+                let e = app.drag_cur_canvas.take().unwrap_or(s);
+                let screen_dist = c2s(s).distance(c2s(e));
+                if screen_dist >= 8.0 {
+                    // Paint.NET Marquee Zoom: fit dragged rectangle cleanly into viewport!
+                    let rw = (e[0] - s[0]).abs().max(2.0);
+                    let rh = (e[1] - s[1]).abs().max(2.0);
+                    let mid = [(s[0] + e[0]) * 0.5, (s[1] + e[1]) * 0.5];
+                    if let Some(doc) = app.active_doc_mut() {
+                        let nz = ((view_rect.width() * 0.92) / rw)
+                            .min((view_rect.height() * 0.92) / rh)
+                            .clamp(0.05, 32.0);
+                        let np = [
+                            -(mid[0] - doc.width as f32 * 0.5) * nz,
+                            -(mid[1] - doc.height as f32 * 0.5) * nz,
+                        ];
+                        doc.viewport.animate_to(nz, np);
+                    }
+                } else if let Some(p) = pointer {
+                    // Click-anchored Zoom In directly at clicked pixel!
+                    if let Some(doc) = app.active_doc_mut() {
+                        let nz = (doc.viewport.zoom * 1.45).clamp(0.05, 32.0);
+                        let np = [
+                            (p.x - view_rect.center().x) - (s[0] - doc.width as f32 * 0.5) * nz,
+                            (p.y - view_rect.center().y) - (s[1] - doc.height as f32 * 0.5) * nz,
+                        ];
+                        doc.viewport.animate_to(nz, np);
+                    }
+                }
             } else if secondary_pressed {
-                actions.push(AppAction::ZoomOut);
+                if let Some(p) = pointer {
+                    let c = s2c(p);
+                    if let Some(doc) = app.active_doc_mut() {
+                        let nz = (doc.viewport.zoom / 1.45).clamp(0.05, 32.0);
+                        let np = [
+                            (p.x - view_rect.center().x) - (c[0] - doc.width as f32 * 0.5) * nz,
+                            (p.y - view_rect.center().y) - (c[1] - doc.height as f32 * 0.5) * nz,
+                        ];
+                        doc.viewport.animate_to(nz, np);
+                    }
+                }
             }
         }
         // --- 26+ Procedural Brush, Pen, Pencil & Eraser Engine with Stabilizer, Taper, Symmetry & Mask Painting! ---
@@ -1317,44 +1523,23 @@ fn handle_tool_input(
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
-                    // Skip stroke if cursor missed a moved/tilted 3D plane!
                     if c[0] < -1.0e5 || c[1] < -1.0e5 {
                         return;
                     }
-                    // Never paint onto non-paintable Scene3D, Video, Group, or Adjustment layers!
-                    let non_paintable = !quick_mask
-                        && app
-                            .active_doc()
-                            .map(|d| {
-                                let l = d.active_layer_ref();
-                                l.is_scene3d()
-                                    || l.is_video()
-                                    || l.is_group()
-                                    || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
-                            })
-                            .unwrap_or(true);
-                    if non_paintable {
-                        app.focus_paintable_2d_target();
-                        let still_bad = app
-                            .active_doc()
-                            .map(|d| {
-                                let l = d.active_layer_ref();
-                                l.is_scene3d()
-                                    || l.is_video()
-                                    || l.is_group()
-                                    || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
-                            })
-                            .unwrap_or(true);
-                        if still_bad {
-                            app.set_toast("Select a raster 2D layer to paint (Adjustment/Group/3D layers cannot be painted directly)".into());
-                            return;
-                        }
+                    if !ensure_paintable_2d_layer(app, quick_mask) {
+                        return;
                     }
+                    let line_start = if shift {
+                        app.last_brush_click_pos.unwrap_or(c)
+                    } else {
+                        c
+                    };
                     app.stroke_active = true;
                     app.stroke_secondary = secondary_pressed;
                     app.stroke_last_pos = Some(c);
                     app.stabilized_pos = Some(c);
-                    app.stroke_pressure = 0.85;
+                    app.last_brush_click_pos = Some(c);
+                    app.stroke_pressure = if app.tool_settings.velocity_pressure { 0.85 } else { 1.0 };
                     if preset == BrushPreset::BackgroundSmartEraser {
                         app.smart_erase_target = app
                             .active_doc()
@@ -1365,12 +1550,12 @@ fn handle_tool_input(
                     if let Some(doc) = app.documents.get_mut(app.active_doc_idx) {
                         if quick_mask {
                             let val = if preset.is_eraser() || secondary_pressed { 0u8 } else { 255u8 };
-                            brushes::stroke_quick_mask_segment(&mut doc.selection, c, c, val, sctx);
+                            brushes::stroke_quick_mask_segment(&mut doc.selection, line_start, c, val, sctx);
                             app.quick_mask_dirty = true;
                         } else {
                             let sel = doc.selection.clone();
                             doc.active_layer_mut().rasterize();
-                            let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, c, c, col, sctx);
+                            let dirty = brushes::stroke_layer_segment(doc.active_layer_mut(), &sel, line_start, c, col, sctx);
                             doc.active_layer_mut().mark_modified();
                             doc.mark_dirty_rect(dirty);
                         }
@@ -1379,7 +1564,6 @@ fn handle_tool_input(
             } else if app.stroke_active && (primary_down || secondary_down) {
                 if let Some(p) = pointer {
                     let raw_c = s2c(p);
-                    // Apply smooth Stroke Stabilizer (lazy-mouse EMA!)
                     let stab = app.tool_settings.stabilizer.clamp(0.0, 0.92);
                     let prev_stab = app.stabilized_pos.unwrap_or(raw_c);
                     let alpha = 1.0 - stab;
@@ -1392,7 +1576,7 @@ fn handle_tool_input(
                     if step_dist >= 0.2 {
                         app.stabilized_pos = Some(c);
                         app.stroke_last_pos = Some(c);
-                        // Velocity-to-pressure tapering (fast flick = thinner taper, slow deliberate = full pressure!)
+                        app.last_brush_click_pos = Some(c);
                         if app.tool_settings.velocity_pressure {
                             let target_p = (1.0 - (step_dist / 42.0).min(0.75)).clamp(0.22, 1.0);
                             app.stroke_pressure += (target_p - app.stroke_pressure) * 0.35;
@@ -1441,24 +1625,55 @@ fn handle_tool_input(
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
+                    if c[0] < -1.0e5 || c[1] < -1.0e5 {
+                        return;
+                    }
+                    if !ensure_paintable_2d_layer(app, false) {
+                        return;
+                    }
+                    let tool = app.active_tool;
+                    let line_start = if shift && tool == ToolId::Pencil {
+                        app.last_brush_click_pos.unwrap_or(c)
+                    } else {
+                        c
+                    };
                     app.stroke_active = true;
                     app.stroke_secondary = secondary_pressed;
                     app.stroke_last_pos = Some(c);
+                    app.last_brush_click_pos = Some(c);
                     let col = if secondary_pressed { app.secondary_color } else { app.primary_color };
-                    let target_col = if secondary_pressed { app.primary_color } else { app.secondary_color };
+                    // Paint.NET Recolor Sampling Once samples the exact pixel color under initial click!
+                    let target_col = if tool == ToolId::Recolor
+                        && app.tool_settings.recolor_mode == RecolorSamplingMode::SamplingOnce
+                    {
+                        let sampled = app
+                            .active_doc()
+                            .and_then(|d| {
+                                d.active_layer_ref()
+                                    .surface
+                                    .get_pixel_checked(c[0].floor() as i32, c[1].floor() as i32)
+                                    .map(ColorRgba::from_array)
+                            })
+                            .unwrap_or(if secondary_pressed { app.primary_color } else { app.secondary_color });
+                        app.recolor_sampled_target = Some(sampled);
+                        sampled
+                    } else {
+                        app.recolor_sampled_target = None;
+                        if secondary_pressed { app.primary_color } else { app.secondary_color }
+                    };
                     let tol = app.tool_settings.tolerance;
-                    let tool = app.active_tool;
                     if let Some(doc) = app.active_doc_mut() {
                         let sel = doc.selection.clone();
                         doc.active_layer_mut().rasterize();
                         let dirty = if tool == ToolId::Pencil {
-                            raster::stroke_pencil_segment(
+                            raster::stroke_pencil_segment_ex(
                                 &mut doc.active_layer_mut().surface,
                                 &sel,
-                                [c[0].floor() as i32, c[1].floor() as i32],
+                                [line_start[0].floor() as i32, line_start[1].floor() as i32],
                                 [c[0].floor() as i32, c[1].floor() as i32],
                                 col,
                                 params.alpha_blending,
+                                shift && line_start != c,
                             )
                         } else {
                             raster::stroke_recolor_segment(
@@ -1480,21 +1695,34 @@ fn handle_tool_input(
                 if let Some(p) = pointer {
                     let c = s2c(p);
                     let prev = app.stroke_last_pos.unwrap_or(c);
-                    app.stroke_last_pos = Some(c);
-                    let col = if app.stroke_secondary { app.secondary_color } else { app.primary_color };
-                    let target_col = if app.stroke_secondary { app.primary_color } else { app.secondary_color };
-                    let tol = app.tool_settings.tolerance;
                     let tool = app.active_tool;
+                    if tool == ToolId::Pencil {
+                        let p0 = [prev[0].floor() as i32, prev[1].floor() as i32];
+                        let p1 = [c[0].floor() as i32, c[1].floor() as i32];
+                        if p0 == p1 {
+                            return;
+                        }
+                    }
+                    app.stroke_last_pos = Some(c);
+                    app.last_brush_click_pos = Some(c);
+                    let col = if app.stroke_secondary { app.secondary_color } else { app.primary_color };
+                    let target_col = app.recolor_sampled_target.unwrap_or(if app.stroke_secondary {
+                        app.primary_color
+                    } else {
+                        app.secondary_color
+                    });
+                    let tol = app.tool_settings.tolerance;
                     if let Some(doc) = app.active_doc_mut() {
                         let sel = doc.selection.clone();
                         let dirty = if tool == ToolId::Pencil {
-                            raster::stroke_pencil_segment(
+                            raster::stroke_pencil_segment_ex(
                                 &mut doc.active_layer_mut().surface,
                                 &sel,
                                 [prev[0].floor() as i32, prev[1].floor() as i32],
                                 [c[0].floor() as i32, c[1].floor() as i32],
                                 col,
                                 params.alpha_blending,
+                                true,
                             )
                         } else {
                             raster::stroke_recolor_segment(
@@ -1515,6 +1743,7 @@ fn handle_tool_input(
             } else if app.stroke_active && !primary_down && !secondary_down {
                 app.stroke_active = false;
                 app.stroke_last_pos = None;
+                app.recolor_sampled_target = None;
                 let name = app.active_tool.name();
                 if let Some(doc) = app.active_doc_mut() {
                     doc.push_history(name);
@@ -1527,20 +1756,42 @@ fn handle_tool_input(
             let params = raster::BrushParams {
                 radius: r,
                 hardness: app.tool_settings.hardness,
-                antialiasing: true,
-                alpha_blending: true,
+                antialiasing: app.tool_settings.antialiasing,
+                alpha_blending: app.tool_settings.alpha_blending,
             };
             if primary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
-                    if ctrl {
+                    if ctrl || alt {
                         app.clone_anchor = Some(c);
                         app.clone_offset = None;
                         app.set_toast(format!("Source anchor set at ({:.0}, {:.0})", c[0], c[1]));
                     } else if let Some(anchor) = app.clone_anchor {
-                        let offset = [anchor[0] - c[0], anchor[1] - c[1]];
-                        app.clone_offset = Some(offset);
-                        app.clone_source_snap = app.active_doc().map(|d| d.active_layer_ref().surface.clone());
+                        if !ensure_paintable_2d_layer(app, false) {
+                            return;
+                        }
+                        // Paint.NET Aligned mode keeps the same offset across subsequent strokes until re-anchored!
+                        let offset = if app.tool_settings.clone_aligned && !is_heal {
+                            if let Some(existing) = app.clone_offset {
+                                existing
+                            } else {
+                                let off = [anchor[0] - c[0], anchor[1] - c[1]];
+                                app.clone_offset = Some(off);
+                                off
+                            }
+                        } else {
+                            let off = [anchor[0] - c[0], anchor[1] - c[1]];
+                            app.clone_offset = Some(off);
+                            off
+                        };
+                        let sample_all = app.tool_settings.clone_sample_all && !is_heal;
+                        app.clone_source_snap = app.active_doc().map(|d| {
+                            if sample_all {
+                                d.composite.clone()
+                            } else {
+                                d.active_layer_ref().surface.clone()
+                            }
+                        });
                         app.stroke_active = true;
                         app.stroke_last_pos = Some(c);
                         if let (Some(src), Some(doc)) = (
@@ -1558,7 +1809,7 @@ fn handle_tool_input(
                             doc.mark_dirty_rect(dirty);
                         }
                     } else {
-                        app.set_toast("Ctrl+Click first to set clean source anchor!".to_string());
+                        app.set_toast("Ctrl+Click (or Alt+Click) first to set clean source anchor!".to_string());
                     }
                 }
             } else if app.stroke_active && primary_down {
@@ -1638,6 +1889,9 @@ fn handle_tool_input(
 
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
+                    if !ensure_paintable_2d_layer(app, false) {
+                        return;
+                    }
                     let c = s2c(p);
                     app.stroke_active = true;
                     app.stroke_secondary = secondary_pressed;
@@ -1714,16 +1968,32 @@ fn handle_tool_input(
         ToolId::PaintBucket => {
             if primary_pressed || secondary_pressed {
                 if let Some(p) = pointer {
+                    if !ensure_paintable_2d_layer(app, false) {
+                        return;
+                    }
                     let c = s2c(p);
                     let sx = c[0].floor() as i32;
                     let sy = c[1].floor() as i32;
-                    let col = if secondary_pressed { app.secondary_color } else { app.primary_color };
+                    let (pcol, scol) = if secondary_pressed {
+                        (app.secondary_color, app.primary_color)
+                    } else {
+                        (app.primary_color, app.secondary_color)
+                    };
                     let tol = app.tool_settings.tolerance;
-                    let fmode = app.tool_settings.flood_mode;
+                    // Paint.NET: Shift+Click toggles Contiguous <-> Global flood on the fly!
+                    let fmode = if shift {
+                        match app.tool_settings.flood_mode {
+                            FloodMode::Contiguous => FloodMode::Global,
+                            FloodMode::Global => FloodMode::Contiguous,
+                        }
+                    } else {
+                        app.tool_settings.flood_mode
+                    };
                     let blend = app.tool_settings.alpha_blending;
                     let sample_all = app.tool_settings.bucket_sample_all;
                     let close_gap = app.tool_settings.bucket_close_gap;
                     let expand_px = app.tool_settings.bucket_expand_px;
+                    let pattern = app.tool_settings.bucket_pattern;
                     if let Some(doc) = app.active_doc_mut() {
                         if sx >= 0 && sy >= 0 && sx < doc.width as i32 && sy < doc.height as i32 {
                             let sel = doc.selection.clone();
@@ -1733,13 +2003,15 @@ fn handle_tool_input(
                                 doc.active_layer_ref().surface.clone()
                             };
                             doc.active_layer_mut().rasterize();
-                            let dirty = fill::paint_bucket_fill_smart(
+                            let dirty = fill::paint_bucket_fill_patterned(
                                 &mut doc.active_layer_mut().surface,
                                 &sample_surf,
                                 &sel,
                                 sx as u32,
                                 sy as u32,
-                                col,
+                                pcol,
+                                scol,
+                                pattern,
                                 tol,
                                 fmode,
                                 blend,
@@ -1757,17 +2029,32 @@ fn handle_tool_input(
             }
         }
         ToolId::MagicWand => {
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Crosshair);
+            }
             if primary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
                     let sx = c[0].floor() as i32;
                     let sy = c[1].floor() as i32;
                     let tol = app.tool_settings.tolerance;
-                    let fmode = app.tool_settings.flood_mode;
-                    let cmode = app.tool_settings.selection_mode;
+                    let fmode = if shift {
+                        match app.tool_settings.flood_mode {
+                            FloodMode::Contiguous => FloodMode::Global,
+                            FloodMode::Global => FloodMode::Contiguous,
+                        }
+                    } else {
+                        app.tool_settings.flood_mode
+                    };
+                    let cmode = effective_selection_mode(app.tool_settings.selection_mode, ctrl, alt);
+                    let sample_all = app.tool_settings.wand_sample_all;
                     if let Some(doc) = app.active_doc_mut() {
                         if sx >= 0 && sy >= 0 && sx < doc.width as i32 && sy < doc.height as i32 {
-                            let surf = doc.active_layer_ref().surface.clone();
+                            let surf = if sample_all {
+                                doc.composite.clone()
+                            } else {
+                                doc.active_layer_ref().surface.clone()
+                            };
                             fill::magic_wand_select(&surf, &mut doc.selection, sx as u32, sy as u32, tol, fmode, cmode);
                             doc.push_history("Magic Wand");
                         }
@@ -1776,20 +2063,13 @@ fn handle_tool_input(
             }
         }
         ToolId::ColorPicker => {
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Crosshair);
+            }
             if primary_pressed || secondary_pressed || (resp.hovered() && (primary_down || secondary_down)) {
                 if let Some(p) = pointer {
                     let c = s2c(p);
-                    let sx = c[0].floor() as i32;
-                    let sy = c[1].floor() as i32;
-                    let sample_mode = app.tool_settings.picker_sample_mode;
-                    let picked = app.active_doc().and_then(|doc| {
-                        let surf = match sample_mode {
-                            PickerSampleMode::Image => &doc.composite,
-                            PickerSampleMode::Layer => &doc.active_layer_ref().surface,
-                        };
-                        surf.get_pixel_checked(sx, sy).map(ColorRgba::from_array)
-                    });
-                    if let Some(col) = picked {
+                    if let Some(col) = sample_picker_color(app, c[0].floor() as i32, c[1].floor() as i32) {
                         if secondary_pressed || secondary_down {
                             app.secondary_color = col;
                         } else {
@@ -1798,41 +2078,89 @@ fn handle_tool_input(
                     }
                 }
             }
-            if (primary_released || secondary_released) && app.tool_settings.picker_switch_back {
-                if let Some(prev) = app.previous_tool {
-                    app.active_tool = prev;
+            if primary_released || secondary_released {
+                match app.tool_settings.picker_after_click {
+                    PickerAfterClick::DoNotSwitch => {
+                        if app.tool_settings.picker_switch_back {
+                            if let Some(prev) = app.previous_tool {
+                                app.active_tool = prev;
+                            }
+                        }
+                    }
+                    PickerAfterClick::PreviousTool => {
+                        if let Some(prev) = app.previous_tool {
+                            app.active_tool = prev;
+                        }
+                    }
+                    PickerAfterClick::SwitchToPencil => {
+                        app.active_tool = ToolId::Pencil;
+                    }
                 }
             }
         }
         ToolId::RectSelect | ToolId::EllipseSelect => {
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Crosshair);
+            }
+            let constraint = app.tool_settings.selection_constraint;
+            let fw = app.tool_settings.selection_fixed_w.max(1.0);
+            let fh = app.tool_settings.selection_fixed_h.max(1.0);
             if primary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
                     app.drag_start_canvas = Some(c);
-                    app.drag_cur_canvas = Some(c);
+                    if constraint == SelectionConstraint::FixedSize {
+                        app.drag_cur_canvas = Some([c[0] + fw, c[1] + fh]);
+                    } else {
+                        app.drag_cur_canvas = Some(c);
+                    }
                 }
             } else if primary_down && app.drag_start_canvas.is_some() {
                 if let Some(p) = pointer {
                     let mut c = s2c(p);
-                    if shift {
-                        let s = app.drag_start_canvas.unwrap();
-                        let dx = c[0] - s[0];
-                        let dy = c[1] - s[1];
-                        let side = dx.abs().max(dy.abs());
-                        c = [s[0] + side * dx.signum(), s[1] + side * dy.signum()];
+                    let s = app.drag_start_canvas.unwrap();
+                    match constraint {
+                        SelectionConstraint::FixedSize => {
+                            // Drag moves the fixed-size selection box cleanly!
+                            app.drag_start_canvas = Some(c);
+                            app.drag_cur_canvas = Some([c[0] + fw, c[1] + fh]);
+                        }
+                        SelectionConstraint::FixedRatio => {
+                            let ratio = (fw / fh).max(1e-4);
+                            let dx = c[0] - s[0];
+                            let dy = c[1] - s[1];
+                            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+                            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+                            let (nw, nh) = if dx.abs() / ratio >= dy.abs() {
+                                (dx.abs(), dx.abs() / ratio)
+                            } else {
+                                (dy.abs() * ratio, dy.abs())
+                            };
+                            app.drag_cur_canvas = Some([s[0] + nw * sx, s[1] + nh * sy]);
+                        }
+                        SelectionConstraint::Normal => {
+                            if shift {
+                                let dx = c[0] - s[0];
+                                let dy = c[1] - s[1];
+                                let side = dx.abs().max(dy.abs());
+                                c = [s[0] + side * dx.signum(), s[1] + side * dy.signum()];
+                            }
+                            app.drag_cur_canvas = Some(c);
+                        }
                     }
-                    app.drag_cur_canvas = Some(c);
                 }
             } else if app.drag_start_canvas.is_some() && !primary_down {
                 let s = app.drag_start_canvas.take().unwrap();
                 let e = app.drag_cur_canvas.take().unwrap_or(s);
                 let rect = IntRect::from_min_max(s[0].round() as i32, s[1].round() as i32, e[0].round() as i32, e[1].round() as i32);
-                let mode = app.tool_settings.selection_mode;
+                let mode = effective_selection_mode(app.tool_settings.selection_mode, ctrl, alt);
                 let tool = app.active_tool;
                 if let Some(doc) = app.active_doc_mut() {
                     if rect.w < 2 && rect.h < 2 {
-                        doc.selection.clear();
-                        doc.push_history("Deselect");
+                        if mode == SelectionCombineMode::Replace {
+                            doc.selection.clear();
+                            doc.push_history("Deselect");
+                        }
                     } else if tool == ToolId::RectSelect {
                         doc.selection.select_rect(rect, mode);
                         doc.push_history("Rectangle Select");
@@ -1844,6 +2172,9 @@ fn handle_tool_input(
             }
         }
         ToolId::LassoSelect => {
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Crosshair);
+            }
             if primary_pressed {
                 if let Some(p) = pointer {
                     let c = s2c(p);
@@ -1861,60 +2192,111 @@ fn handle_tool_input(
                 }
             } else if !app.lasso_points.is_empty() && !primary_down {
                 let pts = std::mem::take(&mut app.lasso_points);
-                let mode = app.tool_settings.selection_mode;
+                let mode = effective_selection_mode(app.tool_settings.selection_mode, ctrl, alt);
                 if let Some(doc) = app.active_doc_mut() {
                     if pts.len() >= 3 {
                         doc.selection.select_polygon(&pts, mode);
                         doc.push_history("Lasso Select");
-                    } else {
+                    } else if mode == SelectionCombineMode::Replace {
                         doc.selection.clear();
                     }
                 }
             }
         }
         ToolId::MoveSelection => {
-            if primary_pressed {
-                if let Some(p) = pointer {
-                    app.drag_start_canvas = Some(s2c(p));
-                    app.move_sel_accum = [0.0, 0.0];
-                }
-            } else if primary_down && app.drag_start_canvas.is_some() {
-                if let Some(p) = pointer {
-                    let cur = s2c(p);
-                    let start = app.drag_start_canvas.unwrap();
-                    let dx = (cur[0] - start[0] - app.move_sel_accum[0]).round() as i32;
-                    let dy = (cur[1] - start[1] - app.move_sel_accum[1]).round() as i32;
-                    if dx != 0 || dy != 0 {
-                        app.move_sel_accum[0] += dx as f32;
-                        app.move_sel_accum[1] += dy as f32;
-                        if let Some(doc) = app.active_doc_mut() {
-                            doc.selection.translate(dx, dy);
-                        }
-                    }
-                }
-            } else if app.drag_start_canvas.is_some() && !primary_down {
-                app.drag_start_canvas = None;
-                if app.move_sel_accum[0].abs() > 0.5 || app.move_sel_accum[1].abs() > 0.5 {
-                    if let Some(doc) = app.active_doc_mut() {
-                        doc.push_history("Move Selection");
-                    }
-                }
-            }
+            handle_move_selection(
+                ctx,
+                resp.hovered(),
+                app,
+                actions,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                secondary_down,
+                shift,
+                &s2c,
+                &c2s,
+                zoom,
+            );
         }
         ToolId::MoveSelectedPixels => {
-            handle_move_selected_pixels(app, actions, pointer, primary_pressed, primary_down, s2c, c2s, zoom);
+            handle_move_selected_pixels(
+                ctx,
+                resp.hovered(),
+                app,
+                actions,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                secondary_down,
+                shift,
+                &s2c,
+                &c2s,
+                zoom,
+            );
         }
         ToolId::Gradient => {
-            handle_gradient_tool(app, actions, pointer, primary_pressed, secondary_pressed, primary_down, secondary_down, s2c, c2s);
+            handle_gradient_tool(
+                app,
+                actions,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                secondary_down,
+                shift,
+                ctrl,
+                &s2c,
+                &c2s,
+            );
         }
         ToolId::Shapes => {
-            handle_shapes_tool(app, actions, pointer, primary_pressed, primary_down, shift, s2c, c2s, zoom);
+            handle_shapes_tool(
+                ctx,
+                resp.hovered(),
+                app,
+                actions,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                secondary_down,
+                shift,
+                ctrl,
+                &s2c,
+                &c2s,
+                zoom,
+            );
         }
         ToolId::LineCurve => {
-            handle_curve_tool(app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
+            handle_curve_tool(
+                app,
+                actions,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                secondary_down,
+                shift,
+                ctrl,
+                &s2c,
+                &c2s,
+            );
         }
         ToolId::Text => {
-            handle_text_tool(ctx, app, actions, pointer, primary_pressed, primary_down, s2c, c2s);
+            handle_text_tool(
+                ctx,
+                app,
+                actions,
+                pointer,
+                primary_pressed,
+                secondary_pressed,
+                primary_down,
+                &s2c,
+                &c2s,
+            );
         }
         ToolId::VectorPen => {
             handle_vector_pen_tool(app, pointer, primary_pressed, secondary_pressed, primary_down, s2c, c2s);
@@ -1965,117 +2347,342 @@ fn paint_inpaint_mask_dab(mask: &mut [u8], w: u32, h: u32, p0: [f32; 2], p1: [f3
     }
 }
 
+/// Shared hit-testing helper for Paint.NET's 8-handle rotated transform box (Pivot -> 4 Corners -> 4 Side Edges -> Inside -> Outside).
+fn hit_test_8handle_box(
+    p: Pos2,
+    c: [f32; 2],
+    center: [f32; 2],
+    size: [f32; 2],
+    angle: f32,
+    pivot_world: [f32; 2],
+    corners_world: [[f32; 2]; 4],
+    edges_world: [[f32; 2]; 4],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
+    zoom: f32,
+) -> DragHandle {
+    // 1. Movable rotation pivot crosshair (highest priority when near it, only if box isn't tiny)
+    let box_screen_min = (size[0].min(size[1])) * zoom;
+    if box_screen_min >= 34.0 && p.distance(c2s(pivot_world)) <= 9.0 {
+        return DragHandle::Pivot;
+    }
+    // 2. 4 corner resize handles (0=TL, 1=TR, 2=BR, 3=BL)
+    for (idx, cw) in corners_world.iter().enumerate() {
+        if p.distance(c2s(*cw)) <= 10.5 {
+            return DragHandle::Corner(idx);
+        }
+    }
+    // 3. 4 side-edge resize handles (0=Top, 1=Right, 2=Bottom, 3=Left)
+    for (idx, ew) in edges_world.iter().enumerate() {
+        if p.distance(c2s(*ew)) <= 10.5 {
+            return DragHandle::Edge(idx);
+        }
+    }
+    // 4. Inside rotated box -> Move; Outside -> Rotate
+    let dx = c[0] - center[0];
+    let dy = c[1] - center[1];
+    let (sin_a, cos_a) = angle.sin_cos();
+    let lx = dx * cos_a + dy * sin_a;
+    let ly = -dx * sin_a + dy * cos_a;
+    if lx.abs() <= size[0] * 0.5 + 6.0 / zoom && ly.abs() <= size[1] * 0.5 + 6.0 / zoom {
+        DragHandle::Move
+    } else {
+        DragHandle::Rotate
+    }
+}
+
+fn set_8handle_hover_cursor(
+    ctx: &egui::Context,
+    handle: DragHandle,
+    angle: f32,
+) {
+    let icon = match handle {
+        DragHandle::Pivot => CursorIcon::Crosshair,
+        DragHandle::Move => CursorIcon::Move,
+        DragHandle::Rotate => CursorIcon::Grab,
+        DragHandle::Edge(0) | DragHandle::Edge(2) => resize_cursor_for_angle(angle + PI * 0.5),
+        DragHandle::Edge(_) => resize_cursor_for_angle(angle),
+        DragHandle::Corner(0) | DragHandle::Corner(2) => resize_cursor_for_angle(angle + PI * 0.25),
+        DragHandle::Corner(_) => resize_cursor_for_angle(angle + PI * 0.75),
+        DragHandle::Point(_) => CursorIcon::Grab,
+    };
+    ctx.set_cursor_icon(icon);
+}
+
 #[allow(clippy::too_many_arguments)]
-fn handle_move_selected_pixels(
+fn handle_move_selection(
+    ctx: &egui::Context,
+    hovered: bool,
     app: &mut PaintItApp,
     actions: &mut Vec<AppAction>,
     pointer: Option<Pos2>,
     primary_pressed: bool,
+    secondary_pressed: bool,
     primary_down: bool,
-    s2c: impl Fn(Pos2) -> [f32; 2],
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    secondary_down: bool,
+    shift: bool,
+    s2c: &impl Fn(Pos2) -> [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
     zoom: f32,
 ) {
-    if primary_pressed {
+    // Auto-lift existing selection into FloatingSelection on hover/press so 8 handles are immediately interactive!
+    if app.floating_selection.is_none() {
+        let can_lift = app
+            .active_doc()
+            .map(|d| d.selection.is_active())
+            .unwrap_or(false);
+        if can_lift {
+            if let Some(doc) = app.active_doc() {
+                app.floating_selection = FloatingSelection::from_selection(&doc.selection);
+            }
+        }
+    }
+
+    // Hover cursor feedback
+    if hovered && app.active_handle.is_none() {
+        if let (Some(p), Some(fs)) = (pointer, &app.floating_selection) {
+            let c = s2c(p);
+            let h = hit_test_8handle_box(
+                p,
+                c,
+                fs.center,
+                fs.size,
+                fs.angle,
+                fs.pivot_world(),
+                fs.corners_world(),
+                fs.edges_world(),
+                c2s,
+                zoom,
+            );
+            set_8handle_hover_cursor(ctx, h, fs.angle);
+        }
+    }
+
+    if primary_pressed || secondary_pressed {
+        let Some(p) = pointer else { return };
+        let c = s2c(p);
+        if c[0] < -1.0e5 || c[1] < -1.0e5 {
+            return;
+        }
+        if let Some(fs) = &app.floating_selection {
+            let hit = if secondary_pressed {
+                // Paint.NET exact: Right-mouse drag ANYWHERE rotates around the pivot!
+                DragHandle::Rotate
+            } else {
+                hit_test_8handle_box(
+                    p,
+                    c,
+                    fs.center,
+                    fs.size,
+                    fs.angle,
+                    fs.pivot_world(),
+                    fs.corners_world(),
+                    fs.edges_world(),
+                    c2s,
+                    zoom,
+                )
+            };
+            let pivot = fs.pivot_world();
+            app.active_handle = Some(hit);
+            app.drag_start_canvas = Some(c);
+            app.drag_orig_box = Some((fs.center, fs.size, fs.angle));
+            app.drag_start_angle = (c[1] - pivot[1]).atan2(c[0] - pivot[0]) - fs.angle;
+        }
+    } else if primary_down || secondary_down {
+        if let (Some(p), Some(handle), Some(start)) = (pointer, app.active_handle, app.drag_start_canvas) {
+            let c = s2c(p);
+            let mut changed = false;
+            if let Some(fs) = &mut app.floating_selection {
+                set_8handle_hover_cursor(ctx, handle, fs.angle);
+                match handle {
+                    DragHandle::Pivot => {
+                        fs.pivot_offset = [c[0] - fs.center[0], c[1] - fs.center[1]];
+                    }
+                    DragHandle::Move => {
+                        fs.center[0] += c[0] - start[0];
+                        fs.center[1] += c[1] - start[1];
+                        app.drag_start_canvas = Some(c);
+                        changed = true;
+                    }
+                    DragHandle::Rotate => {
+                        let pivot = fs.pivot_world();
+                        let raw_a = (c[1] - pivot[1]).atan2(c[0] - pivot[0]) - app.drag_start_angle;
+                        let target_a = if shift { snap_angle_15deg(raw_a) } else { raw_a };
+                        apply_box_rotate_around_pivot(&mut fs.center, &mut fs.pivot_offset, &mut fs.angle, target_a);
+                        changed = true;
+                    }
+                    DragHandle::Edge(eidx) => {
+                        if let Some((oc, os, oa)) = app.drag_orig_box {
+                            fs.center = oc;
+                            fs.size = os;
+                            fs.angle = oa;
+                        }
+                        apply_box_edge_drag(&mut fs.center, &mut fs.size, fs.angle, eidx, c);
+                        changed = true;
+                    }
+                    DragHandle::Corner(cidx) => {
+                        if let Some((oc, os, oa)) = app.drag_orig_box {
+                            fs.center = oc;
+                            fs.size = os;
+                            fs.angle = oa;
+                        }
+                        let aspect = fs.orig_aspect();
+                        apply_box_corner_drag(&mut fs.center, &mut fs.size, fs.angle, cidx, c, shift, aspect);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if changed {
+                actions.push(AppAction::RefreshInteractiveOverlay);
+            }
+        }
+    } else {
+        app.active_handle = None;
+        app.drag_orig_box = None;
+        app.active_snap_lines = (None, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_move_selected_pixels(
+    ctx: &egui::Context,
+    hovered: bool,
+    app: &mut PaintItApp,
+    actions: &mut Vec<AppAction>,
+    pointer: Option<Pos2>,
+    primary_pressed: bool,
+    secondary_pressed: bool,
+    primary_down: bool,
+    secondary_down: bool,
+    shift: bool,
+    s2c: &impl Fn(Pos2) -> [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
+    zoom: f32,
+) {
+    // Live OS cursor feedback over the 8 handles, pivot, inside, or outside!
+    if hovered && app.active_handle.is_none() {
+        if let (Some(p), Some(fp)) = (pointer, &app.floating_pixels) {
+            let c = s2c(p);
+            let h = hit_test_8handle_box(
+                p,
+                c,
+                fp.center,
+                fp.size,
+                fp.angle,
+                fp.pivot_world(),
+                fp.corners_world(),
+                fp.edges_world(),
+                c2s,
+                zoom,
+            );
+            set_8handle_hover_cursor(ctx, h, fp.angle);
+        } else {
+            ctx.set_cursor_icon(CursorIcon::Move);
+        }
+    }
+
+    if primary_pressed || secondary_pressed {
         let Some(p) = pointer else { return };
         let c = s2c(p);
         if c[0] < -1.0e5 || c[1] < -1.0e5 {
             return;
         }
         if app.floating_pixels.is_none() {
-            // NEVER extract LayerKind::Scene3D, Video, Group, or Adjustment into a phantom movable plane!
-            let non_movable = app
-                .active_doc()
-                .map(|d| {
-                    let l = d.active_layer_ref();
-                    l.is_scene3d()
-                        || l.is_video()
-                        || l.is_group()
-                        || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
-                })
-                .unwrap_or(true);
-            if non_movable {
-                app.focus_paintable_2d_target();
-                let still_bad = app
-                    .active_doc()
-                    .map(|d| {
-                        let l = d.active_layer_ref();
-                        l.is_scene3d()
-                            || l.is_video()
-                            || l.is_group()
-                            || matches!(l.kind, crate::engine::LayerKind::Adjustment(_))
-                    })
-                    .unwrap_or(true);
-                if still_bad {
-                    app.set_toast("Select a 2D raster layer to move pixels (use 3D Gizmos to move 3D/Video planes)".into());
-                    return;
-                }
+            if !ensure_paintable_2d_layer(app, false) {
+                return;
             }
+            let sampling = app.tool_settings.transform_sampling;
             if let Some(doc) = app.active_doc_mut() {
                 let (surf, bounds) = doc.extract_selected_surface(false);
                 let backup = doc.active_layer_ref().surface.clone();
                 let layer_idx = doc.active_layer;
                 let sel = doc.selection.clone();
+                let orig_sel_mask = sel.mask.clone();
+                let orig_mask_dims = (sel.width, sel.height);
+                // Proportional feathered lift so soft selections NEVER leave jagged punch-out edges!
                 if let Some(mask) = &sel.mask {
                     let layer = doc.active_layer_mut();
                     for y in 0..layer.surface.height {
                         let row = y as usize * layer.surface.width as usize;
                         for x in 0..layer.surface.width {
-                            if mask[row + x as usize] > 0 {
+                            let m = mask[row + x as usize] as u32;
+                            if m == 255 {
                                 layer.surface.set_pixel(x, y, [0, 0, 0, 0]);
+                            } else if m > 0 {
+                                let mut px = layer.surface.get_pixel(x, y);
+                                px[3] = ((px[3] as u32 * (255 - m) + 127) / 255) as u8;
+                                if px[3] == 0 {
+                                    px = [0, 0, 0, 0];
+                                }
+                                layer.surface.set_pixel(x, y, px);
                             }
                         }
                     }
                 } else {
                     doc.active_layer_mut().surface.clear();
                 }
-                app.floating_pixels = Some(FloatingPixels {
+                let fp = FloatingPixels {
                     pixels: surf,
                     orig_bounds: bounds,
-                    center: [bounds.x as f32 + bounds.w as f32 * 0.5, bounds.y as f32 + bounds.h as f32 * 0.5],
-                    size: [bounds.w as f32, bounds.h as f32],
+                    center: [
+                        bounds.x as f32 + bounds.w as f32 * 0.5,
+                        bounds.y as f32 + bounds.h as f32 * 0.5,
+                    ],
+                    size: [bounds.w.max(1) as f32, bounds.h.max(1) as f32],
                     angle: 0.0,
+                    pivot_offset: [0.0, 0.0],
+                    flip_h: false,
+                    flip_v: false,
+                    sampling,
+                    orig_sel_mask,
+                    orig_mask_dims,
                     layer_backup: backup,
                     layer_index: layer_idx,
                     is_paste: false,
-                });
+                    is_new_layer_paste: false,
+                };
+                fp.sync_selection(&mut doc.selection);
+                app.floating_pixels = Some(fp);
                 actions.push(AppAction::RefreshInteractiveOverlay);
             }
         }
 
         if let Some(fp) = &app.floating_pixels {
-            let corners = floating_corners_screen(fp, &c2s);
-            let mut hit = None;
-            for (idx, cp) in corners.iter().enumerate() {
-                if p.distance(*cp) <= 10.0 {
-                    hit = Some(DragHandle::Corner(idx));
-                    break;
-                }
-            }
-            if hit.is_none() {
-                let dx = c[0] - fp.center[0];
-                let dy = c[1] - fp.center[1];
-                let (sin_a, cos_a) = fp.angle.sin_cos();
-                let lx = dx * cos_a + dy * sin_a;
-                let ly = -dx * sin_a + dy * cos_a;
-                if lx.abs() <= fp.size[0] * 0.5 + 8.0 / zoom && ly.abs() <= fp.size[1] * 0.5 + 8.0 / zoom {
-                    hit = Some(DragHandle::Move);
-                } else {
-                    hit = Some(DragHandle::Rotate);
-                }
-            }
-            app.active_handle = hit;
+            let hit = if secondary_pressed {
+                // Exact Paint.NET signature feature: RMB drag ANYWHERE rotates around movable pivot!
+                DragHandle::Rotate
+            } else {
+                hit_test_8handle_box(
+                    p,
+                    c,
+                    fp.center,
+                    fp.size,
+                    fp.angle,
+                    fp.pivot_world(),
+                    fp.corners_world(),
+                    fp.edges_world(),
+                    c2s,
+                    zoom,
+                )
+            };
+            let pivot = fp.pivot_world();
+            app.active_handle = Some(hit);
             app.drag_start_canvas = Some(c);
-            app.drag_start_angle = (c[1] - fp.center[1]).atan2(c[0] - fp.center[0]) - fp.angle;
+            app.drag_orig_box = Some((fp.center, fp.size, fp.angle));
+            app.drag_start_angle = (c[1] - pivot[1]).atan2(c[0] - pivot[0]) - fp.angle;
         }
-    } else if primary_down {
+    } else if primary_down || secondary_down {
         if let (Some(p), Some(handle), Some(start)) = (pointer, app.active_handle, app.drag_start_canvas) {
             let c = s2c(p);
             let mut changed = false;
             let snap_thresh = (8.0 / zoom).clamp(2.0, 20.0);
             let doc_snap = app.active_doc().map(|d| (d.snap_to_guides, d.width, d.height));
             if let Some(fp) = &mut app.floating_pixels {
+                set_8handle_hover_cursor(ctx, handle, fp.angle);
                 match handle {
+                    DragHandle::Pivot => {
+                        fp.pivot_offset = [c[0] - fp.center[0], c[1] - fp.center[1]];
+                    }
                     DragHandle::Move => {
                         fp.center[0] += c[0] - start[0];
                         fp.center[1] += c[1] - start[1];
@@ -2090,16 +2697,29 @@ fn handle_move_selected_pixels(
                         changed = true;
                     }
                     DragHandle::Rotate => {
-                        let a = (c[1] - fp.center[1]).atan2(c[0] - fp.center[0]);
-                        fp.angle = a - app.drag_start_angle;
+                        let pivot = fp.pivot_world();
+                        let raw_a = (c[1] - pivot[1]).atan2(c[0] - pivot[0]) - app.drag_start_angle;
+                        let target_a = if shift { snap_angle_15deg(raw_a) } else { raw_a };
+                        apply_box_rotate_around_pivot(&mut fp.center, &mut fp.pivot_offset, &mut fp.angle, target_a);
                         changed = true;
                     }
-                    DragHandle::Corner(_) => {
-                        let dx = c[0] - fp.center[0];
-                        let dy = c[1] - fp.center[1];
-                        let (sin_a, cos_a) = fp.angle.sin_cos();
-                        fp.size[0] = ((dx * cos_a + dy * sin_a).abs() * 2.0).max(4.0);
-                        fp.size[1] = ((-dx * sin_a + dy * cos_a).abs() * 2.0).max(4.0);
+                    DragHandle::Edge(eidx) => {
+                        if let Some((oc, os, oa)) = app.drag_orig_box {
+                            fp.center = oc;
+                            fp.size = os;
+                            fp.angle = oa;
+                        }
+                        apply_box_edge_drag(&mut fp.center, &mut fp.size, fp.angle, eidx, c);
+                        changed = true;
+                    }
+                    DragHandle::Corner(cidx) => {
+                        if let Some((oc, os, oa)) = app.drag_orig_box {
+                            fp.center = oc;
+                            fp.size = os;
+                            fp.angle = oa;
+                        }
+                        let aspect = fp.orig_aspect();
+                        apply_box_corner_drag(&mut fp.center, &mut fp.size, fp.angle, cidx, c, shift, aspect);
                         changed = true;
                     }
                     _ => {}
@@ -2111,6 +2731,7 @@ fn handle_move_selected_pixels(
         }
     } else {
         app.active_handle = None;
+        app.drag_orig_box = None;
         app.active_snap_lines = (None, None);
     }
 }
@@ -2124,19 +2745,46 @@ fn handle_gradient_tool(
     secondary_pressed: bool,
     primary_down: bool,
     secondary_down: bool,
-    s2c: impl Fn(Pos2) -> [f32; 2],
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    shift: bool,
+    ctrl: bool,
+    s2c: &impl Fn(Pos2) -> [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
 ) {
     if primary_pressed || secondary_pressed {
         let Some(p) = pointer else { return };
+        if !ensure_paintable_2d_layer(app, false) {
+            return;
+        }
         let c = s2c(p);
-        if let Some(g) = &app.interactive_gradient {
-            if p.distance(c2s(g.start)) <= 12.0 {
-                app.active_handle = Some(DragHandle::Point(0));
+        if let Some(g) = &mut app.interactive_gradient {
+            let sa = c2s(g.start);
+            let sb = c2s(g.end);
+            if p.distance(sa) <= 13.0 {
+                if secondary_pressed {
+                    g.swapped = !g.swapped;
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                app.active_handle = Some(if ctrl { DragHandle::Move } else { DragHandle::Point(0) });
+                app.drag_start_canvas = Some(c);
                 return;
             }
-            if p.distance(c2s(g.end)) <= 12.0 {
-                app.active_handle = Some(DragHandle::Point(1));
+            if p.distance(sb) <= 13.0 {
+                if secondary_pressed {
+                    g.swapped = !g.swapped;
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                app.active_handle = Some(if ctrl { DragHandle::Move } else { DragHandle::Point(1) });
+                app.drag_start_canvas = Some(c);
+                return;
+            }
+            // Dragging near the connecting line (or Ctrl+drag) moves BOTH nubs together!
+            if dist_to_segment(p, sa, sb) <= 10.0 {
+                if secondary_pressed {
+                    g.swapped = !g.swapped;
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
+                app.active_handle = Some(DragHandle::Move);
+                app.drag_start_canvas = Some(c);
                 return;
             }
             app.commit_interactive();
@@ -2148,20 +2796,50 @@ fn handle_gradient_tool(
             secondary: app.secondary_color,
             kind: app.tool_settings.gradient_kind,
             mode: app.tool_settings.gradient_mode,
+            repeat: app.tool_settings.gradient_repeat,
+            alpha_blending: app.tool_settings.alpha_blending,
             swapped: secondary_pressed,
         });
         app.active_handle = Some(DragHandle::Point(1));
+        app.drag_start_canvas = Some(c);
         actions.push(AppAction::RefreshInteractiveOverlay);
     } else if primary_down || secondary_down {
-        if let (Some(p), Some(DragHandle::Point(idx))) = (pointer, app.active_handle) {
+        if let (Some(p), Some(handle)) = (pointer, app.active_handle) {
             let c = s2c(p);
             if let Some(g) = &mut app.interactive_gradient {
-                if idx == 0 {
-                    g.start = c;
-                } else {
-                    g.end = c;
+                match handle {
+                    DragHandle::Move => {
+                        if let Some(prev) = app.drag_start_canvas {
+                            let dx = c[0] - prev[0];
+                            let dy = c[1] - prev[1];
+                            g.start[0] += dx;
+                            g.start[1] += dy;
+                            g.end[0] += dx;
+                            g.end[1] += dy;
+                            app.drag_start_canvas = Some(c);
+                            actions.push(AppAction::RefreshInteractiveOverlay);
+                        }
+                    }
+                    DragHandle::Point(idx) => {
+                        if ctrl {
+                            if let Some(prev) = app.drag_start_canvas {
+                                let dx = c[0] - prev[0];
+                                let dy = c[1] - prev[1];
+                                g.start[0] += dx;
+                                g.start[1] += dy;
+                                g.end[0] += dx;
+                                g.end[1] += dy;
+                                app.drag_start_canvas = Some(c);
+                            }
+                        } else if idx == 0 {
+                            g.start = if shift { snap_line_15deg(g.end, c) } else { c };
+                        } else {
+                            g.end = if shift { snap_line_15deg(g.start, c) } else { c };
+                        }
+                        actions.push(AppAction::RefreshInteractiveOverlay);
+                    }
+                    _ => {}
                 }
-                actions.push(AppAction::RefreshInteractiveOverlay);
             }
         }
     } else {
@@ -2171,64 +2849,150 @@ fn handle_gradient_tool(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_shapes_tool(
+    ctx: &egui::Context,
+    hovered: bool,
     app: &mut PaintItApp,
     actions: &mut Vec<AppAction>,
     pointer: Option<Pos2>,
     primary_pressed: bool,
+    secondary_pressed: bool,
     primary_down: bool,
+    secondary_down: bool,
     shift: bool,
-    s2c: impl Fn(Pos2) -> [f32; 2],
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    ctrl: bool,
+    s2c: &impl Fn(Pos2) -> [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
     zoom: f32,
 ) {
-    if primary_pressed {
+    if hovered && app.active_handle.is_none() {
+        if let (Some(p), Some(sh)) = (pointer, &app.interactive_shape) {
+            let c = s2c(p);
+            let h = hit_test_8handle_box(
+                p,
+                c,
+                sh.center(),
+                sh.size(),
+                sh.angle,
+                sh.pivot_world(),
+                sh.corners_world(),
+                sh.edges_world(),
+                c2s,
+                zoom,
+            );
+            set_8handle_hover_cursor(ctx, h, sh.angle);
+        } else {
+            ctx.set_cursor_icon(CursorIcon::Crosshair);
+        }
+    }
+
+    if primary_pressed || secondary_pressed {
         let Some(p) = pointer else { return };
         let c = s2c(p);
+        if c[0] < -1.0e5 || c[1] < -1.0e5 {
+            return;
+        }
         if let Some(sh) = &app.interactive_shape {
-            let corners = [
-                [sh.rect[0], sh.rect[1]],
-                [sh.rect[2], sh.rect[1]],
-                [sh.rect[2], sh.rect[3]],
-                [sh.rect[0], sh.rect[3]],
-            ];
-            for (i, pt) in corners.iter().enumerate() {
-                if p.distance(c2s(*pt)) <= 10.0 {
-                    app.active_handle = Some(DragHandle::Corner(i));
-                    app.drag_start_canvas = Some(c);
-                    return;
-                }
-            }
-            let min_x = sh.rect[0].min(sh.rect[2]);
-            let max_x = sh.rect[0].max(sh.rect[2]);
-            let min_y = sh.rect[1].min(sh.rect[3]);
-            let max_y = sh.rect[1].max(sh.rect[3]);
-            if c[0] >= min_x && c[0] <= max_x && c[1] >= min_y && c[1] <= max_y {
-                app.active_handle = Some(DragHandle::Move);
+            let hit = if secondary_pressed {
+                // Exact Paint.NET: RMB drag anywhere rotates the active shape around its pivot!
+                DragHandle::Rotate
+            } else {
+                hit_test_8handle_box(
+                    p,
+                    c,
+                    sh.center(),
+                    sh.size(),
+                    sh.angle,
+                    sh.pivot_world(),
+                    sh.corners_world(),
+                    sh.edges_world(),
+                    c2s,
+                    zoom,
+                )
+            };
+            // On LMB click completely outside the shape (Rotate hit), Paint.NET starts a NEW shape after committing
+            // unless the user specifically right-clicks (RMB) to rotate!
+            if primary_pressed && hit == DragHandle::Rotate {
+                app.commit_interactive();
+            } else {
+                let pivot = sh.pivot_world();
+                app.active_handle = Some(hit);
                 app.drag_start_canvas = Some(c);
+                app.drag_orig_box = Some((sh.center(), sh.size(), sh.angle));
+                app.drag_start_angle = (c[1] - pivot[1]).atan2(c[0] - pivot[0]) - sh.angle;
                 return;
             }
-            app.commit_interactive();
         }
+        if !ensure_paintable_2d_layer(app, false) {
+            return;
+        }
+        let (pcol, scol) = if secondary_pressed {
+            (app.secondary_color, app.primary_color)
+        } else {
+            (app.primary_color, app.secondary_color)
+        };
+        let fill_color = if app.tool_settings.shape_draw_mode == ShapeDrawMode::Filled {
+            pcol
+        } else {
+            scol
+        };
         app.interactive_shape = Some(InteractiveShape {
             rect: [c[0], c[1], c[0] + 1.0, c[1] + 1.0],
+            angle: 0.0,
+            pivot_offset: [0.0, 0.0],
             kind: app.tool_settings.shape_kind,
             draw_mode: app.tool_settings.shape_draw_mode,
-            stroke_color: app.primary_color,
-            fill_color: app.secondary_color,
+            stroke_color: pcol,
+            fill_color,
             stroke_width: app.tool_settings.brush_width,
             corner_radius: app.tool_settings.corner_radius,
+            dash_style: app.tool_settings.dash_style,
             antialiasing: app.tool_settings.antialiasing,
+            alpha_blending: app.tool_settings.alpha_blending,
+            swapped: secondary_pressed,
             editing_layer_idx: None,
         });
-        app.active_handle = Some(DragHandle::Corner(2));
+        // Use Point(99) to denote initial creation drag (supports Ctrl drag-from-center & Shift 1:1!)
+        app.active_handle = Some(DragHandle::Point(99));
         app.drag_start_canvas = Some(c);
+        app.drag_orig_box = None;
         actions.push(AppAction::RefreshInteractiveOverlay);
-    } else if primary_down {
+    } else if primary_down || secondary_down {
         if let (Some(p), Some(handle)) = (pointer, app.active_handle) {
-            let mut c = s2c(p);
+            let c = s2c(p);
             let snap_thresh = (8.0 / zoom).clamp(2.0, 20.0);
             if let Some(sh) = &mut app.interactive_shape {
+                if handle != DragHandle::Point(99) {
+                    set_8handle_hover_cursor(ctx, handle, sh.angle);
+                }
                 match handle {
+                    DragHandle::Point(99) => {
+                        if let Some(origin) = app.drag_start_canvas {
+                            let mut end = c;
+                            if shift {
+                                let dx = end[0] - origin[0];
+                                let dy = end[1] - origin[1];
+                                let side = dx.abs().max(dy.abs());
+                                end = [origin[0] + side * dx.signum(), origin[1] + side * dy.signum()];
+                            }
+                            if ctrl {
+                                // Paint.NET / standard Ctrl+drag creates shape centered on click point!
+                                let hw = (end[0] - origin[0]).abs().max(1.0);
+                                let hh = (end[1] - origin[1]).abs().max(1.0);
+                                sh.rect = [origin[0] - hw, origin[1] - hh, origin[0] + hw, origin[1] + hh];
+                            } else {
+                                sh.rect = [
+                                    origin[0].min(end[0]),
+                                    origin[1].min(end[1]),
+                                    origin[0].max(end[0]).max(origin[0].min(end[0]) + 1.0),
+                                    origin[1].max(end[1]).max(origin[1].min(end[1]) + 1.0),
+                                ];
+                            }
+                        }
+                    }
+                    DragHandle::Pivot => {
+                        let center = sh.center();
+                        sh.pivot_offset = [c[0] - center[0], c[1] - center[1]];
+                    }
                     DragHandle::Move => {
                         if let Some(prev) = app.drag_start_canvas {
                             let dx = c[0] - prev[0];
@@ -2237,7 +3001,7 @@ fn handle_shapes_tool(
                             sh.rect[1] += dy;
                             sh.rect[2] += dx;
                             sh.rect[3] += dy;
-                            let center = [(sh.rect[0] + sh.rect[2]) * 0.5, (sh.rect[1] + sh.rect[3]) * 0.5];
+                            let center = sh.center();
                             if let Some(doc) = app.documents.get(app.active_doc_idx) {
                                 let (sn, sx, sy) = doc.snap_point(center, snap_thresh);
                                 let sdx = sn[0] - center[0];
@@ -2251,19 +3015,27 @@ fn handle_shapes_tool(
                             app.drag_start_canvas = Some(c);
                         }
                     }
-                    DragHandle::Corner(i) => {
-                        if shift && i == 2 {
-                            let dx = c[0] - sh.rect[0];
-                            let dy = c[1] - sh.rect[1];
-                            let side = dx.abs().max(dy.abs());
-                            c = [sh.rect[0] + side * dx.signum(), sh.rect[1] + side * dy.signum()];
-                        }
-                        match i {
-                            0 => { sh.rect[0] = c[0]; sh.rect[1] = c[1]; }
-                            1 => { sh.rect[2] = c[0]; sh.rect[1] = c[1]; }
-                            2 => { sh.rect[2] = c[0]; sh.rect[3] = c[1]; }
-                            _ => { sh.rect[0] = c[0]; sh.rect[3] = c[1]; }
-                        }
+                    DragHandle::Rotate => {
+                        let pivot = sh.pivot_world();
+                        let raw_a = (c[1] - pivot[1]).atan2(c[0] - pivot[0]) - app.drag_start_angle;
+                        let target_a = if shift { snap_angle_15deg(raw_a) } else { raw_a };
+                        let mut center = sh.center();
+                        let size = sh.size();
+                        apply_box_rotate_around_pivot(&mut center, &mut sh.pivot_offset, &mut sh.angle, target_a);
+                        sh.set_center_size(center, size);
+                    }
+                    DragHandle::Edge(eidx) => {
+                        let (mut center, mut size, oa) = app.drag_orig_box.unwrap_or((sh.center(), sh.size(), sh.angle));
+                        sh.angle = oa;
+                        apply_box_edge_drag(&mut center, &mut size, sh.angle, eidx, c);
+                        sh.set_center_size(center, size);
+                    }
+                    DragHandle::Corner(cidx) => {
+                        let (mut center, mut size, oa) = app.drag_orig_box.unwrap_or((sh.center(), sh.size(), sh.angle));
+                        sh.angle = oa;
+                        let orig_aspect = if shift { 1.0 } else { (size[0] / size[1].max(1.0)).max(0.01) };
+                        apply_box_corner_drag(&mut center, &mut size, sh.angle, cidx, c, shift, orig_aspect);
+                        sh.set_center_size(center, size);
                     }
                     _ => {}
                 }
@@ -2272,6 +3044,7 @@ fn handle_shapes_tool(
         }
     } else {
         app.active_handle = None;
+        app.drag_orig_box = None;
         app.active_snap_lines = (None, None);
     }
 }
@@ -2282,46 +3055,108 @@ fn handle_curve_tool(
     actions: &mut Vec<AppAction>,
     pointer: Option<Pos2>,
     primary_pressed: bool,
+    secondary_pressed: bool,
     primary_down: bool,
-    s2c: impl Fn(Pos2) -> [f32; 2],
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    secondary_down: bool,
+    shift: bool,
+    ctrl: bool,
+    s2c: &impl Fn(Pos2) -> [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
 ) {
-    if primary_pressed {
+    if primary_pressed || secondary_pressed {
         let Some(p) = pointer else { return };
         let c = s2c(p);
-        if let Some(cv) = &app.interactive_curve {
-            // Generous 16px hit radius so grabbing any of the 4 curve nubs feels effortless!
+        if let Some(cv) = &mut app.interactive_curve {
+            // Generous 16px hit radius on all 4 Paint.NET curve nubs!
             for (i, pt) in cv.pts.iter().enumerate() {
                 if p.distance(c2s(*pt)) <= 16.0 {
-                    app.active_handle = Some(DragHandle::Point(i));
+                    // Paint.NET signature: dragging middle nubs with RMB switches to Cubic Bezier, LMB switches to Spline!
+                    if i == 1 || i == 2 {
+                        let want_spline = primary_pressed;
+                        cv.spline_mode = want_spline;
+                        app.tool_settings.curve_spline_mode = want_spline;
+                    }
+                    app.active_handle = Some(if ctrl { DragHandle::Move } else { DragHandle::Point(i) });
+                    app.drag_start_canvas = Some(c);
+                    actions.push(AppAction::RefreshInteractiveOverlay);
                     return;
                 }
             }
+            // Clicking along the curve body (or Ctrl+drag) moves ALL 4 nubs together!
+            let bez = if cv.spline_mode { spline4_to_bezier(cv.pts) } else { cv.pts };
+            let mut near_body = false;
+            for step in 0..20 {
+                let a = c2s(eval_cubic_bezier(bez, step as f32 / 20.0));
+                let b = c2s(eval_cubic_bezier(bez, (step + 1) as f32 / 20.0));
+                if dist_to_segment(p, a, b) <= 9.0 {
+                    near_body = true;
+                    break;
+                }
+            }
+            if near_body {
+                app.active_handle = Some(DragHandle::Move);
+                app.drag_start_canvas = Some(c);
+                return;
+            }
             app.commit_interactive();
         }
+        if !ensure_paintable_2d_layer(app, false) {
+            return;
+        }
+        let col = if secondary_pressed {
+            app.secondary_color
+        } else {
+            app.primary_color
+        };
         app.interactive_curve = Some(InteractiveCurve {
             pts: [c, c, c, c],
-            color: app.primary_color,
+            color: col,
             width: app.tool_settings.brush_width,
             dash: app.tool_settings.dash_style,
             arrow_start: app.tool_settings.arrow_start,
             arrow_end: app.tool_settings.arrow_end,
             antialiasing: app.tool_settings.antialiasing,
+            alpha_blending: app.tool_settings.alpha_blending,
+            swapped: secondary_pressed,
             spline_mode: app.tool_settings.curve_spline_mode,
         });
         app.active_handle = Some(DragHandle::Point(99));
+        app.drag_start_canvas = Some(c);
         actions.push(AppAction::RefreshInteractiveOverlay);
-    } else if primary_down {
-        if let (Some(p), Some(DragHandle::Point(idx))) = (pointer, app.active_handle) {
+    } else if primary_down || secondary_down {
+        if let (Some(p), Some(handle)) = (pointer, app.active_handle) {
             let c = s2c(p);
             if let Some(cv) = &mut app.interactive_curve {
-                if idx == 99 {
-                    let s = cv.pts[0];
-                    cv.pts[3] = c;
-                    cv.pts[1] = [s[0] + (c[0] - s[0]) * 0.333, s[1] + (c[1] - s[1]) * 0.333];
-                    cv.pts[2] = [s[0] + (c[0] - s[0]) * 0.667, s[1] + (c[1] - s[1]) * 0.667];
-                } else if idx < 4 {
-                    cv.pts[idx] = c;
+                match handle {
+                    DragHandle::Move => {
+                        if let Some(prev) = app.drag_start_canvas {
+                            let dx = c[0] - prev[0];
+                            let dy = c[1] - prev[1];
+                            for pt in &mut cv.pts {
+                                pt[0] += dx;
+                                pt[1] += dy;
+                            }
+                            app.drag_start_canvas = Some(c);
+                        }
+                    }
+                    DragHandle::Point(99) => {
+                        let s = cv.pts[0];
+                        let end = if shift { snap_line_15deg(s, c) } else { c };
+                        cv.pts[3] = end;
+                        cv.pts[1] = [s[0] + (end[0] - s[0]) * 0.333, s[1] + (end[1] - s[1]) * 0.333];
+                        cv.pts[2] = [s[0] + (end[0] - s[0]) * 0.667, s[1] + (end[1] - s[1]) * 0.667];
+                    }
+                    DragHandle::Point(idx) if idx < 4 => {
+                        let pt = if shift && idx == 0 {
+                            snap_line_15deg(cv.pts[3], c)
+                        } else if shift && idx == 3 {
+                            snap_line_15deg(cv.pts[0], c)
+                        } else {
+                            c
+                        };
+                        cv.pts[idx] = pt;
+                    }
+                    _ => {}
                 }
                 actions.push(AppAction::RefreshInteractiveOverlay);
             }
@@ -2829,6 +3664,25 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
+fn text_move_nub_screen(
+    app: &PaintItApp,
+    t: &InteractiveText,
+    c2s: &impl Fn([f32; 2]) -> Pos2,
+) -> (Pos2, [f32; 2], f32) {
+    let (caret, lh, bounds) = crate::tools::text::measure_text_caret_and_bounds(
+        &t.text,
+        t.cursor_byte,
+        t.pos,
+        &app.tool_settings.font_family,
+        app.tool_settings.font_size,
+        app.tool_settings.font_bold,
+        app.tool_settings.font_italic,
+        app.tool_settings.text_align,
+    );
+    let br_s = c2s([bounds[2], bounds[3]]);
+    (pos2(br_s.x + 12.0, br_s.y + 10.0), caret, lh)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_text_tool(
     ctx: &egui::Context,
@@ -2836,26 +3690,41 @@ fn handle_text_tool(
     actions: &mut Vec<AppAction>,
     pointer: Option<Pos2>,
     primary_pressed: bool,
+    secondary_pressed: bool,
     primary_down: bool,
-    s2c: impl Fn(Pos2) -> [f32; 2],
-    c2s: impl Fn([f32; 2]) -> Pos2,
+    s2c: &impl Fn(Pos2) -> [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
 ) {
-    if primary_pressed {
+    if primary_pressed || secondary_pressed {
         if let Some(p) = pointer {
             let c = s2c(p);
             if let Some(txt) = &app.interactive_text {
-                let nub = c2s([txt.pos[0] - 10.0, txt.pos[1] - 10.0]);
-                if p.distance(nub) <= 14.0 {
+                let (nub, _, _) = text_move_nub_screen(app, txt, c2s);
+                let top_left_nub = c2s([txt.pos[0] - 10.0, txt.pos[1] - 10.0]);
+                if primary_pressed && (p.distance(nub) <= 14.0 || p.distance(top_left_nub) <= 12.0) {
                     app.active_handle = Some(DragHandle::Move);
                     app.drag_start_canvas = Some(c);
                     return;
                 }
                 app.commit_interactive();
             }
+            if !ensure_paintable_2d_layer(app, false) {
+                return;
+            }
+            let col = if secondary_pressed {
+                app.secondary_color
+            } else {
+                app.primary_color
+            };
             app.interactive_text = Some(InteractiveText {
                 pos: c,
                 text: String::new(),
-                color: app.primary_color,
+                cursor_byte: 0,
+                color: col,
+                strikethrough: app.tool_settings.font_strikethrough,
+                antialiasing: app.tool_settings.antialiasing,
+                alpha_blending: app.tool_settings.alpha_blending,
+                swapped: secondary_pressed,
                 editing_layer_idx: None,
             });
             actions.push(AppAction::RefreshInteractiveOverlay);
@@ -2878,25 +3747,81 @@ fn handle_text_tool(
         let mut changed = false;
         ctx.input(|i| {
             for ev in &i.events {
+                let Some(t) = &mut app.interactive_text else {
+                    break;
+                };
+                // Keep cursor_byte strictly on a valid UTF-8 char boundary
+                t.cursor_byte = t.cursor_byte.min(t.text.len());
+                while t.cursor_byte > 0 && !t.text.is_char_boundary(t.cursor_byte) {
+                    t.cursor_byte -= 1;
+                }
                 match ev {
                     egui::Event::Text(s) => {
-                        if let Some(t) = &mut app.interactive_text {
-                            t.text.push_str(s);
+                        t.text.insert_str(t.cursor_byte, s);
+                        t.cursor_byte += s.len();
+                        changed = true;
+                    }
+                    egui::Event::Paste(s) => {
+                        let clean = s.replace("\r\n", "\n").replace('\r', "\n");
+                        t.text.insert_str(t.cursor_byte, &clean);
+                        t.cursor_byte += clean.len();
+                        changed = true;
+                    }
+                    egui::Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                        if t.cursor_byte > 0 {
+                            let mut prev = t.cursor_byte - 1;
+                            while prev > 0 && !t.text.is_char_boundary(prev) {
+                                prev -= 1;
+                            }
+                            t.text.drain(prev..t.cursor_byte);
+                            t.cursor_byte = prev;
                             changed = true;
                         }
                     }
-                    egui::Event::Key { key: Key::Backspace, pressed: true, .. } => {
-                        if let Some(t) = &mut app.interactive_text {
-                            t.text.pop();
+                    egui::Event::Key { key: Key::Delete, pressed: true, .. } => {
+                        if t.cursor_byte < t.text.len() {
+                            let mut next = t.cursor_byte + 1;
+                            while next < t.text.len() && !t.text.is_char_boundary(next) {
+                                next += 1;
+                            }
+                            t.text.drain(t.cursor_byte..next);
                             changed = true;
                         }
+                    }
+                    egui::Event::Key { key: Key::ArrowLeft, pressed: true, .. } => {
+                        if t.cursor_byte > 0 {
+                            let mut prev = t.cursor_byte - 1;
+                            while prev > 0 && !t.text.is_char_boundary(prev) {
+                                prev -= 1;
+                            }
+                            t.cursor_byte = prev;
+                        }
+                    }
+                    egui::Event::Key { key: Key::ArrowRight, pressed: true, .. } => {
+                        if t.cursor_byte < t.text.len() {
+                            let mut next = t.cursor_byte + 1;
+                            while next < t.text.len() && !t.text.is_char_boundary(next) {
+                                next += 1;
+                            }
+                            t.cursor_byte = next;
+                        }
+                    }
+                    egui::Event::Key { key: Key::Home, pressed: true, .. } => {
+                        let line_start = t.text[..t.cursor_byte].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                        t.cursor_byte = line_start;
+                    }
+                    egui::Event::Key { key: Key::End, pressed: true, .. } => {
+                        let line_end = t.text[t.cursor_byte..]
+                            .find('\n')
+                            .map(|p| t.cursor_byte + p)
+                            .unwrap_or(t.text.len());
+                        t.cursor_byte = line_end;
                     }
                     egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } => {
                         if modifiers.shift {
-                            if let Some(t) = &mut app.interactive_text {
-                                t.text.push('\n');
-                                changed = true;
-                            }
+                            t.text.insert(t.cursor_byte, '\n');
+                            t.cursor_byte += 1;
+                            changed = true;
                         }
                     }
                     _ => {}
@@ -2909,22 +3834,52 @@ fn handle_text_tool(
     }
 }
 
-fn floating_corners_screen(fp: &FloatingPixels, c2s: &impl Fn([f32; 2]) -> Pos2) -> [Pos2; 4] {
-    let hw = fp.size[0] * 0.5;
-    let hh = fp.size[1] * 0.5;
-    let (s, c) = fp.angle.sin_cos();
-    let local = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-    let mut out = [Pos2::ZERO; 4];
-    for (i, (lx, ly)) in local.iter().enumerate() {
-        out[i] = c2s([fp.center[0] + lx * c - ly * s, fp.center[1] + lx * s + ly * c]);
-    }
-    out
+fn draw_nub(painter: &Painter, pos: Pos2, accent: Color32) {
+    painter.circle_filled(pos, 5.2, Color32::WHITE);
+    painter.circle_stroke(pos, 5.2, Stroke::new(1.7, Color32::BLACK));
+    painter.circle_filled(pos, 2.3, accent);
 }
 
-fn draw_nub(painter: &Painter, pos: Pos2, accent: Color32) {
-    painter.circle_filled(pos, 5.5, Color32::WHITE);
-    painter.circle_stroke(pos, 5.5, Stroke::new(1.8, Color32::BLACK));
-    painter.circle_filled(pos, 2.5, accent);
+fn draw_square_nub(painter: &Painter, pos: Pos2, accent: Color32, hovered: bool) {
+    let sz = if hovered { 10.5 } else { 8.5 };
+    let r = Rect::from_center_size(pos, vec2(sz, sz));
+    painter.rect_filled(r, 1.5, Color32::WHITE);
+    painter.rect_stroke(r, 1.5, Stroke::new(1.5, Color32::BLACK), egui::StrokeKind::Middle);
+    painter.rect_filled(r.shrink(2.2), 0.5, accent);
+}
+
+fn draw_8handle_box_gizmo(
+    painter: &Painter,
+    corners_world: [[f32; 2]; 4],
+    edges_world: [[f32; 2]; 4],
+    pivot_world: [f32; 2],
+    c2s: &impl Fn([f32; 2]) -> Pos2,
+    accent: Color32,
+    pointer_pos: Option<Pos2>,
+) {
+    let sc: Vec<Pos2> = corners_world.iter().map(|&c| c2s(c)).collect();
+    painter.add(Shape::closed_line(sc.clone(), Stroke::new(2.2, Color32::from_black_alpha(170))));
+    painter.add(Shape::closed_line(sc.clone(), Stroke::new(1.3, accent)));
+    // 4 Corner nubs
+    for &cp in &sc {
+        let hov = pointer_pos.map(|mp| mp.distance(cp) <= 10.5).unwrap_or(false);
+        draw_square_nub(painter, cp, accent, hov);
+    }
+    // 4 Side-edge midpoint nubs (Paint.NET exact!)
+    for ew in edges_world {
+        let ep = c2s(ew);
+        let hov = pointer_pos.map(|mp| mp.distance(ep) <= 10.5).unwrap_or(false);
+        draw_square_nub(painter, ep, Color32::from_rgb(245, 250, 255), hov);
+    }
+    // Movable rotation pivot crosshair (Paint.NET exact!)
+    let pv = c2s(pivot_world);
+    let pv_hov = pointer_pos.map(|mp| mp.distance(pv) <= 9.0).unwrap_or(false);
+    let pv_r = if pv_hov { 7.5 } else { 6.0 };
+    painter.circle_stroke(pv, pv_r + 1.0, Stroke::new(1.8, Color32::BLACK));
+    painter.circle_stroke(pv, pv_r, Stroke::new(1.3, accent));
+    painter.line_segment([pos2(pv.x - pv_r - 3.0, pv.y), pos2(pv.x + pv_r + 3.0, pv.y)], Stroke::new(1.2, Color32::BLACK));
+    painter.line_segment([pos2(pv.x, pv.y - pv_r - 3.0), pos2(pv.x, pv.y + pv_r + 3.0)], Stroke::new(1.2, Color32::BLACK));
+    painter.circle_filled(pv, 2.0, accent);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2965,12 +3920,46 @@ fn draw_tool_overlays(
         }
     }
 
+    // 1x1 pixel highlight cursor for Pencil at >= 300% zoom!
+    if app.active_tool == ToolId::Pencil && zoom >= 3.0 {
+        if let Some([cx, cy]) = app.cursor_canvas_pos {
+            let ix = cx.floor();
+            let iy = cy.floor();
+            let r = Rect::from_two_pos(c2s([ix, iy]), c2s([ix + 1.0, iy + 1.0]));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::BLACK), egui::StrokeKind::Outside);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
+        }
+    }
+
+    // Color Picker live color preview ring!
+    if app.active_tool == ToolId::ColorPicker {
+        if let (Some(p), Some([cx, cy])) = (pointer_pos, app.cursor_canvas_pos) {
+            if view_rect.contains(p) {
+                if let Some(col) = sample_picker_color(app, cx.floor() as i32, cy.floor() as i32) {
+                    let ring_c = pos2(p.x + 18.0, p.y - 18.0);
+                    painter.circle_filled(ring_c, 10.0, col.to_egui_opaque());
+                    painter.circle_stroke(ring_c, 10.0, Stroke::new(2.2, Color32::BLACK));
+                    painter.circle_stroke(ring_c, 8.5, Stroke::new(1.4, Color32::WHITE));
+                }
+            }
+        }
+    }
+
+    // Clone Stamp / Healing Brush anchor + LIVE dual-ring moving source indicator!
     if matches!(app.active_tool, ToolId::CloneStamp | ToolId::HealingBrush) {
         if let Some(anchor) = app.clone_anchor {
             let sp = c2s(anchor);
             painter.circle_stroke(sp, 7.0, Stroke::new(1.5, TPX_EMERALD));
             painter.line_segment([pos2(sp.x - 10.0, sp.y), pos2(sp.x + 10.0, sp.y)], Stroke::new(1.2, TPX_EMERALD));
             painter.line_segment([pos2(sp.x, sp.y - 10.0), pos2(sp.x, sp.y + 10.0)], Stroke::new(1.2, TPX_EMERALD));
+        }
+        if let (Some(offset), Some([cx, cy])) = (app.clone_offset, app.cursor_canvas_pos) {
+            let src_p = c2s([cx + offset[0], cy + offset[1]]);
+            let r = (app.tool_settings.brush_width * 0.5 * zoom).max(4.0);
+            painter.circle_stroke(src_p, r, Stroke::new(1.6, Color32::BLACK));
+            painter.circle_stroke(src_p, (r - 1.0).max(2.0), Stroke::new(1.2, TPX_MINT));
+            painter.line_segment([pos2(src_p.x - 5.0, src_p.y), pos2(src_p.x + 5.0, src_p.y)], Stroke::new(1.2, TPX_MINT));
+            painter.line_segment([pos2(src_p.x, src_p.y - 5.0), pos2(src_p.x, src_p.y + 5.0)], Stroke::new(1.2, TPX_MINT));
         }
     }
 
@@ -2991,18 +3980,27 @@ fn draw_tool_overlays(
                 })
                 .collect();
             painter.add(Shape::closed_line(pts, Stroke::new(1.5, TPX_EMERALD)));
+        } else if app.active_tool == ToolId::Zoom {
+            let r = Rect::from_two_pos(c2s(s), c2s(e));
+            if r.width().hypot(r.height()) >= 6.0 {
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 195, 255, 32));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::from_rgb(90, 195, 255)), egui::StrokeKind::Middle);
+            }
         }
     }
     if !app.lasso_points.is_empty() {
         let pts: Vec<Pos2> = app.lasso_points.iter().map(|&(x, y)| c2s([x, y])).collect();
-        painter.add(Shape::line(pts, Stroke::new(1.5, TPX_EMERALD)));
+        if pts.len() >= 3 {
+            painter.add(Shape::closed_line(pts, Stroke::new(1.5, TPX_EMERALD)));
+        } else {
+            painter.add(Shape::line(pts, Stroke::new(1.5, TPX_EMERALD)));
+        }
     }
 
     // 4-Corner Perspective Quad & Nubs
     if let Some(pt) = &app.perspective_transform {
         let sc: Vec<Pos2> = pt.corners.iter().map(|&c| c2s(c)).collect();
         painter.add(Shape::closed_line(sc.clone(), Stroke::new(1.6, TPX_EMERALD)));
-        // Diagonal perspective guide crosshair
         painter.line_segment([sc[0], sc[2]], Stroke::new(0.9, Color32::from_rgba_unmultiplied(73, 236, 193, 120)));
         painter.line_segment([sc[1], sc[3]], Stroke::new(0.9, Color32::from_rgba_unmultiplied(73, 236, 193, 120)));
         for cp in sc {
@@ -3010,25 +4008,43 @@ fn draw_tool_overlays(
         }
     }
 
+    // Paint.NET 8-Handle + Movable Pivot Gizmo for Move Selected Pixels (incl. Paste!)
     if let Some(fp) = &app.floating_pixels {
-        let corners = floating_corners_screen(fp, c2s);
-        painter.add(Shape::closed_line(corners.to_vec(), Stroke::new(1.5, TPX_EMERALD)));
-        for cp in corners {
-            draw_nub(painter, cp, TPX_EMERALD);
-        }
+        draw_8handle_box_gizmo(
+            painter,
+            fp.corners_world(),
+            fp.edges_world(),
+            fp.pivot_world(),
+            c2s,
+            TPX_EMERALD,
+            pointer_pos,
+        );
     }
 
+    // Paint.NET 8-Handle + Movable Pivot Gizmo for Move Selection!
+    if let Some(fs) = &app.floating_selection {
+        draw_8handle_box_gizmo(
+            painter,
+            fs.corners_world(),
+            fs.edges_world(),
+            fs.pivot_world(),
+            c2s,
+            Color32::from_rgb(95, 200, 255),
+            pointer_pos,
+        );
+    }
+
+    // Paint.NET 8-Handle + Movable Pivot Gizmo for Shapes!
     if let Some(sh) = &app.interactive_shape {
-        let corners = [
-            c2s([sh.rect[0], sh.rect[1]]),
-            c2s([sh.rect[2], sh.rect[1]]),
-            c2s([sh.rect[2], sh.rect[3]]),
-            c2s([sh.rect[0], sh.rect[3]]),
-        ];
-        painter.add(Shape::closed_line(corners.to_vec(), Stroke::new(1.2, TPX_MINT)));
-        for cp in corners {
-            draw_nub(painter, cp, TPX_MINT);
-        }
+        draw_8handle_box_gizmo(
+            painter,
+            sh.corners_world(),
+            sh.edges_world(),
+            sh.pivot_world(),
+            c2s,
+            TPX_MINT,
+            pointer_pos,
+        );
     }
 
     if let Some(cv) = &app.interactive_curve {
@@ -3231,12 +4247,16 @@ fn draw_tool_overlays(
     }
 
     if let Some(t) = &app.interactive_text {
-        let nub = c2s([t.pos[0] - 10.0, t.pos[1] - 10.0]);
-        draw_nub(painter, nub, TPX_EMERALD);
+        let (nub, caret, lh) = text_move_nub_screen(app, t, c2s);
+        // Paint.NET signature bottom-right 4-way move nub!
+        painter.circle_filled(nub, 7.5, Color32::WHITE);
+        painter.circle_stroke(nub, 7.5, Stroke::new(1.6, Color32::BLACK));
+        painter.line_segment([pos2(nub.x - 4.0, nub.y), pos2(nub.x + 4.0, nub.y)], Stroke::new(1.5, TPX_EMERALD));
+        painter.line_segment([pos2(nub.x, nub.y - 4.0), pos2(nub.x, nub.y + 4.0)], Stroke::new(1.5, TPX_EMERALD));
         let blink = (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0;
         if blink {
-            let p_top = c2s(t.pos);
-            let p_bot = c2s([t.pos[0], t.pos[1] + app.tool_settings.font_size]);
+            let p_top = c2s(caret);
+            let p_bot = c2s([caret[0], caret[1] + lh]);
             painter.line_segment([p_top, p_bot], Stroke::new(2.0, TPX_EMERALD));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(350));
@@ -3250,6 +4270,41 @@ fn render_status_bar(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Ve
         .show(ctx, |ui| {
             let cursor_canvas = app.cursor_canvas_pos;
             let hint_text = app.active_tool.status_hint();
+            let live_dim_badge: Option<String> = if let Some(fp) = &app.floating_pixels {
+                Some(format!(
+                    "Transform: {:.0} × {:.0} px · {:.1}°",
+                    fp.size[0],
+                    fp.size[1],
+                    fp.angle.to_degrees()
+                ))
+            } else if let Some(fs) = &app.floating_selection {
+                Some(format!(
+                    "Sel Transform: {:.0} × {:.0} px · {:.1}°",
+                    fs.size[0],
+                    fs.size[1],
+                    fs.angle.to_degrees()
+                ))
+            } else if let Some(sh) = &app.interactive_shape {
+                let sz = sh.size();
+                Some(format!(
+                    "Shape: {:.0} × {:.0} px · {:.1}°",
+                    sz[0],
+                    sz[1],
+                    sh.angle.to_degrees()
+                ))
+            } else if matches!(app.active_tool, ToolId::RectSelect | ToolId::EllipseSelect) {
+                if let (Some(s), Some(e)) = (app.drag_start_canvas, app.drag_cur_canvas) {
+                    Some(format!(
+                        "Drag Sel: {:.0} × {:.0} px",
+                        (e[0] - s[0]).abs(),
+                        (e[1] - s[1]).abs()
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(doc) = app.active_doc_mut() {
                     if ui.small_button("Fit").on_hover_text("Fit to Window (Ctrl+B)").clicked() {
@@ -3275,7 +4330,10 @@ fn render_status_bar(ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Ve
                     ui.label(RichText::new(format!("{} × {} px", doc.width, doc.height)).monospace().size(11.5));
                     ui.separator();
 
-                    if let Some(b) = doc.selection.bounds {
+                    if let Some(ref badge) = live_dim_badge {
+                        ui.label(RichText::new(badge).monospace().color(TPX_EMERALD).size(11.5));
+                        ui.separator();
+                    } else if let Some(b) = doc.selection.bounds {
                         ui.label(RichText::new(format!("Sel: {} × {}", b.w, b.h)).monospace().color(TPX_MINT).size(11.5));
                         ui.separator();
                     }
@@ -3397,19 +4455,21 @@ pub fn build_interactive_overlay(app: &PaintItApp) -> Option<FloatingOverlay> {
 
     if let Some(txt) = &app.interactive_text {
         let mut surf = Surface::new(doc.width, doc.height);
-        crate::tools::text::render_text(
+        crate::tools::text::render_text_ex(
             &mut surf,
             &doc.selection,
             &txt.text,
             txt.pos,
-            app.primary_color,
+            txt.color,
             &app.tool_settings.font_family,
             app.tool_settings.font_size,
             app.tool_settings.font_bold,
             app.tool_settings.font_italic,
             app.tool_settings.font_underline,
+            txt.strikethrough,
             app.tool_settings.text_align,
-            app.tool_settings.antialiasing,
+            txt.antialiasing,
+            txt.alpha_blending,
         );
         return Some(FloatingOverlay {
             target_layer_index: txt.editing_layer_idx.unwrap_or(target),

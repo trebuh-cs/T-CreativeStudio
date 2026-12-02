@@ -383,6 +383,101 @@ impl Selection {
         }
     }
 
+    /// Non-destructively set this selection mask by affine-transforming an original selection mask
+    /// (powers live 8-handle scaling, rotation & flipping of BOTH `MoveSelection` and `FloatingPixels` marching ants!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_transformed_from_mask(
+        &mut self,
+        orig_mask: &[u8],
+        orig_w: u32,
+        orig_h: u32,
+        orig_bounds: IntRect,
+        center: [f32; 2],
+        size: [f32; 2],
+        angle: f32,
+        flip_h: bool,
+        flip_v: bool,
+    ) {
+        use rayon::prelude::*;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || orig_bounds.w <= 0 || orig_bounds.h <= 0 {
+            self.clear();
+            return;
+        }
+        let half_w = size[0].abs() * 0.5;
+        let half_h = size[1].abs() * 0.5;
+        if half_w < 0.5 || half_h < 0.5 {
+            self.clear();
+            return;
+        }
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        let inv_sx = orig_bounds.w as f32 / size[0].abs();
+        let inv_sy = orig_bounds.h as f32 / size[1].abs();
+        let bw = orig_bounds.w as f32;
+        let bh = orig_bounds.h as f32;
+        let bx = orig_bounds.x as f32;
+        let by = orig_bounds.y as f32;
+        let ow = orig_w as i32;
+        let oh = orig_h as i32;
+
+        let mut next = vec![0u8; w * h];
+        next.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let dy = y as f32 + 0.5 - center[1];
+            for (x, dst) in row.iter_mut().enumerate() {
+                let dx = x as f32 + 0.5 - center[0];
+                let mut lx = dx * cos_a + dy * sin_a;
+                let mut ly = -dx * sin_a + dy * cos_a;
+                if lx.abs() > half_w || ly.abs() > half_h {
+                    continue;
+                }
+                if flip_h {
+                    lx = -lx;
+                }
+                if flip_v {
+                    ly = -ly;
+                }
+                let sx = (bx + ((lx + half_w) * inv_sx).clamp(0.0, bw - 0.001)).floor() as i32;
+                let sy = (by + ((ly + half_h) * inv_sy).clamp(0.0, bh - 0.001)).floor() as i32;
+                if sx >= 0 && sy >= 0 && sx < ow && sy < oh {
+                    *dst = orig_mask[(sy as usize) * (orig_w as usize) + (sx as usize)];
+                }
+            }
+        });
+        self.mask = Some(next);
+        self.recompute_cache();
+    }
+
+    /// Set this selection mask to an arbitrary rotated/scaled rectangle (powers live marching ants around pasted images!).
+    pub fn set_transformed_rect(&mut self, center: [f32; 2], size: [f32; 2], angle: f32) {
+        use rayon::prelude::*;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let half_w = size[0].abs() * 0.5;
+        let half_h = size[1].abs() * 0.5;
+        if w == 0 || h == 0 || half_w < 0.5 || half_h < 0.5 {
+            self.clear();
+            return;
+        }
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        let mut next = vec![0u8; w * h];
+        next.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let dy = y as f32 + 0.5 - center[1];
+            for (x, dst) in row.iter_mut().enumerate() {
+                let dx = x as f32 + 0.5 - center[0];
+                let lx = dx * cos_a + dy * sin_a;
+                let ly = -dx * sin_a + dy * cos_a;
+                if lx.abs() <= half_w && ly.abs() <= half_h {
+                    *dst = 255;
+                }
+            }
+        });
+        self.mask = Some(next);
+        self.recompute_cache();
+    }
+
     pub fn recompute_cache(&mut self) {
         let Some(mask) = &self.mask else {
             self.bounds = None;

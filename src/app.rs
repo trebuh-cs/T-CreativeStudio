@@ -20,9 +20,10 @@ use crate::studio3d::{
 };
 use crate::tools::{
     brushes::{self, StrokeContext},
-    retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels, InteractiveCurve,
-    InteractiveGradient, InteractiveShape, InteractiveText, LogoShapeKind, MeshWarp,
-    PerspectiveTransform, ToolId, ToolSettings, VectorLayerData, VectorPath,
+    retouch, BrushCategory, BrushPreset, CustomBrushTip, FloatingPixels, FloatingSelection,
+    InteractiveCurve, InteractiveGradient, InteractiveShape, InteractiveText, LogoShapeKind,
+    MeshWarp, PerspectiveTransform, ShapeDrawMode, ToolId, ToolSettings, VectorLayerData,
+    VectorPath,
 };
 use crate::ui::audio_studio::{AudioStudioSignal, AudioStudioUiState};
 use crate::ui::dialogs::{
@@ -44,7 +45,9 @@ use crate::video::{
 pub enum DragHandle {
     Move,
     Rotate,
+    Pivot,
     Corner(usize),
+    Edge(usize),
     Point(usize),
 }
 
@@ -74,6 +77,8 @@ pub enum AppAction {
     PasteNewImage,
     EraseSelection,
     FillSelection,
+    FillSelectionSecondary,
+    NudgeActive(f32, f32),
     ContentAwareFillSelection,
     SelectAll,
     Deselect,
@@ -282,12 +287,16 @@ pub struct PaintItApp {
     pub drag_start_canvas: Option<[f32; 2]>,
     pub drag_cur_canvas: Option<[f32; 2]>,
     pub drag_start_angle: f32,
+    pub drag_orig_box: Option<([f32; 2], [f32; 2], f32)>,
     pub active_handle: Option<DragHandle>,
     pub lasso_points: Vec<(f32, f32)>,
-    pub move_sel_accum: [f32; 2],
     pub clone_anchor: Option<[f32; 2]>,
     pub clone_offset: Option<[f32; 2]>,
     pub clone_source_snap: Option<Surface>,
+    pub recolor_sampled_target: Option<ColorRgba>,
+    pub last_brush_click_pos: Option<[f32; 2]>,
+    pub internal_clipboard: Option<(Surface, Option<IntRect>)>,
+    pub paste_expand_dialog: Option<(Surface, bool)>,
     pub dragging_guide: Option<(GuideAxis, Option<usize>)>,
     pub dragging_split_preview: bool,
     pub active_snap_lines: (Option<f32>, Option<f32>),
@@ -295,6 +304,7 @@ pub struct PaintItApp {
 
     // Interactive uncommitted objects
     pub floating_pixels: Option<FloatingPixels>,
+    pub floating_selection: Option<FloatingSelection>,
     pub perspective_transform: Option<PerspectiveTransform>,
     pub mesh_warp: Option<MeshWarp>,
     pub vector_path: VectorPath,
@@ -431,17 +441,22 @@ impl PaintItApp {
             drag_start_canvas: None,
             drag_cur_canvas: None,
             drag_start_angle: 0.0,
+            drag_orig_box: None,
             active_handle: None,
             lasso_points: Vec::new(),
-            move_sel_accum: [0.0, 0.0],
             clone_anchor: None,
             clone_offset: None,
             clone_source_snap: None,
+            recolor_sampled_target: None,
+            last_brush_click_pos: None,
+            internal_clipboard: None,
+            paste_expand_dialog: None,
             dragging_guide: None,
             dragging_split_preview: false,
             active_snap_lines: (None, None),
             drag_layer_idx: None,
             floating_pixels: None,
+            floating_selection: None,
             perspective_transform: None,
             mesh_warp: None,
             vector_path: VectorPath::default(),
@@ -500,6 +515,7 @@ impl PaintItApp {
 
     pub fn has_active_interactive(&self) -> bool {
         self.floating_pixels.is_some()
+            || self.floating_selection.is_some()
             || self.perspective_transform.is_some()
             || self.mesh_warp.is_some()
             || !self.vector_path.is_empty()
@@ -523,6 +539,7 @@ impl PaintItApp {
             || self.timelapse_dialog.is_some()
             || self.spritesheet_dialog.is_some()
             || self.jpeg_dialog.is_some()
+            || self.paste_expand_dialog.is_some()
             || self.show_about_dialog
             || self.show_quit_confirm_dialog
     }
@@ -611,23 +628,129 @@ impl PaintItApp {
         }
     }
 
+    /// Start a live Paint.NET-style floating paste (`MoveSelectedPixels` with 8 side/corner handles,
+    /// RMB rotation, movable pivot, and live transforming marching ants!).
+    pub fn start_paste_surface(&mut self, surf: Surface, into_new_layer: bool, expand_canvas: bool) {
+        let (pw, ph) = (surf.width, surf.height);
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        let sampling = self.tool_settings.transform_sampling;
+        if let Some(doc) = self.active_doc_mut() {
+            if expand_canvas && (pw > doc.width || ph > doc.height) {
+                let nw = doc.width.max(pw);
+                let nh = doc.height.max(ph);
+                doc.resize_canvas(nw, nh, -1, -1, ColorRgba::TRANSPARENT);
+            }
+            if into_new_layer {
+                let mut l = Layer::new("Pasted Layer", doc.width, doc.height);
+                l.mark_modified();
+                let insert_at = (doc.active_layer + 1).min(doc.layers.len());
+                doc.layers.insert(insert_at, l);
+                doc.active_layer = insert_at;
+                doc.mark_dirty_all();
+            } else {
+                // If active layer isn't paintable (3D/Video/Group/Adjustment), add a clean layer automatically!
+                let non_paintable = doc.active_layer_ref().is_scene3d()
+                    || doc.active_layer_ref().is_video()
+                    || doc.active_layer_ref().is_group()
+                    || doc.active_layer_ref().is_adjustment();
+                if non_paintable {
+                    let l = Layer::new("Pasted Layer", doc.width, doc.height);
+                    let insert_at = (doc.active_layer + 1).min(doc.layers.len());
+                    doc.layers.insert(insert_at, l);
+                    doc.active_layer = insert_at;
+                    doc.mark_dirty_all();
+                }
+            }
+            let layer_idx = doc.active_layer;
+            let backup = doc.active_layer_ref().surface.clone();
+            // Place centered in visible canvas (or top-left aligned if canvas was just expanded)
+            let cx = if expand_canvas {
+                pw as f32 * 0.5
+            } else {
+                doc.width as f32 * 0.5
+            };
+            let cy = if expand_canvas {
+                ph as f32 * 0.5
+            } else {
+                doc.height as f32 * 0.5
+            };
+            let fp = FloatingPixels {
+                pixels: surf,
+                orig_bounds: IntRect::new(0, 0, pw as i32, ph as i32),
+                center: [cx, cy],
+                size: [pw as f32, ph as f32],
+                angle: 0.0,
+                pivot_offset: [0.0, 0.0],
+                flip_h: false,
+                flip_v: false,
+                sampling,
+                orig_sel_mask: None,
+                orig_mask_dims: (doc.width, doc.height),
+                layer_backup: backup,
+                layer_index: layer_idx,
+                is_paste: true,
+                is_new_layer_paste: into_new_layer,
+            };
+            fp.sync_selection(&mut doc.selection);
+            self.floating_pixels = Some(fp);
+            self.active_tool = ToolId::MoveSelectedPixels;
+            self.edit_focus_3d = false;
+            self.refresh_interactive_overlay();
+            self.set_toast(
+                "Pasted — drag 8 side/corner nubs to scale, RMB to rotate, Arrows to nudge, Enter to finish".to_string(),
+            );
+        }
+    }
+
     pub fn refresh_interactive_overlay(&mut self) {
+        if let Some(fp) = &mut self.floating_pixels {
+            fp.sampling = self.tool_settings.transform_sampling;
+        }
+        if let Some(fp_clone) = self.floating_pixels.clone() {
+            if let Some(doc) = self.active_doc_mut() {
+                fp_clone.sync_selection(&mut doc.selection);
+            }
+        }
+        if let Some(fs_clone) = self.floating_selection.clone() {
+            if let Some(doc) = self.active_doc_mut() {
+                fs_clone.apply_to(&mut doc.selection);
+            }
+        }
         if let Some(sh) = &mut self.interactive_shape {
             sh.kind = self.tool_settings.shape_kind;
             sh.draw_mode = self.tool_settings.shape_draw_mode;
-            sh.stroke_color = self.primary_color;
-            sh.fill_color = self.secondary_color;
+            let (pri, sec) = if sh.swapped {
+                (self.secondary_color, self.primary_color)
+            } else {
+                (self.primary_color, self.secondary_color)
+            };
+            // Exact Paint.NET color mapping:
+            // Outline -> Primary, Filled -> Primary (swapped on RMB), Fill+Outline -> Primary outline + Secondary fill!
+            sh.stroke_color = pri;
+            sh.fill_color = match sh.draw_mode {
+                ShapeDrawMode::Filled => pri,
+                _ => sec,
+            };
             sh.stroke_width = self.tool_settings.brush_width;
             sh.corner_radius = self.tool_settings.corner_radius;
+            sh.dash_style = self.tool_settings.dash_style;
             sh.antialiasing = self.tool_settings.antialiasing;
+            sh.alpha_blending = self.tool_settings.alpha_blending;
         }
         if let Some(cv) = &mut self.interactive_curve {
-            cv.color = self.primary_color;
+            cv.color = if cv.swapped {
+                self.secondary_color
+            } else {
+                self.primary_color
+            };
             cv.width = self.tool_settings.brush_width;
             cv.dash = self.tool_settings.dash_style;
             cv.arrow_start = self.tool_settings.arrow_start;
             cv.arrow_end = self.tool_settings.arrow_end;
             cv.antialiasing = self.tool_settings.antialiasing;
+            cv.alpha_blending = self.tool_settings.alpha_blending;
             cv.spline_mode = self.tool_settings.curve_spline_mode;
         }
         if let Some(g) = &mut self.interactive_gradient {
@@ -635,9 +758,18 @@ impl PaintItApp {
             g.secondary = self.secondary_color;
             g.kind = self.tool_settings.gradient_kind;
             g.mode = self.tool_settings.gradient_mode;
+            g.repeat = self.tool_settings.gradient_repeat;
+            g.alpha_blending = self.tool_settings.alpha_blending;
         }
         if let Some(t) = &mut self.interactive_text {
-            t.color = self.primary_color;
+            t.color = if t.swapped {
+                self.secondary_color
+            } else {
+                self.primary_color
+            };
+            t.strikethrough = self.tool_settings.font_strikethrough;
+            t.antialiasing = self.tool_settings.antialiasing;
+            t.alpha_blending = self.tool_settings.alpha_blending;
         }
 
         let ov = crate::ui::canvas_view::build_interactive_overlay(self);
@@ -647,7 +779,22 @@ impl PaintItApp {
     }
 
     pub fn commit_interactive(&mut self) {
+        self.commit_interactive_with_opts(false);
+    }
+
+    pub fn commit_interactive_keep_selection(&mut self) {
+        self.commit_interactive_with_opts(true);
+    }
+
+    fn commit_interactive_with_opts(&mut self, keep_selection: bool) {
         self.active_snap_lines = (None, None);
+        if let Some(fs) = self.floating_selection.take() {
+            if let Some(doc) = self.active_doc_mut() {
+                fs.apply_to(&mut doc.selection);
+                doc.push_history("Transform Selection");
+            }
+            return;
+        }
         if let Some(mw) = self.mesh_warp.take() {
             if let Some(doc) = self.active_doc_mut() {
                 if let Some(layer) = doc.layers.get_mut(mw.layer_index) {
@@ -656,7 +803,9 @@ impl PaintItApp {
                     layer.mark_modified();
                 }
                 doc.set_overlay(None);
-                doc.selection.clear();
+                if !keep_selection {
+                    doc.selection.clear();
+                }
                 doc.push_history("Mesh Warp");
             }
             return;
@@ -673,7 +822,9 @@ impl PaintItApp {
                     layer.mark_modified();
                 }
                 doc.set_overlay(None);
-                doc.selection.clear();
+                if !keep_selection {
+                    doc.selection.clear();
+                }
                 doc.push_history("Perspective Transform");
             }
             return;
@@ -686,8 +837,18 @@ impl PaintItApp {
                     layer.mark_modified();
                 }
                 doc.set_overlay(None);
-                doc.selection.clear();
-                doc.push_history(if fp.is_paste { "Paste" } else { "Move Selected Pixels" });
+                if keep_selection {
+                    fp.sync_selection(&mut doc.selection);
+                } else {
+                    doc.selection.clear();
+                }
+                doc.push_history(if fp.is_new_layer_paste {
+                    "Paste into New Layer"
+                } else if fp.is_paste {
+                    "Paste"
+                } else {
+                    "Move Selected Pixels"
+                });
             }
             return;
         }
@@ -712,6 +873,7 @@ impl PaintItApp {
                     if let Some(layer) = doc.layers.get_mut(edit_idx) {
                         layer.kind = LayerKind::Shape(ShapeLayerData {
                             rect: sh.rect,
+                            angle: sh.angle,
                             kind: sh.kind,
                             draw_mode: sh.draw_mode,
                             stroke_color: sh.stroke_color,
@@ -728,6 +890,7 @@ impl PaintItApp {
                     doc.set_overlay(None);
                     doc.add_shape_layer(ShapeLayerData {
                         rect: sh.rect,
+                        angle: sh.angle,
                         kind: sh.kind,
                         draw_mode: sh.draw_mode,
                         stroke_color: sh.stroke_color,
@@ -765,7 +928,7 @@ impl PaintItApp {
         if let Some(txt) = self.interactive_text.take() {
             if !txt.text.is_empty() {
                 let ts = self.tool_settings.clone();
-                let col = self.primary_color;
+                let col = txt.color;
                 if let Some(doc) = self.active_doc_mut() {
                     let td = TextLayerData {
                         text: txt.text.clone(),
@@ -776,8 +939,9 @@ impl PaintItApp {
                         bold: ts.font_bold,
                         italic: ts.font_italic,
                         underline: ts.font_underline,
+                        strikethrough: txt.strikethrough,
                         align: ts.text_align,
-                        antialiasing: ts.antialiasing,
+                        antialiasing: txt.antialiasing,
                     };
                     if let Some(edit_idx) = txt.editing_layer_idx {
                         if let Some(layer) = doc.layers.get_mut(edit_idx) {
@@ -791,7 +955,7 @@ impl PaintItApp {
                         doc.add_text_layer(td);
                     } else {
                         let sel = doc.selection.clone();
-                        crate::tools::text::render_text(
+                        crate::tools::text::render_text_ex(
                             &mut doc.active_layer_mut().surface,
                             &sel,
                             &txt.text,
@@ -802,8 +966,10 @@ impl PaintItApp {
                             ts.font_bold,
                             ts.font_italic,
                             ts.font_underline,
+                            txt.strikethrough,
                             ts.text_align,
-                            ts.antialiasing,
+                            txt.antialiasing,
+                            txt.alpha_blending,
                         );
                         doc.active_layer_mut().rasterize();
                         doc.active_layer_mut().mark_modified();
@@ -819,6 +985,11 @@ impl PaintItApp {
 
     pub fn cancel_interactive(&mut self) {
         self.active_snap_lines = (None, None);
+        if let Some(fs) = self.floating_selection.take() {
+            if let Some(doc) = self.active_doc_mut() {
+                doc.selection = fs.orig_selection_backup;
+            }
+        }
         if let Some(mw) = self.mesh_warp.take() {
             if let Some(doc) = self.active_doc_mut() {
                 if let Some(layer) = doc.layers.get_mut(mw.layer_index) {
@@ -842,11 +1013,24 @@ impl PaintItApp {
         }
         if let Some(fp) = self.floating_pixels.take() {
             if let Some(doc) = self.active_doc_mut() {
-                if !fp.is_paste {
+                if fp.is_new_layer_paste {
+                    if fp.layer_index < doc.layers.len() && doc.layers.len() > 1 {
+                        doc.layers.remove(fp.layer_index);
+                        doc.active_layer = doc.active_layer.min(doc.layers.len() - 1);
+                        doc.mark_dirty_all();
+                    }
+                    doc.selection.clear();
+                } else if !fp.is_paste {
                     if let Some(layer) = doc.layers.get_mut(fp.layer_index) {
                         layer.surface = fp.layer_backup;
                         layer.mark_modified();
                     }
+                    if let Some(orig_mask) = fp.orig_sel_mask {
+                        doc.selection.mask = Some(orig_mask);
+                        doc.selection.recompute_cache();
+                    }
+                } else {
+                    doc.selection.clear();
                 }
                 doc.set_overlay(None);
             }
@@ -1114,11 +1298,48 @@ impl PaintItApp {
                     actions.push(AppAction::CancelInteractive);
                     return;
                 }
+            } else if i.key_pressed(Key::Escape)
+                && !wants_kb
+                && self.active_doc().map(|d| d.selection.is_active()).unwrap_or(false)
+            {
+                // Paint.NET parity: Esc deselects active selection when nothing is floating!
+                actions.push(AppAction::Deselect);
+                return;
             }
 
             // Let egui TextEdit / DragValue fields handle Ctrl+A/C/V/X/Z/Y and all typing keys cleanly!
             if text_typing || wants_kb {
                 return;
+            }
+
+            // Paint.NET Arrow-Key Nudging (1px, or 10px with Ctrl!) for MoveSelectedPixels, MoveSelection, and InteractiveShape!
+            let nudge_mode = self.floating_pixels.is_some()
+                || self.floating_selection.is_some()
+                || self.interactive_shape.is_some()
+                || matches!(
+                    self.active_tool,
+                    ToolId::MoveSelectedPixels | ToolId::MoveSelection
+                );
+            if nudge_mode {
+                let step = if ctrl { 10.0 } else { 1.0 };
+                let mut ndx = 0.0f32;
+                let mut ndy = 0.0f32;
+                if i.key_pressed(Key::ArrowLeft) {
+                    ndx -= step;
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    ndx += step;
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    ndy -= step;
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    ndy += step;
+                }
+                if ndx != 0.0 || ndy != 0.0 {
+                    actions.push(AppAction::NudgeActive(ndx, ndy));
+                    return;
+                }
             }
 
             if i.key_pressed(Key::F4) {
@@ -1357,23 +1578,37 @@ impl PaintItApp {
                 self.step_unified_frame(-1);
             } else if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Period) {
                 self.step_unified_frame(1);
+            } else if i.key_pressed(Key::Backspace) && shift {
+                actions.push(AppAction::FillSelectionSecondary);
             } else if i.key_pressed(Key::Backspace) {
                 actions.push(AppAction::FillSelection);
             } else if i.key_pressed(Key::X) {
                 std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
+                if self.has_active_interactive() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
             } else if i.key_pressed(Key::D) && shift && !in_3d_gizmo_mode {
                 actions.push(AppAction::StartMeshWarp);
             } else if i.key_pressed(Key::D) {
                 self.primary_color = ColorRgba::BLACK;
                 self.secondary_color = ColorRgba::WHITE;
+                if self.has_active_interactive() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
             } else if i.key_pressed(Key::A) {
                 actions.push(AppAction::SelectTool(ToolId::VectorPen));
             } else if i.key_pressed(Key::Y) {
                 actions.push(AppAction::SelectTool(ToolId::VectorLogo));
             } else if i.key_pressed(Key::OpenBracket) {
                 self.tool_settings.brush_width = (self.tool_settings.brush_width * 0.82).max(1.0);
+                if self.has_active_interactive() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
             } else if i.key_pressed(Key::CloseBracket) {
                 self.tool_settings.brush_width = (self.tool_settings.brush_width * 1.22).min(300.0);
+                if self.has_active_interactive() {
+                    actions.push(AppAction::RefreshInteractiveOverlay);
+                }
             } else if i.key_pressed(Key::B) {
                 actions.push(AppAction::SelectTool(ToolId::Paintbrush));
             } else if i.key_pressed(Key::E) {
@@ -1608,73 +1843,112 @@ impl PaintItApp {
                     self.history_graph.open = true;
                 }
                 AppAction::Cut => {
-                    self.commit_interactive();
-                    if let Some(doc) = self.active_doc_mut() {
-                        let (surf, _) = doc.extract_selected_surface(false);
-                        match io::copy_surface_to_clipboard(&surf) {
-                            Ok(()) => {
-                                doc.erase_selection();
-                                self.set_toast("Cut to clipboard".to_string());
+                    // Paint.NET exact: cutting active floating pixels copies & deletes ONLY the floating pixels!
+                    if let Some(fp) = self.floating_pixels.take() {
+                        self.internal_clipboard = Some((fp.pixels.clone(), Some(fp.orig_bounds)));
+                        let _ = io::copy_surface_to_clipboard(&fp.pixels);
+                        if let Some(doc) = self.active_doc_mut() {
+                            if fp.is_new_layer_paste && fp.layer_index < doc.layers.len() && doc.layers.len() > 1 {
+                                doc.layers.remove(fp.layer_index);
+                                doc.active_layer = doc.active_layer.min(doc.layers.len() - 1);
                             }
-                            Err(e) => self.set_toast(e),
+                            doc.set_overlay(None);
+                            doc.selection.clear();
+                            doc.mark_dirty_all();
+                            doc.push_history("Cut");
+                        }
+                        self.set_toast("Cut floating selection to clipboard".to_string());
+                    } else {
+                        self.commit_interactive_keep_selection();
+                        let cut_data = self.active_doc_mut().map(|doc| {
+                            let non_raster = doc.active_layer_ref().is_scene3d()
+                                || doc.active_layer_ref().is_video()
+                                || doc.active_layer_ref().is_group()
+                                || doc.active_layer_ref().is_adjustment();
+                            let (surf, bounds) = doc.extract_selected_surface(false);
+                            let res = io::copy_surface_to_clipboard(&surf);
+                            if res.is_ok() && !non_raster {
+                                doc.erase_selection();
+                            }
+                            (surf, bounds, res)
+                        });
+                        if let Some((surf, bounds, res)) = cut_data {
+                            self.internal_clipboard = Some((surf, Some(bounds)));
+                            match res {
+                                Ok(()) => self.set_toast("Cut to clipboard".to_string()),
+                                Err(e) => self.set_toast(e),
+                            }
                         }
                     }
                 }
                 AppAction::Copy => {
-                    self.commit_interactive();
-                    if let Some(doc) = self.active_doc() {
-                        let (surf, _) = doc.extract_selected_surface(false);
+                    // Paint.NET exact: copying active floating pixels copies them directly without losing selection!
+                    if let Some(fp) = &self.floating_pixels {
+                        let surf = fp.pixels.clone();
+                        self.internal_clipboard = Some((surf.clone(), Some(fp.orig_bounds)));
                         match io::copy_surface_to_clipboard(&surf) {
-                            Ok(()) => self.set_toast("Copied to clipboard".to_string()),
+                            Ok(()) => self.set_toast("Copied floating pixels to clipboard".to_string()),
                             Err(e) => self.set_toast(e),
+                        }
+                    } else {
+                        self.commit_interactive_keep_selection();
+                        if let Some(doc) = self.active_doc() {
+                            let (surf, bounds) = doc.extract_selected_surface(false);
+                            self.internal_clipboard = Some((surf.clone(), Some(bounds)));
+                            match io::copy_surface_to_clipboard(&surf) {
+                                Ok(()) => self.set_toast("Copied to clipboard".to_string()),
+                                Err(e) => self.set_toast(e),
+                            }
                         }
                     }
                 }
                 AppAction::CopyMerged => {
-                    self.commit_interactive();
+                    self.commit_interactive_keep_selection();
                     if let Some(doc) = self.active_doc() {
-                        let (surf, _) = doc.extract_selected_surface(true);
+                        let (surf, bounds) = doc.extract_selected_surface(true);
+                        self.internal_clipboard = Some((surf.clone(), Some(bounds)));
                         match io::copy_surface_to_clipboard(&surf) {
                             Ok(()) => self.set_toast("Copied merged image to clipboard".to_string()),
                             Err(e) => self.set_toast(e),
                         }
                     }
                 }
-                AppAction::Paste => {
+                act @ (AppAction::Paste | AppAction::PasteNewLayer) => {
+                    let into_new_layer = matches!(act, AppAction::PasteNewLayer);
                     self.commit_interactive();
-                    match io::paste_surface_from_clipboard() {
-                        Ok(surf) => {
-                            let (pw, ph) = (surf.width, surf.height);
-                            if let Some(doc) = self.active_doc_mut() {
-                                let layer_idx = doc.active_layer;
-                                let backup = doc.active_layer_ref().surface.clone();
-                                let cx = doc.width as f32 * 0.5;
-                                let cy = doc.height as f32 * 0.5;
-                                self.floating_pixels = Some(FloatingPixels {
-                                    pixels: surf,
-                                    orig_bounds: IntRect::new(0, 0, pw as i32, ph as i32),
-                                    center: [cx, cy],
-                                    size: [pw as f32, ph as f32],
-                                    angle: 0.0,
-                                    layer_backup: backup,
-                                    layer_index: layer_idx,
-                                    is_paste: true,
-                                });
-                                self.active_tool = ToolId::MoveSelectedPixels;
-                                self.refresh_interactive_overlay();
-                                self.set_toast("Pasted — drag to place, Enter to finish".to_string());
+                    let pasted = match io::paste_surface_from_clipboard() {
+                        Ok(os_surf) => {
+                            // Prefer our lossless internal RGBA cache if dimensions match OS clipboard
+                            // (prevents Windows CF_DIB from stripping alpha on internal Ctrl+C -> Ctrl+V!)
+                            if let Some((ref int_s, _)) = self.internal_clipboard {
+                                if int_s.width == os_surf.width && int_s.height == os_surf.height {
+                                    Ok(int_s.clone())
+                                } else {
+                                    Ok(os_surf)
+                                }
+                            } else {
+                                Ok(os_surf)
                             }
                         }
-                        Err(e) => self.set_toast(e),
-                    }
-                }
-                AppAction::PasteNewLayer => {
-                    self.commit_interactive();
-                    match io::paste_surface_from_clipboard() {
+                        Err(e) => {
+                            if let Some((ref int_s, _)) = self.internal_clipboard {
+                                Ok(int_s.clone())
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    };
+                    match pasted {
                         Ok(surf) => {
-                            if let Some(doc) = self.active_doc_mut() {
-                                doc.add_layer_from_surface("Pasted Layer", surf);
-                                self.set_toast("Pasted into new layer".to_string());
+                            let oversized = self
+                                .active_doc()
+                                .map(|d| surf.width > d.width || surf.height > d.height)
+                                .unwrap_or(false);
+                            if oversized {
+                                // Paint.NET classic "Image is larger than canvas: Expand / Keep / Cancel" prompt!
+                                self.paste_expand_dialog = Some((surf, into_new_layer));
+                            } else {
+                                self.start_paste_surface(surf, into_new_layer, false);
                             }
                         }
                         Err(e) => self.set_toast(e),
@@ -1695,16 +1969,117 @@ impl PaintItApp {
                     }
                 }
                 AppAction::EraseSelection => {
-                    self.commit_interactive();
-                    if let Some(doc) = self.active_doc_mut() {
-                        doc.erase_selection();
+                    // Paint.NET exact: Delete while floating deletes ONLY the floating pixels (not whole layer!)
+                    if let Some(fp) = self.floating_pixels.take() {
+                        if let Some(doc) = self.active_doc_mut() {
+                            if fp.is_new_layer_paste && fp.layer_index < doc.layers.len() && doc.layers.len() > 1 {
+                                doc.layers.remove(fp.layer_index);
+                                doc.active_layer = doc.active_layer.min(doc.layers.len() - 1);
+                            }
+                            doc.set_overlay(None);
+                            doc.selection.clear();
+                            doc.mark_dirty_all();
+                            doc.push_history("Erase Selection");
+                        }
+                    } else {
+                        self.commit_interactive_keep_selection();
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.erase_selection();
+                        }
                     }
                 }
                 AppAction::FillSelection => {
-                    self.commit_interactive();
+                    self.commit_interactive_keep_selection();
                     let pri = self.primary_color;
                     if let Some(doc) = self.active_doc_mut() {
                         doc.fill_selection(pri);
+                    }
+                }
+                AppAction::FillSelectionSecondary => {
+                    self.commit_interactive_keep_selection();
+                    let sec = self.secondary_color;
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.fill_selection(sec);
+                    }
+                }
+                AppAction::NudgeActive(ndx, ndy) => {
+                    if let Some(fp) = &mut self.floating_pixels {
+                        fp.center[0] += ndx;
+                        fp.center[1] += ndy;
+                        self.refresh_interactive_overlay();
+                    } else if let Some(fs) = &mut self.floating_selection {
+                        fs.center[0] += ndx;
+                        fs.center[1] += ndy;
+                        self.refresh_interactive_overlay();
+                    } else if let Some(sh) = &mut self.interactive_shape {
+                        sh.rect[0] += ndx;
+                        sh.rect[1] += ndy;
+                        sh.rect[2] += ndx;
+                        sh.rect[3] += ndy;
+                        self.refresh_interactive_overlay();
+                    } else if self.active_tool == ToolId::MoveSelection {
+                        if let Some(doc) = self.active_doc() {
+                            if let Some(mut fs) = FloatingSelection::from_selection(&doc.selection) {
+                                fs.center[0] += ndx;
+                                fs.center[1] += ndy;
+                                self.floating_selection = Some(fs);
+                                self.refresh_interactive_overlay();
+                            }
+                        }
+                    } else if self.active_tool == ToolId::MoveSelectedPixels {
+                        // Auto-lift selection on first arrow key press (exact Paint.NET behavior!)
+                        if let Some(doc) = self.active_doc_mut() {
+                            let non_raster = doc.active_layer_ref().is_scene3d()
+                                || doc.active_layer_ref().is_video()
+                                || doc.active_layer_ref().is_group()
+                                || doc.active_layer_ref().is_adjustment();
+                            if !non_raster {
+                                let layer_idx = doc.active_layer;
+                                let backup = doc.active_layer_ref().surface.clone();
+                                let (pixels, bounds) = doc.extract_selected_surface(false);
+                                let orig_mask = doc.selection.mask.clone();
+                                let (mw, mh) = (doc.selection.width, doc.selection.height);
+                                if let Some(mask) = &orig_mask {
+                                    let surf = &mut doc.active_layer_mut().surface;
+                                    for (i, &m) in mask.iter().enumerate() {
+                                        if m == 255 {
+                                            let p = i * 4;
+                                            surf.data[p..p + 4].copy_from_slice(&[0, 0, 0, 0]);
+                                        } else if m > 0 {
+                                            let p = i * 4;
+                                            let rem = ((surf.data[p + 3] as u32 * (255 - m as u32) + 127) / 255) as u8;
+                                            surf.data[p + 3] = rem;
+                                            if rem == 0 {
+                                                surf.data[p..p + 3].copy_from_slice(&[0, 0, 0]);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    doc.active_layer_mut().surface.clear();
+                                }
+                                doc.active_layer_mut().mark_modified();
+                                let cx = bounds.x as f32 + bounds.w as f32 * 0.5 + ndx;
+                                let cy = bounds.y as f32 + bounds.h as f32 * 0.5 + ndy;
+                                self.floating_pixels = Some(FloatingPixels {
+                                    pixels,
+                                    orig_bounds: bounds,
+                                    center: [cx, cy],
+                                    size: [bounds.w.max(1) as f32, bounds.h.max(1) as f32],
+                                    angle: 0.0,
+                                    pivot_offset: [0.0, 0.0],
+                                    flip_h: false,
+                                    flip_v: false,
+                                    sampling: self.tool_settings.transform_sampling,
+                                    orig_sel_mask: orig_mask,
+                                    orig_mask_dims: (mw, mh),
+                                    layer_backup: backup,
+                                    layer_index: layer_idx,
+                                    is_paste: false,
+                                    is_new_layer_paste: false,
+                                });
+                                self.refresh_interactive_overlay();
+                            }
+                        }
                     }
                 }
                 AppAction::ContentAwareFillSelection => {
@@ -1822,7 +2197,8 @@ impl PaintItApp {
                     }
                 }
                 AppAction::CropToSelection => {
-                    self.commit_interactive();
+                    // Keep transformed selection alive when committing floating pixels so Ctrl+Shift+X crops straight to it!
+                    self.commit_interactive_keep_selection();
                     if let Some(doc) = self.active_doc_mut() {
                         if doc.crop_to_selection() {
                             doc.viewport.fit_requested = true;
@@ -2163,6 +2539,7 @@ impl PaintItApp {
                             self.tool_settings.font_bold = td.bold;
                             self.tool_settings.font_italic = td.italic;
                             self.tool_settings.font_underline = td.underline;
+                            self.tool_settings.font_strikethrough = td.strikethrough;
                             self.tool_settings.text_align = td.align;
                             self.tool_settings.antialiasing = td.antialiasing;
                             self.primary_color = td.color;
@@ -2170,10 +2547,16 @@ impl PaintItApp {
                             if let Some(doc) = self.active_doc_mut() {
                                 doc.active_layer = idx;
                             }
+                            let cbyte = td.text.len();
                             self.interactive_text = Some(InteractiveText {
                                 pos: td.pos,
                                 text: td.text,
+                                cursor_byte: cbyte,
                                 color: td.color,
+                                strikethrough: td.strikethrough,
+                                antialiasing: td.antialiasing,
+                                alpha_blending: true,
+                                swapped: false,
                                 editing_layer_idx: Some(idx),
                             });
                             self.refresh_interactive_overlay();
@@ -2193,17 +2576,22 @@ impl PaintItApp {
                             }
                             self.interactive_shape = Some(InteractiveShape {
                                 rect: sd.rect,
+                                angle: sd.angle,
+                                pivot_offset: [0.0, 0.0],
                                 kind: sd.kind,
                                 draw_mode: sd.draw_mode,
                                 stroke_color: sd.stroke_color,
                                 fill_color: sd.fill_color,
                                 stroke_width: sd.stroke_width,
                                 corner_radius: sd.corner_radius,
+                                dash_style: self.tool_settings.dash_style,
                                 antialiasing: sd.antialiasing,
+                                alpha_blending: true,
+                                swapped: false,
                                 editing_layer_idx: Some(idx),
                             });
                             self.refresh_interactive_overlay();
-                            self.set_toast("Editing Shape Layer — drag handles, Enter to apply".to_string());
+                            self.set_toast("Editing Shape Layer — drag 8 handles or RMB rotate, Enter to apply".to_string());
                         }
                         _ => {}
                     }
@@ -2571,7 +2959,7 @@ impl PaintItApp {
                         self.focus_paintable_2d_target();
                     }
                     if tool != self.active_tool {
-                        self.commit_interactive();
+                        self.commit_interactive_keep_selection();
                         self.previous_tool = Some(self.active_tool);
                         self.active_tool = tool;
                         if tool == ToolId::PerspectiveWarp && self.perspective_transform.is_none() {

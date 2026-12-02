@@ -905,6 +905,17 @@ impl Document {
         self.transform_other_frames_and_base(crop_layers, nw, nh);
         self.width = nw;
         self.height = nh;
+        // Offset ruler guides by (-r.x, -r.y) and drop guides outside the cropped region!
+        for g in &mut self.guides {
+            match g.axis {
+                GuideAxis::Vertical => g.pos -= r.x as f32,
+                GuideAxis::Horizontal => g.pos -= r.y as f32,
+            }
+        }
+        self.guides.retain(|g| match g.axis {
+            GuideAxis::Vertical => g.pos >= 0.0 && g.pos <= nw as f32,
+            GuideAxis::Horizontal => g.pos >= 0.0 && g.pos <= nh as f32,
+        });
         self.selection.resize_empty(self.width, self.height);
         self.mark_dirty_all();
         self.push_history("Crop to Selection");

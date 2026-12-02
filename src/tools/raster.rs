@@ -133,6 +133,19 @@ pub fn stroke_pencil_segment(
     color: ColorRgba,
     alpha_blending: bool,
 ) -> IntRect {
+    stroke_pencil_segment_ex(surface, selection, p0, p1, color, alpha_blending, false)
+}
+
+/// Crisp 1px Bresenham pencil line segment with `skip_first` to prevent translucent endpoint double-blending during drags!
+pub fn stroke_pencil_segment_ex(
+    surface: &mut Surface,
+    selection: &Selection,
+    p0: [i32; 2],
+    p1: [i32; 2],
+    color: ColorRgba,
+    alpha_blending: bool,
+    skip_first: bool,
+) -> IntRect {
     let mut x0 = p0[0];
     let mut y0 = p0[1];
     let x1 = p1[0];
@@ -149,9 +162,15 @@ pub fn stroke_pencil_segment(
     let mut min_y = y0.min(y1);
     let mut max_x = x0.max(x1);
     let mut max_y = y0.max(y1);
+    let mut is_first = true;
 
     loop {
-        if x0 >= 0 && y0 >= 0 && x0 < surface.width as i32 && y0 < surface.height as i32 {
+        if !(skip_first && is_first)
+            && x0 >= 0
+            && y0 >= 0
+            && x0 < surface.width as i32
+            && y0 < surface.height as i32
+        {
             if selection.contains(x0 as u32, y0 as u32) {
                 if alpha_blending {
                     surface.blend_pixel(x0 as u32, y0 as u32, px);
@@ -160,6 +179,7 @@ pub fn stroke_pencil_segment(
                 }
             }
         }
+        is_first = false;
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -199,7 +219,7 @@ pub fn stroke_clone_stamp_segment(
 
     let r = params.radius.max(1.0);
     let inner_r = r * params.hardness.clamp(0.0, 1.0);
-    let feather = (r - inner_r).max(1.0);
+    let feather = (r - inner_r).max(if params.antialiasing { 1.0 } else { 0.01 });
     let mut dirty = IntRect::default();
 
     for i in 0..=steps {
@@ -228,15 +248,24 @@ pub fn stroke_clone_stamp_segment(
                 let Some(src_px) = source_snapshot.get_pixel_checked(sx, sy) else {
                     continue;
                 };
-                let cov = if d <= inner_r {
+                let cov = if !params.antialiasing {
+                    if d <= r { 1.0 } else { 0.0 }
+                } else if d <= inner_r {
                     1.0
                 } else {
                     let u = ((r + 0.5 - d) / (feather + 0.5)).clamp(0.0, 1.0);
                     u * u * (3.0 - 2.0 * u)
                 };
-                let eff_a = (src_px[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
-                if eff_a > 0 {
-                    surface.blend_pixel(x as u32, y as u32, [src_px[0], src_px[1], src_px[2], eff_a]);
+                if cov <= 0.002 {
+                    continue;
+                }
+                if params.alpha_blending {
+                    let eff_a = (src_px[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                    if eff_a > 0 {
+                        surface.blend_pixel(x as u32, y as u32, [src_px[0], src_px[1], src_px[2], eff_a]);
+                    }
+                } else if cov >= 0.5 {
+                    surface.set_pixel(x as u32, y as u32, src_px);
                 }
             }
         }
@@ -245,8 +274,8 @@ pub fn stroke_clone_stamp_segment(
     dirty
 }
 
-/// Classic Paint.NET Recolor brush: replaces pixels within `tolerance` of `target_color`
-/// with `replacement_color` while preserving relative luminance shading!
+/// Classic Paint.NET Recolor brush with soft Hardness + Anti-Aliasing + Alpha Blending!
+/// Replaces pixels within `tolerance` of `target_color` with `replacement_color` while preserving luminance shading!
 pub fn stroke_recolor_segment(
     surface: &mut Surface,
     selection: &Selection,
@@ -263,8 +292,11 @@ pub fn stroke_recolor_segment(
     let spacing = (params.radius * 0.3).clamp(1.0, 8.0);
     let steps = (dist / spacing).ceil().max(1.0) as usize;
     let r = params.radius.max(1.0);
+    let inner_r = r * params.hardness.clamp(0.0, 1.0);
+    let feather = (r - inner_r).max(if params.antialiasing { 1.0 } else { 0.01 });
     let target_arr = target.to_array();
     let target_lum = target.luminance().max(1.0);
+    let rep_a_frac = replacement.a as f32 / 255.0;
     let mut dirty = IntRect::default();
 
     for i in 0..=steps {
@@ -284,7 +316,19 @@ pub fn stroke_recolor_segment(
                     continue;
                 }
                 let ldx = x as f32 + 0.5 - cx;
-                if ldx * ldx + ldy * ldy > r * r {
+                let d = (ldx * ldx + ldy * ldy).sqrt();
+                if d > r + 0.5 {
+                    continue;
+                }
+                let cov = if !params.antialiasing {
+                    if d <= r { 1.0 } else { 0.0 }
+                } else if d <= inner_r {
+                    1.0
+                } else {
+                    let u = ((r + 0.5 - d) / (feather + 0.5)).clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                };
+                if cov <= 0.002 {
                     continue;
                 }
                 let cur = surface.get_pixel(x as u32, y as u32);
@@ -292,10 +336,23 @@ pub fn stroke_recolor_segment(
                 if cdist <= tolerance {
                     let cur_lum = ColorRgba::from_array(cur).luminance();
                     let delta = cur_lum - target_lum;
-                    let nr = (replacement.r as f32 + delta).round().clamp(0.0, 255.0) as u8;
-                    let ng = (replacement.g as f32 + delta).round().clamp(0.0, 255.0) as u8;
-                    let nb = (replacement.b as f32 + delta).round().clamp(0.0, 255.0) as u8;
-                    surface.set_pixel(x as u32, y as u32, [nr, ng, nb, cur[3]]);
+                    let tr = (replacement.r as f32 + delta).clamp(0.0, 255.0);
+                    let tg = (replacement.g as f32 + delta).clamp(0.0, 255.0);
+                    let tb = (replacement.b as f32 + delta).clamp(0.0, 255.0);
+                    let w = if params.alpha_blending {
+                        (cov * rep_a_frac).clamp(0.0, 1.0)
+                    } else if cov >= 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    if w > 0.002 {
+                        let iw = 1.0 - w;
+                        let nr = (tr * w + cur[0] as f32 * iw).round().clamp(0.0, 255.0) as u8;
+                        let ng = (tg * w + cur[1] as f32 * iw).round().clamp(0.0, 255.0) as u8;
+                        let nb = (tb * w + cur[2] as f32 * iw).round().clamp(0.0, 255.0) as u8;
+                        surface.set_pixel(x as u32, y as u32, [nr, ng, nb, cur[3]]);
+                    }
                 }
             }
         }

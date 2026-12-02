@@ -376,6 +376,14 @@ impl Surface {
         out
     }
 
+    /// Nearest-neighbor (pixelated) sample at floating-point canvas coordinate (returns transparent outside bounds).
+    #[inline]
+    pub fn sample_nearest(&self, fx: f32, fy: f32) -> [u8; 4] {
+        let x = fx.round() as i32;
+        let y = fy.round() as i32;
+        self.get_pixel_checked(x, y).unwrap_or([0, 0, 0, 0])
+    }
+
     /// Bilinear sample at floating-point canvas coordinate (returns transparent outside bounds).
     #[inline]
     pub fn sample_bilinear(&self, fx: f32, fy: f32) -> [u8; 4] {

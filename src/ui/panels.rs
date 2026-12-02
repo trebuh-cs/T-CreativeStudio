@@ -355,6 +355,9 @@ fn ensure_color_wheel_texture(ctx: &egui::Context, cache: &mut Option<TextureHan
 }
 
 fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {
+    let prev_pri = app.primary_color;
+    let prev_sec = app.secondary_color;
+
     ui.horizontal(|ui| {
         ui.label(RichText::new("Colors").strong().size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -619,6 +622,11 @@ fn render_colors_panel(ui: &mut Ui, ctx: &egui::Context, app: &mut PaintItApp, a
                 }
             }
         });
+
+    // Live-refresh active Gradient, Shape, Line/Curve, or Text preview whenever Primary/Secondary changes!
+    if (app.primary_color != prev_pri || app.secondary_color != prev_sec) && app.has_active_interactive() {
+        app.refresh_interactive_overlay();
+    }
 }
 
 fn render_history_panel(ui: &mut Ui, app: &mut PaintItApp, actions: &mut Vec<AppAction>) {

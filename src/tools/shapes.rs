@@ -54,6 +54,7 @@ fn shape_polygon_vertices(kind: ShapeKind, x0: f32, y0: f32, x1: f32, y1: f32) -
 
     match kind {
         ShapeKind::Triangle => vec![[cx, min_y], [max_x, max_y], [min_x, max_y]],
+        ShapeKind::RightTriangle => vec![[min_x, min_y], [max_x, max_y], [min_x, max_y]],
         ShapeKind::Diamond => vec![[cx, min_y], [max_x, cy], [cx, max_y], [min_x, cy]],
         ShapeKind::Pentagon => (0..5)
             .map(|i| {
@@ -88,11 +89,72 @@ fn shape_polygon_vertices(kind: ShapeKind, x0: f32, y0: f32, x1: f32, y1: f32) -
                 [min_x, shaft_bot],
             ]
         }
+        ShapeKind::Heart => {
+            let n = 48usize;
+            (0..n)
+                .map(|i| {
+                    let t = (i as f32 / n as f32) * 2.0 * PI;
+                    let hx = 16.0 * t.sin().powi(3);
+                    let hy = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
+                    [cx + (hx / 16.5) * rx, cy + ((hy - 1.2) / 15.5) * ry]
+                })
+                .collect()
+        }
+        ShapeKind::Cross => {
+            let ax = rx * 0.34;
+            let ay = ry * 0.34;
+            vec![
+                [cx - ax, min_y],
+                [cx + ax, min_y],
+                [cx + ax, cy - ay],
+                [max_x, cy - ay],
+                [max_x, cy + ay],
+                [cx + ax, cy + ay],
+                [cx + ax, max_y],
+                [cx - ax, max_y],
+                [cx - ax, cy + ay],
+                [min_x, cy + ay],
+                [min_x, cy - ay],
+                [cx - ax, cy - ay],
+            ]
+        }
+        ShapeKind::Trapezoid => {
+            let inset = (max_x - min_x) * 0.22;
+            vec![[min_x + inset, min_y], [max_x - inset, min_y], [max_x, max_y], [min_x, max_y]]
+        }
+        ShapeKind::Callout => {
+            let body_bot = min_y + (max_y - min_y) * 0.72;
+            let tail_l = min_x + (max_x - min_x) * 0.22;
+            let tail_r = min_x + (max_x - min_x) * 0.44;
+            let tail_tip = min_x + (max_x - min_x) * 0.16;
+            vec![
+                [min_x, min_y],
+                [max_x, min_y],
+                [max_x, body_bot],
+                [tail_r, body_bot],
+                [tail_tip, max_y],
+                [tail_l, body_bot],
+                [min_x, body_bot],
+            ]
+        }
+        ShapeKind::Lightning => {
+            let w = max_x - min_x;
+            let h = max_y - min_y;
+            vec![
+                [min_x + w * 0.56, min_y],
+                [min_x + w * 0.16, min_y + h * 0.54],
+                [min_x + w * 0.46, min_y + h * 0.54],
+                [min_x + w * 0.36, max_y],
+                [min_x + w * 0.86, min_y + h * 0.42],
+                [min_x + w * 0.55, min_y + h * 0.42],
+            ]
+        }
         _ => Vec::new(),
     }
 }
 
-/// Render an interactive Shape cleanly onto `dst` (starting from transparent overlay surface).
+/// Render an interactive Shape cleanly onto `dst` with full rotation (`shape.angle`), 15 shapes,
+/// Dash Style support, Anti-Aliasing, and Blend Mode (`Normal` / `Overwrite`)!
 pub fn render_shape(dst: &mut Surface, selection: &Selection, shape: &InteractiveShape) {
     let x0 = shape.rect[0].min(shape.rect[2]);
     let y0 = shape.rect[1].min(shape.rect[3]);
@@ -105,16 +167,45 @@ pub fn render_shape(dst: &mut Surface, selection: &Selection, shape: &Interactiv
     let sw = shape.stroke_width.max(1.0);
     let half_sw = sw * 0.5;
     let pad = sw.ceil() as i32 + 3;
-    let bx0 = (x0.floor() as i32 - pad).clamp(0, dst.width as i32);
-    let by0 = (y0.floor() as i32 - pad).clamp(0, dst.height as i32);
-    let bx1 = (x1.ceil() as i32 + pad).clamp(0, dst.width as i32);
-    let by1 = (y1.ceil() as i32 + pad).clamp(0, dst.height as i32);
 
     let cx = (x0 + x1) * 0.5;
     let cy = (y0 + y1) * 0.5;
     let hx = ((x1 - x0) * 0.5).max(0.5);
     let hy = ((y1 - y0) * 0.5).max(0.5);
     let r = shape.corner_radius.min(hx).min(hy).max(0.0);
+
+    let cos_a = shape.angle.cos();
+    let sin_a = shape.angle.sin();
+    let has_rot = shape.angle.abs() > 1e-4;
+
+    // Rotated AABB in canvas space
+    let (bx0, by0, bx1, by1) = if has_rot {
+        let mut mn_x = f32::MAX;
+        let mut mn_y = f32::MAX;
+        let mut mx_x = f32::MIN;
+        let mut mx_y = f32::MIN;
+        for (lx, ly) in [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)] {
+            let rx = cx + lx * cos_a - ly * sin_a;
+            let ry = cy + lx * sin_a + ly * cos_a;
+            mn_x = mn_x.min(rx);
+            mn_y = mn_y.min(ry);
+            mx_x = mx_x.max(rx);
+            mx_y = mx_y.max(ry);
+        }
+        (
+            (mn_x.floor() as i32 - pad).clamp(0, dst.width as i32),
+            (mn_y.floor() as i32 - pad).clamp(0, dst.height as i32),
+            (mx_x.ceil() as i32 + pad).clamp(0, dst.width as i32),
+            (mx_y.ceil() as i32 + pad).clamp(0, dst.height as i32),
+        )
+    } else {
+        (
+            (x0.floor() as i32 - pad).clamp(0, dst.width as i32),
+            (y0.floor() as i32 - pad).clamp(0, dst.height as i32),
+            (x1.ceil() as i32 + pad).clamp(0, dst.width as i32),
+            (y1.ceil() as i32 + pad).clamp(0, dst.height as i32),
+        )
+    };
 
     let poly = shape_polygon_vertices(shape.kind, x0, y0, x1, y1);
     let do_fill = matches!(
@@ -127,14 +218,25 @@ pub fn render_shape(dst: &mut Surface, selection: &Selection, shape: &Interactiv
     );
 
     let aa = if shape.antialiasing { 0.85 } else { 0.01 };
+    let dash_unit = (sw * 2.4).max(6.0);
+    let perim_approx = 2.0 * (hx + hy) * 2.0;
 
     for y in by0..by1 {
-        let py = y as f32 + 0.5;
+        let wy = y as f32 + 0.5;
         for x in bx0..bx1 {
             if !selection.contains(x as u32, y as u32) {
                 continue;
             }
-            let px = x as f32 + 0.5;
+            let wx = x as f32 + 0.5;
+            // Inverse-rotate world pixel into unrotated shape space
+            let (px, py) = if has_rot {
+                let dx = wx - cx;
+                let dy = wy - cy;
+                (cx + dx * cos_a + dy * sin_a, cy - dx * sin_a + dy * cos_a)
+            } else {
+                (wx, wy)
+            };
+
             let sd = match shape.kind {
                 ShapeKind::Rectangle => {
                     let qx = (px - cx).abs() - hx;
@@ -147,7 +249,6 @@ pub fn render_shape(dst: &mut Surface, selection: &Selection, shape: &Interactiv
                     (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
                 }
                 ShapeKind::Ellipse => {
-                    // Accurate approximate SDF for arbitrary axis-aligned ellipse
                     let nx = (px - cx) / hx;
                     let ny = (py - cy) / hy;
                     let k0 = (nx * nx + ny * ny).sqrt();
@@ -167,28 +268,41 @@ pub fn render_shape(dst: &mut Surface, selection: &Selection, shape: &Interactiv
                 let fill_cov = ((0.5 - sd) / aa).clamp(0.0, 1.0);
                 if fill_cov > 0.002 {
                     let a = (shape.fill_color.a as f32 * fill_cov).round() as u8;
-                    dst.blend_pixel(
-                        x as u32,
-                        y as u32,
-                        [shape.fill_color.r, shape.fill_color.g, shape.fill_color.b, a],
-                    );
+                    let col = [shape.fill_color.r, shape.fill_color.g, shape.fill_color.b, a];
+                    if shape.alpha_blending {
+                        dst.blend_pixel(x as u32, y as u32, col);
+                    } else if fill_cov >= 0.5 {
+                        dst.set_pixel(x as u32, y as u32, shape.fill_color.to_array());
+                    }
                 }
             }
             if do_stroke {
                 let stroke_sd = sd.abs() - half_sw;
                 let stroke_cov = ((0.5 - stroke_sd) / aa).clamp(0.0, 1.0);
                 if stroke_cov > 0.002 {
-                    let a = (shape.stroke_color.a as f32 * stroke_cov).round() as u8;
-                    dst.blend_pixel(
-                        x as u32,
-                        y as u32,
-                        [
-                            shape.stroke_color.r,
-                            shape.stroke_color.g,
-                            shape.stroke_color.b,
-                            a,
-                        ],
-                    );
+                    let mut dash_vis = true;
+                    if shape.dash_style != DashStyle::Solid {
+                        let ang = (py - cy).atan2(px - cx);
+                        let s = ((ang + PI) / (2.0 * PI)) * perim_approx;
+                        dash_vis = match shape.dash_style {
+                            DashStyle::Solid => true,
+                            DashStyle::Dashed => (s % (dash_unit * 5.0)) < (dash_unit * 3.0),
+                            DashStyle::Dotted => (s % (dash_unit * 2.5)) < (dash_unit * 1.0),
+                            DashStyle::DashDot => {
+                                let m = s % (dash_unit * 7.0);
+                                m < dash_unit * 3.0 || (m >= dash_unit * 4.5 && m < dash_unit * 5.5)
+                            }
+                        };
+                    }
+                    if dash_vis {
+                        let a = (shape.stroke_color.a as f32 * stroke_cov).round() as u8;
+                        let col = [shape.stroke_color.r, shape.stroke_color.g, shape.stroke_color.b, a];
+                        if shape.alpha_blending {
+                            dst.blend_pixel(x as u32, y as u32, col);
+                        } else if stroke_cov >= 0.5 {
+                            dst.set_pixel(x as u32, y as u32, shape.stroke_color.to_array());
+                        }
+                    }
                 }
             }
         }
@@ -353,8 +467,16 @@ pub fn render_curve(dst: &mut Surface, selection: &Selection, curve: &Interactiv
                 if d > half_sw + 1.0 {
                     continue;
                 }
+                let s = s_start + s_len * t;
+                // Trim line ends cleanly behind arrowheads so thick strokes never poke past the arrow tip!
+                let arrow_trim = (sw * 1.9).max(6.0);
+                if curve.arrow_start && s < arrow_trim {
+                    continue;
+                }
+                if curve.arrow_end && s > (total - arrow_trim).max(0.0) {
+                    continue;
+                }
                 if curve.dash != DashStyle::Solid {
-                    let s = s_start + s_len * t;
                     let vis = match curve.dash {
                         DashStyle::Solid => true,
                         DashStyle::Dashed => (s % (dash_unit * 5.0)) < (dash_unit * 3.0),
@@ -393,7 +515,11 @@ pub fn render_curve(dst: &mut Surface, selection: &Selection, curve: &Interactiv
             }
             let a = (((curve.color.a as u32 * c as u32 + 127) / 255) * sa as u32 + 127) / 255;
             if a > 0 {
-                dst.blend_pixel(x, y, [curve.color.r, curve.color.g, curve.color.b, a as u8]);
+                if curve.alpha_blending {
+                    dst.blend_pixel(x, y, [curve.color.r, curve.color.g, curve.color.b, a as u8]);
+                } else if c >= 128 {
+                    dst.set_pixel(x, y, curve.color.to_array());
+                }
             }
         }
     }

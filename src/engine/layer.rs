@@ -25,6 +25,8 @@ pub struct TextLayerData {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
     pub align: TextAlign,
     pub antialiasing: bool,
 }
@@ -32,6 +34,8 @@ pub struct TextLayerData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShapeLayerData {
     pub rect: [f32; 4],
+    #[serde(default)]
+    pub angle: f32,
     pub kind: ShapeKind,
     pub draw_mode: ShapeDrawMode,
     pub stroke_color: ColorRgba,
@@ -230,7 +234,7 @@ impl Layer {
         match self.kind.clone() {
             LayerKind::Text(td) => {
                 self.surface.clear();
-                crate::tools::text::render_text(
+                crate::tools::text::render_text_ex(
                     &mut self.surface,
                     &full_sel,
                     &td.text,
@@ -241,8 +245,10 @@ impl Layer {
                     td.bold,
                     td.italic,
                     td.underline,
+                    td.strikethrough,
                     td.align,
                     td.antialiasing,
+                    true,
                 );
                 self.mark_modified();
             }
@@ -250,13 +256,18 @@ impl Layer {
                 self.surface.clear();
                 let ish = InteractiveShape {
                     rect: sd.rect,
+                    angle: sd.angle,
+                    pivot_offset: [0.0, 0.0],
                     kind: sd.kind,
                     draw_mode: sd.draw_mode,
                     stroke_color: sd.stroke_color,
                     fill_color: sd.fill_color,
                     stroke_width: sd.stroke_width,
                     corner_radius: sd.corner_radius,
+                    dash_style: crate::tools::DashStyle::Solid,
                     antialiasing: sd.antialiasing,
+                    alpha_blending: true,
+                    swapped: false,
                     editing_layer_idx: None,
                 };
                 crate::tools::shapes::render_shape(&mut self.surface, &full_sel, &ish);
