@@ -282,6 +282,9 @@ fn sample_clip_source(
 
     match &clip.source {
         VideoClipSource::Image(s) | VideoClipSource::DrawingOverlay(s) => Some((**s).clone()),
+        VideoClipSource::FrameByFrameGroup(fbf) => {
+            fbf.surface_at(src_t).map(|s| (**s).clone())
+        }
         VideoClipSource::AnimFrame { doc_id, frame_idx } => {
             // Strict doc_id match (NEVER fall back to another open document!)
             let doc = ctx.documents.iter().find(|d| d.id == *doc_id)?;

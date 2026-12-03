@@ -197,6 +197,11 @@ pub enum StudioClipboard {
     Keyframe3D(crate::studio3d::Keyframe3D),
     KeyframeCam(crate::studio3d::CameraKeyframe3D),
     KeyframeClip(crate::video::ClipKeyframe),
+    /// One or more cels copied/cut from a 2D Frame-by-Frame Animation Group (pastes into FBF OR Image Track OR Canvas!)
+    FbfCells {
+        cells: Vec<crate::video::FrameByFrameCell>,
+        fps: f32,
+    },
     /// SVG Vector Logo shape
     VectorShape(crate::tools::vector_logo::VectorObject),
 }
@@ -227,6 +232,8 @@ pub struct PaintItApp {
     pub is_3d_interacting: bool,
     /// Active transparent 2D Drawing Overlay clip ID being painted on top of video!
     pub active_drawing_clip_id: Option<u64>,
+    /// When actively drawing inside a 2D Frame-by-Frame Animation Group, tracks `(clip_id, cell_idx)` synced to `Draw #<clip_id>`!
+    pub active_fbf_cell: Option<(u64, usize)>,
     /// Tracks `(clip_id, layer_revision)` so we ONLY clone the `Draw #<cid>` surface when actually modified!
     pub last_synced_draw_rev: (Option<u64>, u64),
     pub show_command_palette: bool,
@@ -398,6 +405,7 @@ impl PaintItApp {
             exporting_exact_video: false,
             is_3d_interacting: false,
             active_drawing_clip_id: None,
+            active_fbf_cell: None,
             last_synced_draw_rev: (None, 0),
             show_command_palette: false,
             command_palette_query: String::new(),
@@ -743,8 +751,64 @@ impl PaintItApp {
             }
         }
 
-        // 3. Unified Timeline Clip (when Timeline dock is hovered!)
+        // 3. Unified Timeline FBF Cels OR Clip (when Timeline dock is hovered!)
         if self.video_ui.panel_hovered {
+            // 3a. Copy / Cut 1 or MULTIPLE selected cels inside a 2D Frame-by-Frame Animation Group!
+            if let Some(fbf_cid) = self.video_ui.selected_fbf_clip_id {
+                if self.video_project.selected_clip_id == Some(fbf_cid)
+                    && !self.video_ui.selected_fbf_cells.is_empty()
+                {
+                    let mut indices = self.video_ui.selected_fbf_cells.clone();
+                    indices.sort_unstable();
+                    indices.dedup();
+                    let extracted = self.video_project.clips.iter().find(|c| c.id == fbf_cid).and_then(|c| {
+                        c.fbf_group().map(|g| {
+                            let cells: Vec<crate::video::FrameByFrameCell> = indices
+                                .iter()
+                                .filter_map(|&i| g.cells.get(i).cloned())
+                                .collect();
+                            (cells, g.fps)
+                        })
+                    });
+                    if let Some((cells, fps)) = extracted {
+                        if !cells.is_empty() {
+                            let n = cells.len();
+                            let first_surf = (*cells[0].surface).clone();
+                            let _ = io::copy_surface_to_clipboard(&first_surf);
+                            self.studio_clipboard = Some(StudioClipboard::FbfCells { cells, fps });
+                            self.last_os_clip_seq = io::os_clipboard_seq();
+                            if is_cut {
+                                let (_, group_deleted) = self.video_project.fbf_delete_cells(fbf_cid, &indices);
+                                if group_deleted {
+                                    self.video_ui.selected_fbf_clip_id = None;
+                                    self.video_ui.selected_fbf_cells.clear();
+                                    if self.active_drawing_clip_id == Some(fbf_cid) {
+                                        self.active_drawing_clip_id = None;
+                                    }
+                                    self.active_fbf_cell = None;
+                                    self.remove_video_clip_layer(fbf_cid);
+                                } else {
+                                    let max_i = self
+                                        .video_project
+                                        .clips
+                                        .iter()
+                                        .find(|c| c.id == fbf_cid)
+                                        .and_then(|c| c.fbf_group().map(|g| g.cells.len().saturating_sub(1)))
+                                        .unwrap_or(0);
+                                    let next_i = indices[0].min(max_i);
+                                    self.video_ui.selected_fbf_cells = vec![next_i];
+                                    self.focus_fbf_cell(fbf_cid, next_i);
+                                }
+                            }
+                            self.set_toast(format!(
+                                "{verb} {n} FBF frame{} (Ctrl+V into any FBF Group or Image Track!)",
+                                if n == 1 { "" } else { "s" }
+                            ));
+                            return true;
+                        }
+                    }
+                }
+            }
             if let Some(cid) = self.video_project.selected_clip_id {
                 if let Some(clip) = self.video_project.clips.iter().find(|c| c.id == cid).cloned() {
                     let ref_oid = clip.is_3d_object_ref();
@@ -1846,31 +1910,82 @@ impl PaintItApp {
                     && self.video_project.selected_clip_id.is_some()
                 {
                     if let Some(cid) = self.video_project.selected_clip_id {
-                        let ref_oid = self
+                        // 1. If 1 or more cels are selected inside an FBF Group, delete ONLY those cels!
+                        if self.video_ui.selected_fbf_clip_id == Some(cid)
+                            && !self.video_ui.selected_fbf_cells.is_empty()
+                            && self
+                                .video_project
+                                .clips
+                                .iter()
+                                .any(|c| c.id == cid && c.is_fbf_group())
+                        {
+                            let indices = self.video_ui.selected_fbf_cells.clone();
+                            let count = indices.len();
+                            let (changed, group_deleted) = self.video_project.fbf_delete_cells(cid, &indices);
+                            if changed {
+                                if group_deleted {
+                                    self.video_ui.selected_fbf_clip_id = None;
+                                    self.video_ui.selected_fbf_cells.clear();
+                                    if self.active_drawing_clip_id == Some(cid) {
+                                        self.active_drawing_clip_id = None;
+                                    }
+                                    self.active_fbf_cell = None;
+                                    self.remove_video_clip_layer(cid);
+                                    self.set_toast("Deleted FBF Animation Group".into());
+                                } else {
+                                    let max_i = self
+                                        .video_project
+                                        .clips
+                                        .iter()
+                                        .find(|c| c.id == cid)
+                                        .and_then(|c| c.fbf_group().map(|g| g.cells.len().saturating_sub(1)))
+                                        .unwrap_or(0);
+                                    let next_i = indices.iter().copied().min().unwrap_or(0).min(max_i);
+                                    self.video_ui.selected_fbf_cells = vec![next_i];
+                                    self.focus_fbf_cell(cid, next_i);
+                                    self.set_toast(format!(
+                                        "Deleted {count} FBF frame{}",
+                                        if count == 1 { "" } else { "s" }
+                                    ));
+                                }
+                            }
+                        } else if let Some((did, fi)) = self
                             .video_project
                             .clips
                             .iter()
                             .find(|c| c.id == cid)
-                            .and_then(|c| c.is_3d_object_ref());
-                        if self.active_3d_clip_id == Some(cid) {
-                            self.active_3d_clip_id = None;
-                        }
-                        if self.active_drawing_clip_id == Some(cid) {
-                            self.active_drawing_clip_id = None;
-                        }
-                        if self.video_project.delete_selected_clip(false) {
-                            if let Some(oid) = ref_oid {
-                                // Also remove the 3D object when its timeline clip is deleted!
-                                if !self.video_project.clips.iter().any(|c| c.is_3d_object_ref() == Some(oid)) {
-                                    self.scene_3d.objects.retain(|o| o.id != oid);
-                                    if self.scene_3d.selected_obj_id == Some(oid) {
-                                        self.scene_3d.selected_obj_id = self.scene_3d.objects.last().map(|o| o.id);
-                                    }
-                                    self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
-                                }
+                            .and_then(|c| c.is_anim_frame())
+                        {
+                            // 2. Legacy document AnimFrame: delete BOTH the frame AND its clip cleanly (NEVER re-spawns at end!)
+                            self.delete_legacy_anim_frame(did, fi);
+                        } else {
+                            let ref_oid = self
+                                .video_project
+                                .clips
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .and_then(|c| c.is_3d_object_ref());
+                            if self.active_3d_clip_id == Some(cid) {
+                                self.active_3d_clip_id = None;
                             }
-                            self.remove_video_clip_layer(cid);
-                            self.set_toast("Deleted selected timeline clip".into());
+                            if self.active_drawing_clip_id == Some(cid) {
+                                self.active_drawing_clip_id = None;
+                                self.active_fbf_cell = None;
+                            }
+                            if self.video_project.delete_selected_clip(false) {
+                                if let Some(oid) = ref_oid {
+                                    // Also remove the 3D object when its timeline clip is deleted!
+                                    if !self.video_project.clips.iter().any(|c| c.is_3d_object_ref() == Some(oid)) {
+                                        self.scene_3d.objects.retain(|o| o.id != oid);
+                                        if self.scene_3d.selected_obj_id == Some(oid) {
+                                            self.scene_3d.selected_obj_id = self.scene_3d.objects.last().map(|o| o.id);
+                                        }
+                                        self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                                    }
+                                }
+                                self.remove_video_clip_layer(cid);
+                                self.set_toast("Deleted selected timeline clip".into());
+                            }
                         }
                     }
                 } else if self
@@ -2356,6 +2471,95 @@ impl PaintItApp {
                             sel_mask,
                             mask_dims,
                         }) => {
+                            // SUPERCHARGED CANVAS -> TIMELINE BRIDGE!
+                            // If hovering the Timeline when pressing Ctrl+V, paste directly as an FBF Cel OR transparent Image clip!
+                            if !into_new_layer && self.video_ui.panel_hovered {
+                                let (dw, dh) = self.active_doc().map(|d| (d.width, d.height)).unwrap_or((1280, 720));
+                                let sel_fbf_cid = self
+                                    .video_project
+                                    .selected_clip_id
+                                    .filter(|cid| self.video_project.clips.iter().any(|c| c.id == *cid && c.is_fbf_group()));
+                                let hovering_fbf = self.video_ui.hovered_track_kind == Some(VideoTrackKind::FrameByFrame2D);
+                                if let Some(fbf_cid) = sel_fbf_cid.filter(|_| {
+                                    hovering_fbf
+                                        || self.video_ui.hovered_track_kind != Some(VideoTrackKind::Drawing2D)
+                                }) {
+                                    // Pad/place pixels onto a transparent canvas of the FBF group's dimensions!
+                                    let mut cel_surf = Surface::new(dw, dh);
+                                    let ox = if bounds.x >= 0 && bounds.y >= 0 && bounds.x + surface.width as i32 <= dw as i32 && bounds.y + surface.height as i32 <= dh as i32 {
+                                        bounds.x
+                                    } else {
+                                        (dw as i32 - surface.width as i32) / 2
+                                    };
+                                    let oy = if bounds.x >= 0 && bounds.y >= 0 && bounds.x + surface.width as i32 <= dw as i32 && bounds.y + surface.height as i32 <= dh as i32 {
+                                        bounds.y
+                                    } else {
+                                        (dh as i32 - surface.height as i32) / 2
+                                    };
+                                    cel_surf.blit_overwrite(&surface, ox, oy);
+                                    let insert_at = if self.video_ui.selected_fbf_clip_id == Some(fbf_cid) {
+                                        self.video_ui.selected_fbf_cells.iter().copied().max().map(|i| i + 1).unwrap_or(usize::MAX)
+                                    } else {
+                                        usize::MAX
+                                    };
+                                    let cell = crate::video::FrameByFrameCell {
+                                        id: 0,
+                                        name: "Pasted Cel".into(),
+                                        surface: Arc::new(cel_surf),
+                                        hold_frames: 1,
+                                    };
+                                    if let Some((new_idx, abs_t)) = self.video_project.fbf_insert_cells(fbf_cid, insert_at, vec![cell]) {
+                                        self.video_project.playhead_secs = abs_t;
+                                        self.video_ui.selected_fbf_clip_id = Some(fbf_cid);
+                                        self.video_ui.selected_fbf_cells = vec![new_idx];
+                                        self.focus_fbf_cell(fbf_cid, new_idx);
+                                        self.set_toast("Pasted canvas selection as new FBF cel!".into());
+                                    }
+                                } else if hovering_fbf {
+                                    // Hovering an empty FBF track -> create a brand-new FBF Group starting with these pixels!
+                                    let mut cel_surf = Surface::new(dw, dh);
+                                    let ox = (dw as i32 - surface.width as i32) / 2;
+                                    let oy = (dh as i32 - surface.height as i32) / 2;
+                                    cel_surf.blit_overwrite(&surface, ox, oy);
+                                    let ph = self.video_project.playhead_secs;
+                                    let cid = self.video_project.create_fbf_group(None, dw, dh, 12.0, ph);
+                                    if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                                        if let Some(g) = c.fbf_group_mut() {
+                                            if let Some(first) = g.cells.first_mut() {
+                                                first.surface = Arc::new(cel_surf);
+                                            }
+                                        }
+                                    }
+                                    self.video_ui.selected_fbf_clip_id = Some(cid);
+                                    self.video_ui.selected_fbf_cells = vec![0];
+                                    self.focus_fbf_cell(cid, 0);
+                                    self.set_toast("Pasted canvas selection as new 2D Anim Group!".into());
+                                } else {
+                                    // Hovering Timeline (2D / Image track or general lanes) -> paste directly as a transparent Image clip!
+                                    let mut img_surf = Surface::new(dw, dh);
+                                    let ox = if bounds.x >= 0 && bounds.y >= 0 && bounds.x + surface.width as i32 <= dw as i32 && bounds.y + surface.height as i32 <= dh as i32 {
+                                        bounds.x
+                                    } else {
+                                        (dw as i32 - surface.width as i32) / 2
+                                    };
+                                    let oy = if bounds.x >= 0 && bounds.y >= 0 && bounds.x + surface.width as i32 <= dw as i32 && bounds.y + surface.height as i32 <= dh as i32 {
+                                        bounds.y
+                                    } else {
+                                        (dh as i32 - surface.height as i32) / 2
+                                    };
+                                    img_surf.blit_overwrite(&surface, ox, oy);
+                                    let ids = self.video_project.paste_surfaces_as_image_clips(
+                                        vec![("Pasted Image".into(), img_surf)],
+                                        2.0,
+                                    );
+                                    if let Some(&cid) = ids.first() {
+                                        self.video_project.selected_clip_id = Some(cid);
+                                        self.focus_paintable_2d_target();
+                                    }
+                                    self.set_toast("Pasted selection onto Timeline as Image clip!".into());
+                                }
+                                continue;
+                            }
                             self.commit_interactive();
                             let oversized = self
                                 .active_doc()
@@ -2372,6 +2576,69 @@ impl PaintItApp {
                                     into_new_layer,
                                     false,
                                 );
+                            }
+                        }
+                        Some(StudioClipboard::FbfCells { cells, fps }) => {
+                            let n = cells.len();
+                            let hovering_img_track = self.video_ui.panel_hovered
+                                && self.video_ui.hovered_track_kind == Some(VideoTrackKind::Drawing2D);
+                            let hovering_fbf_track = self.video_ui.panel_hovered
+                                && self.video_ui.hovered_track_kind == Some(VideoTrackKind::FrameByFrame2D);
+                            let sel_fbf_cid = self
+                                .video_project
+                                .selected_clip_id
+                                .filter(|cid| self.video_project.clips.iter().any(|c| c.id == *cid && c.is_fbf_group()));
+
+                            if !self.video_ui.panel_hovered && !into_new_layer && !hovering_fbf_track && sel_fbf_cid.is_none() {
+                                // On Canvas -> paste first cel as Paint.NET floating Move Area!
+                                if let Some(first) = cells.first() {
+                                    self.commit_interactive();
+                                    self.start_paste_surface((*first.surface).clone(), into_new_layer, false);
+                                }
+                            } else if hovering_img_track || (self.video_ui.panel_hovered && !hovering_fbf_track && sel_fbf_cid.is_none()) {
+                                // Paste ALL copied FBF cels as independent sequential Image clips on 2D / Image track!
+                                let fd = (1.0 / fps.clamp(1.0, 120.0) as f64).max(0.04);
+                                let items: Vec<(String, Surface)> = cells
+                                    .iter()
+                                    .map(|c| (c.name.clone(), (*c.surface).clone()))
+                                    .collect();
+                                let ids = self.video_project.paste_surfaces_as_image_clips(items, fd);
+                                if let Some(&cid) = ids.first() {
+                                    self.video_project.selected_clip_id = Some(cid);
+                                }
+                                self.set_toast(format!("Pasted {n} FBF frame{} onto Image track!", if n == 1 { "" } else { "s" }));
+                            } else if let Some(fbf_cid) = sel_fbf_cid {
+                                // Insert ALL copied cels right into the selected FBF Group!
+                                let insert_at = if self.video_ui.selected_fbf_clip_id == Some(fbf_cid) {
+                                    self.video_ui.selected_fbf_cells.iter().copied().max().map(|i| i + 1).unwrap_or(usize::MAX)
+                                } else {
+                                    usize::MAX
+                                };
+                                if let Some((first_idx, abs_t)) = self.video_project.fbf_insert_cells(fbf_cid, insert_at, cells) {
+                                    self.video_project.playhead_secs = abs_t;
+                                    self.video_ui.selected_fbf_clip_id = Some(fbf_cid);
+                                    self.video_ui.selected_fbf_cells = (first_idx..first_idx + n).collect();
+                                    self.focus_fbf_cell(fbf_cid, first_idx);
+                                    self.set_toast(format!("Inserted {n} cel{} into FBF group!", if n == 1 { "" } else { "s" }));
+                                }
+                            } else {
+                                // Spawn a fresh FBF Group with those copied cels at playhead!
+                                let (dw, dh) = cells
+                                    .first()
+                                    .map(|c| (c.surface.width, c.surface.height))
+                                    .unwrap_or((1280, 720));
+                                let ph = self.video_project.playhead_secs;
+                                let cid = self.video_project.create_fbf_group(None, dw, dh, fps, ph);
+                                if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                                    if let Some(g) = c.fbf_group_mut() {
+                                        g.cells = cells;
+                                    }
+                                    c.sync_fbf_duration();
+                                }
+                                self.video_ui.selected_fbf_clip_id = Some(cid);
+                                self.video_ui.selected_fbf_cells = vec![0];
+                                self.focus_fbf_cell(cid, 0);
+                                self.set_toast(format!("Pasted {n} cel{} as new 2D Anim Group!", if n == 1 { "" } else { "s" }));
                             }
                         }
                         Some(StudioClipboard::Object3D(obj)) => {
@@ -2396,15 +2663,60 @@ impl PaintItApp {
                             self.set_toast(format!("Pasted 3D Object '{name}' — Move/Rotate/Scale Gizmo active"));
                         }
                         Some(StudioClipboard::TimelineClip { clip, object_3d }) => {
-                            let new_oid = object_3d.as_ref().map(|obj| self.scene_3d.paste_object(obj));
-                            let new_cid = self.video_project.paste_clip_at_playhead(&clip, new_oid);
-                            if let Some(oid) = new_oid {
-                                self.scene_3d.selected_obj_id = Some(oid);
-                                self.active_3d_clip_id = None;
-                            } else if !clip.is_audio_only() {
-                                self.active_3d_clip_id = Some(new_cid);
+                            // Vice-versa Image -> FBF Group paste: if an Image/Drawing clip is pasted while hovering/selecting an FBF Group,
+                            // insert it straight into the FBF Group as a new cel!
+                            let sel_fbf_cid = self
+                                .video_project
+                                .selected_clip_id
+                                .filter(|cid| self.video_project.clips.iter().any(|c| c.id == *cid && c.is_fbf_group()));
+                            let img_surf_opt = match &clip.source {
+                                VideoClipSource::Image(s) | VideoClipSource::DrawingOverlay(s) => Some((**s).clone()),
+                                _ => None,
+                            };
+                            if let (Some(fbf_cid), Some(img_surf)) = (
+                                sel_fbf_cid.filter(|_| {
+                                    self.video_ui.hovered_track_kind == Some(VideoTrackKind::FrameByFrame2D)
+                                        || self.video_ui.selected_fbf_clip_id.is_some()
+                                }),
+                                img_surf_opt,
+                            ) {
+                                let (dw, dh) = self.active_doc().map(|d| (d.width, d.height)).unwrap_or((1280, 720));
+                                let fitted = if img_surf.width != dw || img_surf.height != dh {
+                                    let mut c = Surface::new(dw, dh);
+                                    c.blit_overwrite(&img_surf, (dw as i32 - img_surf.width as i32) / 2, (dh as i32 - img_surf.height as i32) / 2);
+                                    c
+                                } else {
+                                    img_surf
+                                };
+                                let insert_at = if self.video_ui.selected_fbf_clip_id == Some(fbf_cid) {
+                                    self.video_ui.selected_fbf_cells.iter().copied().max().map(|i| i + 1).unwrap_or(usize::MAX)
+                                } else {
+                                    usize::MAX
+                                };
+                                let cell = crate::video::FrameByFrameCell {
+                                    id: 0,
+                                    name: clip.name.clone(),
+                                    surface: Arc::new(fitted),
+                                    hold_frames: 1,
+                                };
+                                if let Some((idx, abs_t)) = self.video_project.fbf_insert_cells(fbf_cid, insert_at, vec![cell]) {
+                                    self.video_project.playhead_secs = abs_t;
+                                    self.video_ui.selected_fbf_clip_id = Some(fbf_cid);
+                                    self.video_ui.selected_fbf_cells = vec![idx];
+                                    self.focus_fbf_cell(fbf_cid, idx);
+                                    self.set_toast(format!("Inserted '{}' into FBF Animation Group!", clip.name));
+                                }
+                            } else {
+                                let new_oid = object_3d.as_ref().map(|obj| self.scene_3d.paste_object(obj));
+                                let new_cid = self.video_project.paste_clip_at_playhead(&clip, new_oid);
+                                if let Some(oid) = new_oid {
+                                    self.scene_3d.selected_obj_id = Some(oid);
+                                    self.active_3d_clip_id = None;
+                                } else if !clip.is_audio_only() {
+                                    self.active_3d_clip_id = Some(new_cid);
+                                }
+                                self.set_toast(format!("Pasted clip '{}' at playhead", clip.name));
                             }
-                            self.set_toast(format!("Pasted clip '{}' at playhead", clip.name));
                         }
                         Some(StudioClipboard::Keyframe3D(mut kf)) => {
                             let ph = self.video_project.playhead_secs;
@@ -3798,33 +4110,233 @@ impl PaintItApp {
         }
     }
 
-    /// Add a new 2D Animation Frame (`Alt+N` / Command Palette) and place it as a real clip on the `2D / Image` track!
+    /// Flush any painted strokes from the active backing `Draw #<cid>` layer into `FrameByFrameGroup.cells[cell_idx]`!
+    pub fn flush_active_fbf_cell(&mut self) {
+        let Some((cid, ci)) = self.active_fbf_cell else {
+            return;
+        };
+        let layer_info = self.active_doc().and_then(|d| {
+            d.layers
+                .iter()
+                .find(|l| l.name == format!("Draw #{cid}"))
+                .map(|l| (l.revision, l.surface.clone()))
+        });
+        if let Some((rev, surf)) = layer_info {
+            if self.last_synced_draw_rev != (Some(cid), rev) {
+                if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
+                    if let Some(g) = c.fbf_group_mut() {
+                        if let Some(cell) = g.cells.get_mut(ci) {
+                            cell.surface = Arc::new(surf);
+                        }
+                    }
+                }
+                self.last_synced_draw_rev = (Some(cid), rev);
+                self.video_project.revision = self.video_project.revision.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Focus a specific cel inside a 2D Frame-by-Frame Animation Group for instant transparent drawing!
+    pub fn focus_fbf_cell(&mut self, clip_id: u64, cell_idx: usize) {
+        self.flush_active_fbf_cell();
+        let cel_data = self.video_project.clips.iter().find(|c| c.id == clip_id).and_then(|c| {
+            let g = c.fbf_group()?;
+            if g.cells.is_empty() {
+                return None;
+            }
+            let clamped = cell_idx.min(g.cells.len() - 1);
+            let surf = (*g.cells[clamped].surface).clone();
+            let range = g.cell_time_range(clamped).unwrap_or((0.0, g.frame_dur_secs()));
+            Some((clamped, surf, c.start_secs + range.0, c.start_secs + range.1))
+        });
+        let Some((clamped, surf, abs_start, abs_end)) = cel_data else {
+            return;
+        };
+        // Move playhead cleanly inside this cel if it's currently outside it
+        let ph = self.video_project.playhead_secs;
+        if ph < abs_start - 1e-4 || ph >= abs_end - 1e-4 {
+            self.video_project.playhead_secs = abs_start + 1e-4;
+        }
+        self.video_project.selected_clip_id = Some(clip_id);
+        self.active_drawing_clip_id = Some(clip_id);
+        self.active_fbf_cell = Some((clip_id, clamped));
+        self.edit_focus_3d = false;
+        self.video_ui.selected_fbf_clip_id = Some(clip_id);
+        if !self.video_ui.selected_fbf_cells.contains(&clamped) {
+            self.video_ui.selected_fbf_cells = vec![clamped];
+        }
+
+        if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+            let fitted = if surf.width != doc.width || surf.height != doc.height {
+                surf.resize(doc.width, doc.height, crate::engine::ResampleMethod::Bilinear)
+            } else {
+                surf
+            };
+            let lname = format!("Draw #{clip_id}");
+            let new_rev = if let Some(idx) = doc.layers.iter().position(|l| l.name == lname) {
+                doc.layers[idx].surface = fitted;
+                doc.layers[idx].mark_modified();
+                doc.active_layer = idx;
+                doc.layers[idx].revision
+            } else {
+                let mut layer = Layer::from_surface(lname, fitted);
+                layer.visible = true;
+                layer.mark_modified();
+                let r = layer.revision;
+                doc.layers.push(layer);
+                doc.active_layer = doc.layers.len() - 1;
+                r
+            };
+            self.last_synced_draw_rev = (Some(clip_id), new_rev);
+            doc.mark_dirty_all();
+        }
+        self.video_project.revision = self.video_project.revision.wrapping_add(1);
+    }
+
+    /// Cleanly delete a legacy document `AnimFrame` (removes BOTH the document frame AND its timeline clip,
+    /// shifting subsequent indices down so `ensure_anim_frame_clips` NEVER re-spawns it at the end!).
+    pub fn delete_legacy_anim_frame(&mut self, did: u64, idx: usize) {
+        self.commit_interactive();
+        let deleted = self.active_doc_mut().and_then(|doc| {
+            if doc.id == did {
+                doc.delete_frame(idx).then_some(doc.animation.current_frame)
+            } else {
+                None
+            }
+        });
+        if let Some(new_cur) = deleted {
+            self.video_project.clips.retain(|c| {
+                !matches!(c.source, VideoClipSource::AnimFrame { doc_id, frame_idx } if doc_id == did && frame_idx == idx)
+            });
+            for c in &mut self.video_project.clips {
+                if let VideoClipSource::AnimFrame { doc_id, frame_idx } = &mut c.source {
+                    if *doc_id == did && *frame_idx > idx {
+                        *frame_idx -= 1;
+                        c.name = format!("Frame {}", *frame_idx + 1);
+                    }
+                }
+            }
+            self.active_drawing_clip_id = None;
+            self.active_fbf_cell = None;
+            if let Some(c) = self.video_project.clips.iter().find(|c| c.is_anim_frame() == Some((did, new_cur))) {
+                self.video_project.selected_clip_id = Some(c.id);
+                self.video_project.playhead_secs = c.start_secs;
+            }
+            self.video_project.revision = self.video_project.revision.wrapping_add(1);
+            self.sync_anim_frames_to_2d_track();
+            self.set_toast(format!("Deleted Frame #{}", idx + 1));
+        } else {
+            self.set_toast("Cannot delete the last remaining canvas frame (delete or create an FBF Animation instead)".into());
+        }
+    }
+
+    /// Add a new 2D Animation Frame (`Alt+N` / Command Palette):
+    /// - If a **2D Frame-by-Frame Animation Group** is selected (or under playhead), inserts a fresh transparent cel right inside it!
+    /// - Otherwise adds a clean blank frame on the active document and guarantees immediate drawability!
     pub fn add_new_2d_anim_frame(&mut self) {
         self.commit_interactive();
+        let (doc_w, doc_h) = self.active_doc().map(|d| (d.width, d.height)).unwrap_or((1280, 720));
+        let ph = self.video_project.playhead_secs;
+        let active_fbf_cid = self
+            .video_project
+            .selected_clip_id
+            .filter(|cid| self.video_project.clips.iter().any(|c| c.id == *cid && c.is_fbf_group()))
+            .or_else(|| {
+                self.video_project
+                    .clips
+                    .iter()
+                    .find(|c| c.is_fbf_group() && ph >= c.start_secs - 1e-4 && ph <= c.end_secs() + 1e-4)
+                    .map(|c| c.id)
+            });
+
+        if let Some(fbf_cid) = active_fbf_cid {
+            self.flush_active_fbf_cell();
+            let after_idx = if self.video_ui.selected_fbf_clip_id == Some(fbf_cid) {
+                self.video_ui.selected_fbf_cells.iter().copied().max().unwrap_or(0)
+            } else {
+                self.video_project
+                    .clips
+                    .iter()
+                    .find(|c| c.id == fbf_cid)
+                    .and_then(|c| c.fbf_group().and_then(|g| g.cell_index_at((ph - c.start_secs).max(0.0))))
+                    .unwrap_or(0)
+            };
+            if let Some((new_idx, abs_t)) = self.video_project.fbf_add_blank_cell(fbf_cid, after_idx, doc_w, doc_h) {
+                self.show_timeline_panel = true;
+                self.video_project.playhead_secs = abs_t + 1e-4;
+                self.video_ui.selected_fbf_clip_id = Some(fbf_cid);
+                self.video_ui.selected_fbf_cells = vec![new_idx];
+                self.focus_fbf_cell(fbf_cid, new_idx);
+                self.set_toast(format!("Added transparent FBF Cel #{} (ready to draw!)", new_idx + 1));
+            }
+            return;
+        }
+
         let mut new_cur = None;
         if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
             if doc.animation.base_layers.is_some() {
                 doc.add_frame_from_base();
             } else {
-                doc.add_blank_frame();
+                doc.add_empty_transparent_frame();
             }
             new_cur = Some((doc.id, doc.animation.current_frame, doc.animation.frames.len(), doc.animation.fps));
         }
         if let Some((did, cur, total, fps)) = new_cur {
             self.show_timeline_panel = true;
+            // Clear stale clip locks so drawing NEVER locks up after adding frames!
+            self.active_drawing_clip_id = None;
+            self.active_fbf_cell = None;
+            self.edit_focus_3d = false;
             self.video_project.ensure_anim_frame_clips(did, total, fps);
             if let Some(c) = self.video_project.clips.iter().find(|c| c.is_anim_frame() == Some((did, cur))) {
-                self.video_project.playhead_secs = c.start_secs;
+                self.video_project.playhead_secs = c.start_secs + 1e-4;
                 self.video_project.selected_clip_id = Some(c.id);
             }
             self.video_project.revision = self.video_project.revision.wrapping_add(1);
-            self.set_toast(format!("Added 2D Animation Frame #{} on 2D / Image Track (Alt+N)", cur + 1));
+            self.set_toast(format!("Added transparent Frame #{} (Alt+N — ready to draw!)", cur + 1));
         }
     }
 
-    /// Duplicate current/last 2D Animation Frame (`Alt+D` / Command Palette) onto the `2D / Image` track!
+    /// Duplicate current/last 2D Animation Frame (`Alt+D` / Command Palette):
+    /// Works seamlessly for BOTH **2D FBF Animation Groups** and legacy document frames!
     pub fn duplicate_2d_anim_frame(&mut self) {
         self.commit_interactive();
+        let ph = self.video_project.playhead_secs;
+        let active_fbf_cid = self
+            .video_project
+            .selected_clip_id
+            .filter(|cid| self.video_project.clips.iter().any(|c| c.id == *cid && c.is_fbf_group()))
+            .or_else(|| {
+                self.video_project
+                    .clips
+                    .iter()
+                    .find(|c| c.is_fbf_group() && ph >= c.start_secs - 1e-4 && ph <= c.end_secs() + 1e-4)
+                    .map(|c| c.id)
+            });
+
+        if let Some(fbf_cid) = active_fbf_cid {
+            self.flush_active_fbf_cell();
+            let cur_idx = if self.video_ui.selected_fbf_clip_id == Some(fbf_cid) {
+                self.video_ui.selected_fbf_cells.first().copied().unwrap_or(0)
+            } else {
+                self.video_project
+                    .clips
+                    .iter()
+                    .find(|c| c.id == fbf_cid)
+                    .and_then(|c| c.fbf_group().and_then(|g| g.cell_index_at((ph - c.start_secs).max(0.0))))
+                    .unwrap_or(0)
+            };
+            if let Some((new_idx, abs_t)) = self.video_project.fbf_duplicate_cell(fbf_cid, cur_idx) {
+                self.show_timeline_panel = true;
+                self.video_project.playhead_secs = abs_t + 1e-4;
+                self.video_ui.selected_fbf_clip_id = Some(fbf_cid);
+                self.video_ui.selected_fbf_cells = vec![new_idx];
+                self.focus_fbf_cell(fbf_cid, new_idx);
+                self.set_toast(format!("Duplicated FBF Cel -> #{} (Alt+D)", new_idx + 1));
+            }
+            return;
+        }
+
         let mut new_cur = None;
         if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
             doc.duplicate_frame();
@@ -3832,13 +4344,16 @@ impl PaintItApp {
         }
         if let Some((did, cur, total, fps)) = new_cur {
             self.show_timeline_panel = true;
+            self.active_drawing_clip_id = None;
+            self.active_fbf_cell = None;
+            self.edit_focus_3d = false;
             self.video_project.ensure_anim_frame_clips(did, total, fps);
             if let Some(c) = self.video_project.clips.iter().find(|c| c.is_anim_frame() == Some((did, cur))) {
-                self.video_project.playhead_secs = c.start_secs;
+                self.video_project.playhead_secs = c.start_secs + 1e-4;
                 self.video_project.selected_clip_id = Some(c.id);
             }
             self.video_project.revision = self.video_project.revision.wrapping_add(1);
-            self.set_toast(format!("Duplicated Frame -> #{} on 2D / Image Track (Alt+D)", cur + 1));
+            self.set_toast(format!("Duplicated Frame -> #{} (Alt+D)", cur + 1));
         }
     }
 
@@ -3975,34 +4490,62 @@ impl PaintItApp {
     /// - `2D Canvas` / `AnimFrame` / `3D Object` / none -> selects your real paintable 2D layer (`Background` / raster layer) with ZERO surprise junk layers!
     pub fn focus_paintable_2d_target(&mut self) {
         let sel_cid = self.active_3d_clip_id.or(self.video_project.selected_clip_id);
+        let ph = self.video_project.playhead_secs;
         let clip_info = sel_cid.and_then(|cid| {
             self.video_project.clips.iter().find(|c| c.id == cid).map(|c| {
                 let kind = match &c.source {
                     VideoClipSource::DrawingOverlay(_) => 1u8,
-                    VideoClipSource::Image(s) => {
-                        let _ = s;
-                        2u8
-                    }
+                    VideoClipSource::Image(_) => 2u8,
                     VideoClipSource::StreamingVideo(_) | VideoClipSource::FrameSequence { .. } => 3u8,
                     VideoClipSource::AnimFrame { .. } => 4u8,
+                    VideoClipSource::FrameByFrameGroup(g) => {
+                        let _ = g;
+                        5u8
+                    }
                     _ => 0u8,
                 };
-                (cid, kind)
+                (cid, kind, c.start_secs)
             })
         });
 
         match clip_info {
-            Some((cid, 1)) => {
+            Some((cid, 5, cs)) => {
+                // 2D Frame-by-Frame Animation Group -> focus the active cel at playhead (or selected cel)!
+                let target_ci = if self.video_ui.selected_fbf_clip_id == Some(cid) && !self.video_ui.selected_fbf_cells.is_empty() {
+                    self.video_ui.selected_fbf_cells[0]
+                } else {
+                    self.video_project
+                        .clips
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .and_then(|c| c.fbf_group().and_then(|g| g.cell_index_at((ph - cs).max(0.0))))
+                        .unwrap_or(0)
+                };
+                self.focus_fbf_cell(cid, target_ci);
+                return;
+            }
+            Some((cid, 1, _)) => {
                 // DrawingOverlay clip -> focus its `Draw #<cid>` layer
                 self.active_drawing_clip_id = Some(cid);
+                self.active_fbf_cell = None;
                 if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
                     if let Some(idx) = doc.layers.iter().position(|l| l.name == format!("Draw #{cid}")) {
                         doc.active_layer = idx;
                         return;
                     }
+                    // If `Draw #<cid>` layer wasn't created yet (e.g. after switching doc frames), recreate it cleanly!
+                    if let Some(surf) = self.video_project.clips.iter().find(|c| c.id == cid).and_then(|c| {
+                        if let VideoClipSource::DrawingOverlay(s) = &c.source { Some((**s).clone()) } else { None }
+                    }) {
+                        let mut layer = Layer::from_surface(format!("Draw #{cid}"), surf);
+                        layer.visible = true;
+                        doc.layers.push(layer);
+                        doc.active_layer = doc.layers.len() - 1;
+                        return;
+                    }
                 }
             }
-            Some((cid, 2)) => {
+            Some((cid, 2, _)) => {
                 // Imported Image clip -> ensure a synced backing `Draw #<cid>` layer containing the image's exact pixels!
                 let img_surf = self.video_project.clips.iter().find(|c| c.id == cid).and_then(|c| {
                     if let VideoClipSource::Image(s) = &c.source {
@@ -4012,6 +4555,7 @@ impl PaintItApp {
                     }
                 });
                 self.active_drawing_clip_id = Some(cid);
+                self.active_fbf_cell = None;
                 if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
                     if let Some(idx) = doc.layers.iter().position(|l| l.name == format!("Draw #{cid}")) {
                         doc.active_layer = idx;
@@ -4031,14 +4575,16 @@ impl PaintItApp {
                     }
                 }
             }
-            Some((_, 3)) => {
+            Some((_, 3, _)) => {
                 // Immutable Video clip -> create/focus a 1-frame transparent Drawing Overlay on top!
+                self.active_fbf_cell = None;
                 self.create_drawing_overlay_at_playhead();
                 return;
             }
             _ => {
                 // `2D Canvas` (`AnimFrame`), `3D Object`, or nothing selected -> switch straight to your real 2D raster layer!
                 self.active_drawing_clip_id = None;
+                self.active_fbf_cell = None;
                 if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
                     if let Some(idx) = doc.layers.iter().rposition(|l| {
                         !l.is_scene3d() && !l.is_video() && !l.name.starts_with("Draw #")
@@ -4114,8 +4660,8 @@ impl PaintItApp {
     /// - When camera orbits/zooms or planes move in 3D: renders true double-sided 3D planes with customizable Back-Side Texture!
     /// - Cached cleanly -> **0.0 ms idle overhead**!
     pub fn sync_unified_dynamic_layers(&mut self) {
-        // First sync any freshly painted strokes from active `Draw #<cid>` layer back into its `DrawingOverlay` OR `Image` clip
-        // — ONLY when `l.revision` actually changed (ZERO idle full-canvas clone per frame!).
+        // First sync any freshly painted strokes from active `Draw #<cid>` layer back into its
+        // `DrawingOverlay`, `Image`, OR `FrameByFrameGroup` cel — ONLY when `l.revision` actually changed!
         if let Some(cid) = self.active_drawing_clip_id {
             let draw_rev = self.active_doc().and_then(|d| {
                 d.layers
@@ -4132,19 +4678,44 @@ impl PaintItApp {
                             .map(|l| l.surface.clone())
                     });
                     if let Some(surf) = painted_surf {
+                        let fbf_ci = self.active_fbf_cell.and_then(|(fc, ci)| (fc == cid).then_some(ci));
                         if let Some(c) = self.video_project.clips.iter_mut().find(|c| c.id == cid) {
-                            match c.source {
-                                VideoClipSource::DrawingOverlay(_) => {
-                                    c.source = VideoClipSource::DrawingOverlay(Arc::new(surf));
+                            match &mut c.source {
+                                VideoClipSource::DrawingOverlay(slot) => {
+                                    *slot = Arc::new(surf);
                                 }
-                                VideoClipSource::Image(_) => {
-                                    c.source = VideoClipSource::Image(Arc::new(surf));
+                                VideoClipSource::Image(slot) => {
+                                    *slot = Arc::new(surf);
+                                }
+                                VideoClipSource::FrameByFrameGroup(g) => {
+                                    let idx = fbf_ci.unwrap_or(0);
+                                    if let Some(cell) = g.cells.get_mut(idx) {
+                                        cell.surface = Arc::new(surf);
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                         self.last_synced_draw_rev = (Some(cid), rev);
                         self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                    }
+                }
+            }
+            // If scrubbing playhead inside the active FBF group crossed into a DIFFERENT cel, load the new cel automatically!
+            if let Some((fcid, cur_ci)) = self.active_fbf_cell {
+                if fcid == cid {
+                    let ph_now = self.video_project.playhead_secs;
+                    let wanted_ci = self.video_project.clips.iter().find(|c| c.id == cid).and_then(|c| {
+                        if ph_now >= c.start_secs - 1e-4 && ph_now <= c.end_secs() + 1e-4 {
+                            c.fbf_group().and_then(|g| g.cell_index_at((ph_now - c.start_secs).max(0.0)))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(new_ci) = wanted_ci {
+                        if new_ci != cur_ci {
+                            self.focus_fbf_cell(cid, new_ci);
+                        }
                     }
                 }
             }
@@ -4159,7 +4730,7 @@ impl PaintItApp {
         let has_visible_3d = !self.flat_edit_2d && doc.layers.iter().any(|l| l.is_scene3d() && l.visible);
         let scene3d_owns_unified = has_visible_3d && self.scene_3d.show_2d_screen_in_3d;
         let has_draw_clips = self.video_project.clips.iter().any(|c| {
-            c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_))
+            c.is_drawing_overlay() || c.is_fbf_group() || matches!(c.source, VideoClipSource::Image(_))
         });
         if !has_video_layers && !has_3d_layers && !has_draw_clips {
             return;
@@ -4245,25 +4816,66 @@ impl PaintItApp {
         //      so keep the raw `Draw #<cid>` layer hidden during 2D compositing (prevents ghost double-draw!).
         //    - In pure 2D mode, show `Draw #<cid>` strictly while playhead is inside its timeline stretch!
         if has_draw_clips {
-            let vis_states: Vec<(String, bool)> = self
+            let vis_states: Vec<(String, bool, Option<Surface>)> = self
                 .video_project
                 .clips
                 .iter()
-                .filter(|c| c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_)))
+                .filter(|c| c.is_drawing_overlay() || c.is_fbf_group() || matches!(c.source, VideoClipSource::Image(_)))
                 .map(|c| {
                     let track_vis = self.video_project.tracks.get(c.track_idx).map(|t| t.visible).unwrap_or(false);
                     let active = !scene3d_owns_unified
                         && track_vis
                         && ph >= c.start_secs - 1e-4
                         && ph < c.end_secs() + 1e-4;
-                    (format!("Draw #{}", c.id), active)
+                    let fbf_preview = if active {
+                        if let VideoClipSource::FrameByFrameGroup(g) = &c.source {
+                            let local_t = (ph - c.start_secs).max(0.0);
+                            if !self.video_project.playing
+                                && self.active_fbf_cell.map(|(fc, _)| fc) == Some(c.id)
+                                && g.onion_skin
+                            {
+                                g.cell_index_at(local_t).and_then(|ci| g.composite_with_onion(ci))
+                            } else {
+                                g.surface_at(local_t).map(|s| (**s).clone())
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (format!("Draw #{}", c.id), active, fbf_preview)
                 })
                 .collect();
             if let Some(doc_mut) = self.documents.get_mut(self.active_doc_idx) {
-                for (lname, active) in vis_states {
+                let mut any_dirty = false;
+                for (lname, active, fbf_surf) in vis_states {
+                    let is_active_editing = self
+                        .active_drawing_clip_id
+                        .map(|cid| lname == format!("Draw #{cid}"))
+                        .unwrap_or(false);
                     if let Some(l) = doc_mut.layers.iter_mut().find(|l| l.name == lname) {
-                        l.visible = active;
+                        if l.visible != active {
+                            l.visible = active;
+                            any_dirty = true;
+                        }
+                        if let Some(s) = fbf_surf {
+                            if !is_active_editing {
+                                l.surface = s;
+                                any_dirty = true;
+                            }
+                        }
+                    } else if active {
+                        if let Some(s) = fbf_surf {
+                            let mut layer = Layer::from_surface(lname, s);
+                            layer.visible = true;
+                            doc_mut.layers.push(layer);
+                            any_dirty = true;
+                        }
                     }
+                }
+                if any_dirty {
+                    doc_mut.mark_dirty_all();
                 }
             }
         }
@@ -5882,9 +6494,22 @@ impl eframe::App for PaintItApp {
                     self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
                 }
                 VideoStudioSignal::Focus2DClip(cid) => {
-                    self.active_drawing_clip_id = Some(cid);
+                    let is_anim = self
+                        .video_project
+                        .clips
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .map(|c| c.is_anim_frame().is_some())
+                        .unwrap_or(false);
+                    if is_anim {
+                        // Legacy AnimFrame lives on real doc layers — NEVER lock `active_drawing_clip_id` to it!
+                        self.active_drawing_clip_id = None;
+                        self.active_fbf_cell = None;
+                    } else {
+                        self.active_drawing_clip_id = Some(cid);
+                    }
                     if self.show_3d_overlay {
-                        // When 3D is toggled ON, clicking ANY 2D/Image/Drawing clip lets you move/rotate/scale it freely in 3D space!
+                        // When 3D is toggled ON, clicking ANY 2D/Image/Drawing/FBF clip lets you move/rotate/scale it freely in 3D space!
                         // (Picking any 2D paint tool immediately switches focus back to 2D painting!)
                         self.active_3d_clip_id = Some(cid);
                         self.edit_focus_3d = true;
@@ -5893,12 +6518,106 @@ impl eframe::App for PaintItApp {
                     } else {
                         self.edit_focus_3d = false;
                         self.active_3d_clip_id = None;
+                        self.focus_paintable_2d_target();
                     }
-                    if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
-                        if let Some(idx) = doc.layers.iter().position(|l| l.name == format!("Draw #{cid}")) {
-                            doc.active_layer = idx;
+                }
+                VideoStudioSignal::CreateFbfGroupAtPlayhead => {
+                    let (dw, dh) = self.active_doc().map(|d| (d.width, d.height)).unwrap_or((1280, 720));
+                    let ph = self.video_project.playhead_secs;
+                    let cid = self.video_project.create_fbf_group(None, dw, dh, 12.0, ph);
+                    self.video_ui.selected_fbf_clip_id = Some(cid);
+                    self.video_ui.selected_fbf_cells = vec![0];
+                    self.focus_fbf_cell(cid, 0);
+                    self.set_toast("Created transparent 2D Frame-by-Frame Animation Group — paint freely, Alt+N adds cels!".into());
+                }
+                VideoStudioSignal::FbfAddCell { clip_id, after_idx } => {
+                    self.flush_active_fbf_cell();
+                    let (dw, dh) = self.active_doc().map(|d| (d.width, d.height)).unwrap_or((1280, 720));
+                    if let Some((new_idx, abs_t)) = self.video_project.fbf_add_blank_cell(clip_id, after_idx, dw, dh) {
+                        self.video_project.playhead_secs = abs_t + 1e-4;
+                        self.video_ui.selected_fbf_clip_id = Some(clip_id);
+                        self.video_ui.selected_fbf_cells = vec![new_idx];
+                        self.focus_fbf_cell(clip_id, new_idx);
+                        self.set_toast(format!("Added transparent FBF Cel #{}", new_idx + 1));
+                    }
+                }
+                VideoStudioSignal::FbfDuplicateCell { clip_id, cell_idx } => {
+                    self.flush_active_fbf_cell();
+                    if let Some((new_idx, abs_t)) = self.video_project.fbf_duplicate_cell(clip_id, cell_idx) {
+                        self.video_project.playhead_secs = abs_t + 1e-4;
+                        self.video_ui.selected_fbf_clip_id = Some(clip_id);
+                        self.video_ui.selected_fbf_cells = vec![new_idx];
+                        self.focus_fbf_cell(clip_id, new_idx);
+                        self.set_toast(format!("Duplicated FBF Cel -> #{}", new_idx + 1));
+                    }
+                }
+                VideoStudioSignal::FbfDeleteCells { clip_id, indices } => {
+                    let count = indices.len();
+                    let (changed, group_deleted) = self.video_project.fbf_delete_cells(clip_id, &indices);
+                    if changed {
+                        if group_deleted {
+                            self.video_ui.selected_fbf_clip_id = None;
+                            self.video_ui.selected_fbf_cells.clear();
+                            if self.active_drawing_clip_id == Some(clip_id) {
+                                self.active_drawing_clip_id = None;
+                            }
+                            self.active_fbf_cell = None;
+                            self.remove_video_clip_layer(clip_id);
+                            self.set_toast("Deleted FBF Animation Group".into());
+                        } else {
+                            let max_i = self
+                                .video_project
+                                .clips
+                                .iter()
+                                .find(|c| c.id == clip_id)
+                                .and_then(|c| c.fbf_group().map(|g| g.cells.len().saturating_sub(1)))
+                                .unwrap_or(0);
+                            let next_i = indices.iter().copied().min().unwrap_or(0).min(max_i);
+                            self.video_ui.selected_fbf_cells = vec![next_i];
+                            self.focus_fbf_cell(clip_id, next_i);
+                            self.set_toast(format!("Deleted {count} FBF frame{}", if count == 1 { "" } else { "s" }));
                         }
                     }
+                }
+                VideoStudioSignal::FbfExtractCellsToImages {
+                    clip_id,
+                    indices,
+                    remove_from_group,
+                } => {
+                    self.flush_active_fbf_cell();
+                    let ids = self
+                        .video_project
+                        .fbf_extract_cells_to_image_clips(clip_id, &indices, remove_from_group);
+                    if !ids.is_empty() {
+                        self.video_ui.selected_fbf_clip_id = None;
+                        self.video_ui.selected_fbf_cells.clear();
+                        self.active_fbf_cell = None;
+                        self.set_toast(format!(
+                            "Pulled {} cel{} out to 2D / Image track!",
+                            ids.len(),
+                            if ids.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                VideoStudioSignal::FbfSelectCell { clip_id, cell_idx } => {
+                    self.focus_fbf_cell(clip_id, cell_idx);
+                }
+                VideoStudioSignal::FbfAbsorbImageClip {
+                    fbf_clip_id,
+                    img_clip_id,
+                } => {
+                    self.flush_active_fbf_cell();
+                    if let Some((idx, abs_t)) = self.video_project.fbf_absorb_image_clip(fbf_clip_id, img_clip_id, None) {
+                        self.remove_video_clip_layer(img_clip_id);
+                        self.video_project.playhead_secs = abs_t + 1e-4;
+                        self.video_ui.selected_fbf_clip_id = Some(fbf_clip_id);
+                        self.video_ui.selected_fbf_cells = vec![idx];
+                        self.focus_fbf_cell(fbf_clip_id, idx);
+                        self.set_toast(format!("Pulled image into FBF group as Cel #{}!", idx + 1));
+                    }
+                }
+                VideoStudioSignal::DeleteLegacyAnimFrame { doc_id, frame_idx } => {
+                    self.delete_legacy_anim_frame(doc_id, frame_idx);
                 }
                 VideoStudioSignal::FocusVideoClip(cid) => {
                     self.docked_inspector_focus_3d = false;

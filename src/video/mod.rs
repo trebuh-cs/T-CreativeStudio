@@ -455,6 +455,145 @@ impl Default for VideoTextData {
     }
 }
 
+/// A single transparent (no-background) cel inside a 2D Frame-by-Frame Animation Group!
+#[derive(Clone)]
+pub struct FrameByFrameCell {
+    pub id: u64,
+    pub name: String,
+    pub surface: Arc<Surface>,
+    /// Number of frame ticks to hold this cel (`1` = standard single frame, `2` = on-twos, etc.).
+    pub hold_frames: u32,
+}
+
+/// A self-contained, transparent **2D Frame-by-Frame Animation Group** living on a `2D Anim (FBF)` track!
+/// - Multiple independent FBF groups can exist on one or many FBF tracks!
+/// - Each group has its own FPS, onion skin toggle, loop toggle, and full 2D & 3D Transform/Keyframes!
+#[derive(Clone)]
+pub struct FrameByFrameAnim {
+    pub fps: f32,
+    pub cells: Vec<FrameByFrameCell>,
+    pub onion_skin: bool,
+    pub loop_anim: bool,
+}
+
+impl FrameByFrameAnim {
+    pub fn new_blank(width: u32, height: u32, fps: f32, first_cell_id: u64) -> Self {
+        Self {
+            fps: fps.clamp(1.0, 120.0),
+            cells: vec![FrameByFrameCell {
+                id: first_cell_id,
+                name: "Cel 1".into(),
+                surface: Arc::new(Surface::new(width.max(1), height.max(1))),
+                hold_frames: 1,
+            }],
+            onion_skin: true,
+            loop_anim: false,
+        }
+    }
+
+    pub fn frame_dur_secs(&self) -> f64 {
+        (1.0 / self.fps.clamp(1.0, 120.0) as f64).max(1.0 / 120.0)
+    }
+
+    pub fn total_frames(&self) -> u32 {
+        self.cells.iter().map(|c| c.hold_frames.max(1)).sum::<u32>().max(1)
+    }
+
+    pub fn total_duration_secs(&self) -> f64 {
+        (self.total_frames() as f64 * self.frame_dur_secs()).max(0.04)
+    }
+
+    pub fn cell_index_at(&self, local_t: f64) -> Option<usize> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let total = self.total_duration_secs();
+        let t = if self.loop_anim && total > 1e-4 {
+            local_t.max(0.0) % total
+        } else {
+            local_t.clamp(0.0, (total - 1e-6).max(0.0))
+        };
+        let fd = self.frame_dur_secs();
+        let mut acc = 0.0f64;
+        for (idx, c) in self.cells.iter().enumerate() {
+            let dur = c.hold_frames.max(1) as f64 * fd;
+            if t < acc + dur - 1e-6 || idx + 1 == self.cells.len() {
+                return Some(idx);
+            }
+            acc += dur;
+        }
+        Some(self.cells.len() - 1)
+    }
+
+    pub fn cell_time_range(&self, idx: usize) -> Option<(f64, f64)> {
+        if idx >= self.cells.len() {
+            return None;
+        }
+        let fd = self.frame_dur_secs();
+        let mut acc = 0.0f64;
+        for (i, c) in self.cells.iter().enumerate() {
+            let dur = c.hold_frames.max(1) as f64 * fd;
+            if i == idx {
+                return Some((acc, acc + dur));
+            }
+            acc += dur;
+        }
+        None
+    }
+
+    pub fn surface_at(&self, local_t: f64) -> Option<&Arc<Surface>> {
+        let idx = self.cell_index_at(local_t)?;
+        self.cells.get(idx).map(|c| &c.surface)
+    }
+
+    /// Render the active cel with optional subtle Onion Skin ghosts of previous (red) & next (green) cels!
+    pub fn composite_with_onion(&self, active_idx: usize) -> Option<Surface> {
+        let cur = self.cells.get(active_idx)?;
+        let w = cur.surface.width;
+        let h = cur.surface.height;
+        if !self.onion_skin || self.cells.len() <= 1 {
+            return Some((*cur.surface).clone());
+        }
+        let mut out = Surface::new(w, h);
+        // Previous cel ghost (soft coral red)
+        if active_idx > 0 {
+            let prev = &self.cells[active_idx - 1].surface;
+            if prev.width == w && prev.height == h {
+                for (dst, src) in out.data.chunks_exact_mut(4).zip(prev.data.chunks_exact(4)) {
+                    let a = (src[3] as f32 * 0.28).round() as u8;
+                    if a > 0 {
+                        let tinted = [245, 70, 95, a];
+                        let blended = ColorRgba::over(tinted, [dst[0], dst[1], dst[2], dst[3]]);
+                        dst.copy_from_slice(&blended);
+                    }
+                }
+            }
+        }
+        // Next cel ghost (soft mint green)
+        if active_idx + 1 < self.cells.len() {
+            let next = &self.cells[active_idx + 1].surface;
+            if next.width == w && next.height == h {
+                for (dst, src) in out.data.chunks_exact_mut(4).zip(next.data.chunks_exact(4)) {
+                    let a = (src[3] as f32 * 0.24).round() as u8;
+                    if a > 0 {
+                        let tinted = [55, 225, 145, a];
+                        let blended = ColorRgba::over(tinted, [dst[0], dst[1], dst[2], dst[3]]);
+                        dst.copy_from_slice(&blended);
+                    }
+                }
+            }
+        }
+        // Active cel crisp on top!
+        for (dst, src) in out.data.chunks_exact_mut(4).zip(cur.surface.data.chunks_exact(4)) {
+            if src[3] > 0 {
+                let blended = ColorRgba::over([src[0], src[1], src[2], src[3]], [dst[0], dst[1], dst[2], dst[3]]);
+                dst.copy_from_slice(&blended);
+            }
+        }
+        Some(out)
+    }
+}
+
 /// Source media held by a timeline clip (Arc-shared so splits/duplicates cost ZERO extra RAM!).
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -463,6 +602,8 @@ pub enum VideoClipSource {
     Image(Arc<Surface>),
     /// Transparent no-background 2D Drawing frame/overlay (defaults to 1 frame, pull edges in timeline to hold longer!).
     DrawingOverlay(Arc<Surface>),
+    /// Multi-group transparent **2D Frame-by-Frame Animation** cluster living on a dedicated `2D Anim (FBF)` track!
+    FrameByFrameGroup(FrameByFrameAnim),
     /// A first-class 2D Frame-by-Frame Animation cel living directly as a movable/stretchable clip on a `2D / Image` track!
     AnimFrame { doc_id: u64, frame_idx: usize },
     /// Ultra-fast on-demand streaming native video (`.mp4`, `.mkv`, `.mov`, `.webm`, `.wmv` — opens in <30ms!).
@@ -568,6 +709,7 @@ impl VideoClip {
             VideoClipSource::AudioOnly { .. } => [73, 236, 193],
             VideoClipSource::Text(_) => [255, 185, 65],
             VideoClipSource::Live3DScene | VideoClipSource::Object3DRef { .. } => [205, 120, 255],
+            VideoClipSource::FrameByFrameGroup(_) => [48, 228, 210],
             VideoClipSource::DrawingOverlay(_)
             | VideoClipSource::AnimFrame { .. }
             | VideoClipSource::Image(_)
@@ -641,6 +783,30 @@ impl VideoClip {
         matches!(self.source, VideoClipSource::DrawingOverlay(_))
     }
 
+    pub fn is_fbf_group(&self) -> bool {
+        matches!(self.source, VideoClipSource::FrameByFrameGroup(_))
+    }
+
+    pub fn fbf_group(&self) -> Option<&FrameByFrameAnim> {
+        match &self.source {
+            VideoClipSource::FrameByFrameGroup(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    pub fn fbf_group_mut(&mut self) -> Option<&mut FrameByFrameAnim> {
+        match &mut self.source {
+            VideoClipSource::FrameByFrameGroup(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    pub fn sync_fbf_duration(&mut self) {
+        if let VideoClipSource::FrameByFrameGroup(ref g) = self.source {
+            self.duration_secs = g.total_duration_secs().max(0.04);
+        }
+    }
+
     pub fn is_anim_frame(&self) -> Option<(u64, usize)> {
         match self.source {
             VideoClipSource::AnimFrame { doc_id, frame_idx } => Some((doc_id, frame_idx)),
@@ -654,6 +820,7 @@ impl VideoClip {
             VideoClipSource::AudioOnly { .. } => VideoTrackKind::Audio,
             VideoClipSource::Object3DRef { .. } => VideoTrackKind::Object3D,
             VideoClipSource::Text(_) => VideoTrackKind::Text,
+            VideoClipSource::FrameByFrameGroup(_) => VideoTrackKind::FrameByFrame2D,
             VideoClipSource::DrawingOverlay(_)
             | VideoClipSource::AnimFrame { .. }
             | VideoClipSource::Image(_)
@@ -775,6 +942,7 @@ impl VideoClip {
 pub enum VideoTrackKind {
     Video,
     Drawing2D,
+    FrameByFrame2D,
     Object3D,
     Text,
     Audio,
@@ -959,6 +1127,7 @@ impl VideoProject {
         let label = name.unwrap_or_else(|| match kind {
             VideoTrackKind::Video => format!("Video {same_count}"),
             VideoTrackKind::Drawing2D => format!("2D / Image {same_count}"),
+            VideoTrackKind::FrameByFrame2D => format!("2D Anim {same_count}"),
             VideoTrackKind::Object3D => format!("3D Track {same_count}"),
             VideoTrackKind::Text => format!("Text {same_count}"),
             VideoTrackKind::Audio => format!("Audio {same_count}"),
@@ -1379,25 +1548,357 @@ impl VideoProject {
         self.clips.iter_mut().find(|c| c.id == id)
     }
 
+    /// Create a brand-new transparent (no-background) **2D Frame-by-Frame Animation Group** on a `2D Anim (FBF)` track!
+    pub fn create_fbf_group(
+        &mut self,
+        name: Option<String>,
+        width: u32,
+        height: u32,
+        fps: f32,
+        start_secs: f64,
+    ) -> u64 {
+        let cell_id = self.next_id;
+        self.next_id += 1;
+        let fbf = FrameByFrameAnim::new_blank(width, height, fps, cell_id);
+        let dur = fbf.total_duration_secs();
+        let start = start_secs.max(0.0);
+        let tr = self.find_non_overlapping_track(VideoTrackKind::FrameByFrame2D, start, start + dur, 0);
+        let count = self.clips.iter().filter(|c| c.is_fbf_group()).count() + 1;
+        let label = name.unwrap_or_else(|| format!("2D Anim {count}"));
+        let clip = VideoClip::new(0, label, tr, start, dur, VideoClipSource::FrameByFrameGroup(fbf));
+        self.add_clip(clip)
+    }
+
+    /// Add a new blank transparent cel right after `after_idx` inside an FBF group.
+    /// Returns `(new_cell_idx, abs_start_secs)` so the caller can immediately jump playhead & paint on it!
+    pub fn fbf_add_blank_cell(
+        &mut self,
+        clip_id: u64,
+        after_idx: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<(usize, f64)> {
+        self.push_undo();
+        let cell_id = self.next_id;
+        self.next_id += 1;
+        let clip = self.clips.iter_mut().find(|c| c.id == clip_id)?;
+        let fbf = clip.fbf_group_mut()?;
+        let ins = (after_idx + 1).min(fbf.cells.len());
+        let num = fbf.cells.len() + 1;
+        fbf.cells.insert(
+            ins,
+            FrameByFrameCell {
+                id: cell_id,
+                name: format!("Cel {num}"),
+                surface: Arc::new(Surface::new(width.max(1), height.max(1))),
+                hold_frames: 1,
+            },
+        );
+        let rel_start = fbf.cell_time_range(ins).map(|(s, _)| s).unwrap_or(0.0);
+        clip.sync_fbf_duration();
+        let abs_start = clip.start_secs + rel_start;
+        self.revision = self.revision.wrapping_add(1);
+        Some((ins, abs_start))
+    }
+
+    /// Duplicate cel `idx` right after itself inside an FBF group.
+    pub fn fbf_duplicate_cell(&mut self, clip_id: u64, idx: usize) -> Option<(usize, f64)> {
+        self.push_undo();
+        let cell_id = self.next_id;
+        self.next_id += 1;
+        let clip = self.clips.iter_mut().find(|c| c.id == clip_id)?;
+        let fbf = clip.fbf_group_mut()?;
+        let src = fbf.cells.get(idx)?.clone();
+        let ins = (idx + 1).min(fbf.cells.len());
+        fbf.cells.insert(
+            ins,
+            FrameByFrameCell {
+                id: cell_id,
+                name: format!("Cel {}", fbf.cells.len() + 1),
+                surface: Arc::new((*src.surface).clone()),
+                hold_frames: src.hold_frames,
+            },
+        );
+        let rel_start = fbf.cell_time_range(ins).map(|(s, _)| s).unwrap_or(0.0);
+        clip.sync_fbf_duration();
+        let abs_start = clip.start_secs + rel_start;
+        self.revision = self.revision.wrapping_add(1);
+        Some((ins, abs_start))
+    }
+
+    /// Insert one or more `FrameByFrameCell`s into an FBF group at `at_idx` (powers Image -> FBF and FBF -> FBF paste!).
+    pub fn fbf_insert_cells(
+        &mut self,
+        clip_id: u64,
+        at_idx: usize,
+        mut cells: Vec<FrameByFrameCell>,
+    ) -> Option<(usize, f64)> {
+        if cells.is_empty() {
+            return None;
+        }
+        self.push_undo();
+        for c in &mut cells {
+            c.id = self.next_id;
+            self.next_id += 1;
+        }
+        let clip = self.clips.iter_mut().find(|c| c.id == clip_id)?;
+        let fbf = clip.fbf_group_mut()?;
+        let ins = at_idx.min(fbf.cells.len());
+        for (off, c) in cells.into_iter().enumerate() {
+            fbf.cells.insert(ins + off, c);
+        }
+        let rel_start = fbf.cell_time_range(ins).map(|(s, _)| s).unwrap_or(0.0);
+        clip.sync_fbf_duration();
+        let abs_start = clip.start_secs + rel_start;
+        self.revision = self.revision.wrapping_add(1);
+        Some((ins, abs_start))
+    }
+
+    /// Delete one or more cels from an FBF group (`Del`/`Entf`!).
+    /// Returns `(changed, group_deleted)` — if all cels are deleted, cleanly removes the FBF group!
+    pub fn fbf_delete_cells(&mut self, clip_id: u64, indices: &[usize]) -> (bool, bool) {
+        if indices.is_empty() {
+            return (false, false);
+        }
+        let Some(pos) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return (false, false);
+        };
+        if !self.clips[pos].is_fbf_group() {
+            return (false, false);
+        }
+        self.push_undo();
+        let mut sorted: Vec<usize> = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut deleted_any = false;
+        let mut now_empty = false;
+        if let Some(fbf) = self.clips[pos].fbf_group_mut() {
+            for &idx in sorted.iter().rev() {
+                if idx < fbf.cells.len() {
+                    fbf.cells.remove(idx);
+                    deleted_any = true;
+                }
+            }
+            now_empty = fbf.cells.is_empty();
+        }
+        if !deleted_any {
+            return (false, false);
+        }
+        if now_empty {
+            self.clips.remove(pos);
+            if self.selected_clip_id == Some(clip_id) {
+                self.selected_clip_id = self.clips.last().map(|c| c.id);
+            }
+            self.revision = self.revision.wrapping_add(1);
+            return (true, true);
+        }
+        self.clips[pos].sync_fbf_duration();
+        self.revision = self.revision.wrapping_add(1);
+        (true, false)
+    }
+
+    /// Update the per-group FPS of an FBF animation and immediately rescale its timeline duration!
+    pub fn fbf_set_fps(&mut self, clip_id: u64, fps: f32) {
+        if let Some(clip) = self.clips.iter_mut().find(|c| c.id == clip_id) {
+            if let Some(fbf) = clip.fbf_group_mut() {
+                fbf.fps = fps.clamp(1.0, 120.0);
+            }
+            clip.sync_fbf_duration();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Pull one or more cels OUT of an FBF group into independent `Image` clips on a `2D / Image` track!
+    pub fn fbf_extract_cells_to_image_clips(
+        &mut self,
+        clip_id: u64,
+        indices: &[usize],
+        remove_from_group: bool,
+    ) -> Vec<u64> {
+        let extracted: Vec<(String, Surface, f64)> = {
+            let Some(clip) = self.clips.iter().find(|c| c.id == clip_id) else {
+                return Vec::new();
+            };
+            let Some(fbf) = clip.fbf_group() else {
+                return Vec::new();
+            };
+            let fd = fbf.frame_dur_secs();
+            let mut sorted = indices.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            sorted
+                .into_iter()
+                .filter_map(|i| {
+                    fbf.cells.get(i).map(|cell| {
+                        (
+                            format!("{} - {}", clip.name, cell.name),
+                            (*cell.surface).clone(),
+                            (cell.hold_frames.max(1) as f64 * fd).max(0.04),
+                        )
+                    })
+                })
+                .collect()
+        };
+        if extracted.is_empty() {
+            return Vec::new();
+        }
+        if remove_from_group {
+            self.fbf_delete_cells(clip_id, indices);
+        }
+        let mut cursor = self.playhead_secs.max(0.0);
+        let mut ids = Vec::with_capacity(extracted.len());
+        for (name, surf, dur) in extracted {
+            let tr = self.find_non_overlapping_track(VideoTrackKind::Drawing2D, cursor, cursor + dur, 0);
+            let c = VideoClip::new(0, name, tr, cursor, dur, VideoClipSource::Image(Arc::new(surf)));
+            let id = self.add_clip(c);
+            ids.push(id);
+            cursor += dur;
+        }
+        ids
+    }
+
+    /// Pull an existing `Image` or `DrawingOverlay` clip IN to an FBF group as a new cel!
+    pub fn fbf_absorb_image_clip(
+        &mut self,
+        fbf_clip_id: u64,
+        img_clip_id: u64,
+        target_idx: Option<usize>,
+    ) -> Option<(usize, f64)> {
+        if fbf_clip_id == img_clip_id {
+            return None;
+        }
+        let (img_name, img_surf) = {
+            let img_clip = self.clips.iter().find(|c| c.id == img_clip_id)?;
+            let s = match &img_clip.source {
+                VideoClipSource::Image(s) | VideoClipSource::DrawingOverlay(s) => (**s).clone(),
+                _ => return None,
+            };
+            (img_clip.name.clone(), s)
+        };
+        let (target_w, target_h, cur_len) = {
+            let fbf_clip = self.clips.iter().find(|c| c.id == fbf_clip_id)?;
+            let fbf = fbf_clip.fbf_group()?;
+            let (w, h) = fbf
+                .cells
+                .first()
+                .map(|c| (c.surface.width, c.surface.height))
+                .unwrap_or((self.width, self.height));
+            (w, h, fbf.cells.len())
+        };
+        let fitted = if img_surf.width != target_w || img_surf.height != target_h {
+            // Center-blit cleanly onto a transparent canvas of the FBF group's dimensions!
+            let mut canvas = Surface::new(target_w, target_h);
+            let ox = (target_w as i32 - img_surf.width as i32) / 2;
+            let oy = (target_h as i32 - img_surf.height as i32) / 2;
+            canvas.blit_overwrite(&img_surf, ox, oy);
+            canvas
+        } else {
+            img_surf
+        };
+        let cell = FrameByFrameCell {
+            id: 0,
+            name: img_name,
+            surface: Arc::new(fitted),
+            hold_frames: 1,
+        };
+        let ins_at = target_idx.unwrap_or(cur_len);
+        let res = self.fbf_insert_cells(fbf_clip_id, ins_at, vec![cell])?;
+        self.clips.retain(|c| c.id != img_clip_id);
+        self.selected_clip_id = Some(fbf_clip_id);
+        self.revision = self.revision.wrapping_add(1);
+        Some(res)
+    }
+
+    /// Paste one or more RGBA surfaces as independent `Image` clips sequentially at `playhead_secs` on a `2D / Image` track!
+    pub fn paste_surfaces_as_image_clips(
+        &mut self,
+        items: Vec<(String, Surface)>,
+        dur_each: f64,
+    ) -> Vec<u64> {
+        let mut cursor = self.playhead_secs.max(0.0);
+        let dur = dur_each.max(0.04);
+        let mut ids = Vec::with_capacity(items.len());
+        for (name, surf) in items {
+            let tr = self.find_non_overlapping_track(VideoTrackKind::Drawing2D, cursor, cursor + dur, 0);
+            let clip = VideoClip::new(0, name, tr, cursor, dur, VideoClipSource::Image(Arc::new(surf)));
+            let id = self.add_clip(clip);
+            ids.push(id);
+            cursor += dur;
+        }
+        ids
+    }
+
     /// Split the selected clip (or any clip under playhead) cleanly at `playhead_secs`!
+    /// For `FrameByFrameGroup` animations, splits the cel list cleanly into TWO independent FBF groups!
     pub fn split_at_playhead(&mut self) -> bool {
         let ph = self.playhead_secs;
         let target_idx = if let Some(sel_id) = self.selected_clip_id {
             self.clips
                 .iter()
-                .position(|c| c.id == sel_id && ph > c.start_secs + 0.05 && ph < c.end_secs() - 0.05)
+                .position(|c| c.id == sel_id && ph > c.start_secs + 0.01 && ph < c.end_secs() - 0.01)
         } else {
             None
         }
         .or_else(|| {
             self.clips
                 .iter()
-                .position(|c| ph > c.start_secs + 0.05 && ph < c.end_secs() - 0.05)
+                .position(|c| ph > c.start_secs + 0.01 && ph < c.end_secs() - 0.01)
         });
 
         let Some(idx) = target_idx else {
             return false;
         };
+
+        // Special clean cel-boundary split for 2D Frame-by-Frame Animation Groups!
+        if self.clips[idx].is_fbf_group() {
+            let left_t = (ph - self.clips[idx].start_secs).max(0.0);
+            let split_cell_idx = {
+                let Some(fbf) = self.clips[idx].fbf_group() else {
+                    return false;
+                };
+                if fbf.cells.len() < 2 {
+                    return false;
+                }
+                let ci = fbf.cell_index_at(left_t).unwrap_or(1);
+                ci.clamp(1, fbf.cells.len() - 1)
+            };
+            self.push_undo();
+            let mut right = self.clips[idx].clone();
+            let new_id = self.next_id;
+            self.next_id += 1;
+            right.id = new_id;
+            let split_offset_secs = {
+                let left_fbf = self.clips[idx].fbf_group_mut().unwrap();
+                let right_cells = left_fbf.cells.split_off(split_cell_idx);
+                let left_dur = left_fbf.total_duration_secs();
+                if let Some(right_fbf) = right.fbf_group_mut() {
+                    right_fbf.cells = right_cells;
+                }
+                left_dur
+            };
+            self.clips[idx].sync_fbf_duration();
+            right.start_secs = self.clips[idx].start_secs + split_offset_secs;
+            right.sync_fbf_duration();
+            right.name = format!("{} (2)", right.name);
+            right.keyframes = right
+                .keyframes
+                .into_iter()
+                .filter(|k| k.time_secs >= split_offset_secs)
+                .map(|mut k| {
+                    k.time_secs -= split_offset_secs;
+                    k
+                })
+                .collect();
+            self.clips[idx].keyframes.retain(|k| k.time_secs <= split_offset_secs);
+            self.clips.push(right);
+            self.selected_clip_id = Some(new_id);
+            self.revision = self.revision.wrapping_add(1);
+            return true;
+        }
+
+        if ph <= self.clips[idx].start_secs + 0.05 || ph >= self.clips[idx].end_secs() - 0.05 {
+            return false;
+        }
 
         self.push_undo();
         let left_dur = ph - self.clips[idx].start_secs;

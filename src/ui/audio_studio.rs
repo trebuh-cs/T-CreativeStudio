@@ -957,10 +957,38 @@ fn render_multitrack_timeline(
                 } else if lane_resp.dragged() {
                     if let Some(pos) = lane_resp.interact_pointer_pos() {
                         let t_now = ((pos.x - lane_rect.min.x) as f64 / pps + scroll).max(0.0);
+                        let alt_no_snap = ctx.input(|i| i.modifiers.alt);
                         if let Some((d_ti, d_id, grab_off)) = state.dragging_clip {
                             if d_ti == ti {
+                                let raw_s = (t_now - grab_off).max(0.0);
+                                let final_s = if alt_no_snap {
+                                    raw_s
+                                } else {
+                                    // Gentle magnetic snap to playhead & other clip edges (hold Alt to bypass!)
+                                    let thresh = (10.0 / pps).clamp(0.02, 0.25);
+                                    let mut best = raw_s;
+                                    let mut best_d = thresh;
+                                    let d_ph = (raw_s - project.playhead_secs).abs();
+                                    if d_ph < best_d {
+                                        best_d = d_ph;
+                                        best = project.playhead_secs;
+                                    }
+                                    for other in &project.tracks[ti].clips {
+                                        if other.id == d_id {
+                                            continue;
+                                        }
+                                        for cand in [other.start_secs, other.end_secs(project.sample_rate)] {
+                                            let d = (raw_s - cand).abs();
+                                            if d < best_d {
+                                                best_d = d;
+                                                best = cand;
+                                            }
+                                        }
+                                    }
+                                    best
+                                };
                                 if let Some(c) = project.tracks[ti].clips.iter_mut().find(|c| c.id == d_id) {
-                                    c.start_secs = (t_now - grab_off).max(0.0);
+                                    c.start_secs = final_s;
                                 }
                             }
                         } else if state.dragging_selection {

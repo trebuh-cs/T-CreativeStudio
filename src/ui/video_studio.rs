@@ -81,6 +81,22 @@ pub enum VideoStudioSignal {
     SwitchToAnimFrame(usize),
     /// User clicked "+ Draw Frame" -> create a 1-frame transparent drawing overlay at playhead!
     CreateDrawingOverlayAtPlayhead,
+    /// User clicked "+ 2D Anim" -> create a new transparent multi-cel 2D Frame-by-Frame Animation Group on a `2D Anim (FBF)` track!
+    CreateFbfGroupAtPlayhead,
+    /// Add a blank transparent cel right after `after_idx` inside an FBF group.
+    FbfAddCell { clip_id: u64, after_idx: usize },
+    /// Duplicate `cell_idx` inside an FBF group.
+    FbfDuplicateCell { clip_id: u64, cell_idx: usize },
+    /// Delete selected cel(s) inside an FBF group (or whole group if empty).
+    FbfDeleteCells { clip_id: u64, indices: Vec<usize> },
+    /// Extract selected cel(s) out of an FBF group as independent `Image` clips on a `2D / Image` track!
+    FbfExtractCellsToImages { clip_id: u64, indices: Vec<usize>, remove_from_group: bool },
+    /// User clicked a specific cel inside an FBF group -> focus & jump playhead for instant drawing!
+    FbfSelectCell { clip_id: u64, cell_idx: usize },
+    /// User dragged an Image or DrawingOverlay clip onto an FBF group -> absorb it as a cel!
+    FbfAbsorbImageClip { fbf_clip_id: u64, img_clip_id: u64 },
+    /// Delete a legacy document AnimFrame cleanly (removes both clip and underlying document frame!).
+    DeleteLegacyAnimFrame { doc_id: u64, frame_idx: usize },
     /// Request exporting the full unified canvas (2D + Animation + Video + 3D + Audio) to video!
     ExportUnifiedVideo,
     /// Stamp the current unified composite frame into a new 2D painting layer!
@@ -105,6 +121,8 @@ pub struct VideoStudioUiState {
     pub dragging_clip_outside_to_3d: Option<u64>,
     /// Live CapCut drop target preview: `(insert_new_track_at, target_track_idx, start_secs, dur_secs, kind)`
     pub drop_preview: Option<(Option<usize>, Option<usize>, f64, f64, VideoTrackKind)>,
+    /// Highlighted FBF group target when dragging an Image / Drawing clip onto an FBF group to absorb it!
+    pub absorb_target_fbf: Option<u64>,
     /// Bright vertical magnetic snap guide timestamp while dragging/trimming!
     pub snap_guide_secs: Option<f64>,
     pub trimming_left: Option<(u64, f64, f64, f64)>,
@@ -114,6 +132,11 @@ pub struct VideoStudioUiState {
     pub dragging_cam_kf: Option<usize>,             // cam kf_idx
     pub selected_3d_kf: Option<(u64, usize)>,       // (obj_id, kf_idx)
     pub selected_cam_kf: Option<usize>,             // cam kf_idx
+    /// Selected cel indices inside an FBF Group clip (supports single click + Ctrl/Shift multi-select!)
+    pub selected_fbf_clip_id: Option<u64>,
+    pub selected_fbf_cells: Vec<usize>,
+    pub fbf_select_anchor: Option<usize>,
+    pub hovered_track_kind: Option<VideoTrackKind>,
     pub panel_hovered: bool,
 }
 
@@ -132,6 +155,7 @@ impl Default for VideoStudioUiState {
             dragging_clip: None,
             dragging_clip_outside_to_3d: None,
             drop_preview: None,
+            absorb_target_fbf: None,
             snap_guide_secs: None,
             trimming_left: None,
             trimming_right: None,
@@ -140,6 +164,10 @@ impl Default for VideoStudioUiState {
             dragging_cam_kf: None,
             selected_3d_kf: None,
             selected_cam_kf: None,
+            selected_fbf_clip_id: None,
+            selected_fbf_cells: Vec::new(),
+            fbf_select_anchor: None,
+            hovered_track_kind: None,
             panel_hovered: false,
         }
     }
@@ -439,6 +467,14 @@ pub fn render_unified_timeline_dock(
                     }
 
                     if ui
+                        .small_button(RichText::new("+ 2D Anim").strong().color(Color32::from_rgb(48, 228, 210)))
+                        .on_hover_text("Create a new transparent 2D Frame-by-Frame Animation Group on a 2D Anim track (movable in 2D & 3D!)")
+                        .clicked()
+                    {
+                        signals.push(VideoStudioSignal::CreateFbfGroupAtPlayhead);
+                    }
+
+                    if ui
                         .small_button(RichText::new("+ Audio").color(TPX_MINT))
                         .on_hover_text("Import WAV/MP3/OGG/FLAC/M4A onto an Audio Track")
                         .clicked()
@@ -510,6 +546,10 @@ pub fn render_unified_timeline_dock(
                             project.add_track(VideoTrackKind::Drawing2D, None);
                             ui.close_menu();
                         }
+                        if ui.button("+ 2D Frame-by-Frame Anim Track").clicked() {
+                            project.add_track(VideoTrackKind::FrameByFrame2D, None);
+                            ui.close_menu();
+                        }
                         if ui.button("+ 3D Object Track").clicked() {
                             project.add_track(VideoTrackKind::Object3D, None);
                             ui.close_menu();
@@ -550,7 +590,7 @@ pub fn render_unified_timeline_dock(
                             Err(e) => signals.push(VideoStudioSignal::Toast(e)),
                         }
                     }
-                    if ui.small_button("Del").on_hover_text("Delete selected keyframe or clip (Del / Entf)").clicked() {
+                    if ui.small_button("Del").on_hover_text("Delete selected keyframe, FBF frame(s), or clip (Del / Entf)").clicked() {
                         if let Some((oid, ki)) = state.selected_3d_kf.take() {
                             if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
                                 if ki < o.keyframes.len() {
@@ -570,9 +610,93 @@ pub fn render_unified_timeline_dock(
                                     project.revision = project.revision.wrapping_add(1);
                                 }
                             }
+                        } else if let Some(fbf_cid) = state.selected_fbf_clip_id {
+                            if project.selected_clip_id == Some(fbf_cid) && !state.selected_fbf_cells.is_empty() {
+                                let indices = state.selected_fbf_cells.clone();
+                                signals.push(VideoStudioSignal::FbfDeleteCells { clip_id: fbf_cid, indices });
+                            } else if let Some(cid) = project.selected_clip_id {
+                                if project.delete_selected_clip(false) {
+                                    signals.push(VideoStudioSignal::RemoveClipLayer(cid));
+                                }
+                            }
                         } else if let Some(cid) = project.selected_clip_id {
-                            if project.delete_selected_clip(false) {
+                            if let Some((did, fi)) = project
+                                .clips
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .and_then(|c| c.is_anim_frame())
+                            {
+                                signals.push(VideoStudioSignal::DeleteLegacyAnimFrame { doc_id: did, frame_idx: fi });
+                            } else if project.delete_selected_clip(false) {
                                 signals.push(VideoStudioSignal::RemoveClipLayer(cid));
+                            }
+                        }
+                    }
+
+                    // Inline FBF Animation Group Quick Strip whenever an FBF Group is selected!
+                    if let Some(sel_cid) = project.selected_clip_id {
+                        let fbf_meta = project.clips.iter().find(|c| c.id == sel_cid).and_then(|c| {
+                            c.fbf_group().map(|g| {
+                                let cur_ci = g
+                                    .cell_index_at((project.playhead_secs - c.start_secs).max(0.0))
+                                    .unwrap_or(0);
+                                (g.fps, g.cells.len(), g.onion_skin, g.loop_anim, cur_ci)
+                            })
+                        });
+                        if let Some((mut fbf_fps, n_cells, mut onion, mut loop_a, cur_ci)) = fbf_meta {
+                            ui.separator();
+                            let fbf_col = Color32::from_rgb(48, 228, 210);
+                            ui.label(RichText::new(format!("FBF {n_cells}f")).strong().size(10.0).color(fbf_col));
+                            if ui
+                                .add(egui::DragValue::new(&mut fbf_fps).range(1.0..=60.0).speed(0.25).suffix(" fps"))
+                                .on_hover_text("Frame-by-Frame group FPS")
+                                .changed()
+                            {
+                                project.fbf_set_fps(sel_cid, fbf_fps);
+                            }
+                            if ui.small_button(RichText::new("+Cel").color(fbf_col)).on_hover_text("Add transparent blank cel (Alt+N)").clicked() {
+                                let after = if state.selected_fbf_clip_id == Some(sel_cid) {
+                                    state.selected_fbf_cells.iter().copied().max().unwrap_or(cur_ci)
+                                } else {
+                                    cur_ci
+                                };
+                                signals.push(VideoStudioSignal::FbfAddCell { clip_id: sel_cid, after_idx: after });
+                            }
+                            if ui.small_button("Dup").on_hover_text("Duplicate current cel (Alt+D)").clicked() {
+                                let target_i = if state.selected_fbf_clip_id == Some(sel_cid) {
+                                    state.selected_fbf_cells.first().copied().unwrap_or(cur_ci)
+                                } else {
+                                    cur_ci
+                                };
+                                signals.push(VideoStudioSignal::FbfDuplicateCell { clip_id: sel_cid, cell_idx: target_i });
+                            }
+                            if ui.small_button("Pull Out").on_hover_text("Extract selected cel(s) to independent Image clips on 2D / Image track").clicked() {
+                                let indices = if state.selected_fbf_clip_id == Some(sel_cid) && !state.selected_fbf_cells.is_empty() {
+                                    state.selected_fbf_cells.clone()
+                                } else {
+                                    vec![cur_ci]
+                                };
+                                signals.push(VideoStudioSignal::FbfExtractCellsToImages {
+                                    clip_id: sel_cid,
+                                    indices,
+                                    remove_from_group: true,
+                                });
+                            }
+                            if ui.checkbox(&mut onion, "Onion").changed() {
+                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == sel_cid) {
+                                    if let Some(g) = c.fbf_group_mut() {
+                                        g.onion_skin = onion;
+                                        project.revision = project.revision.wrapping_add(1);
+                                    }
+                                }
+                            }
+                            if ui.checkbox(&mut loop_a, "Loop").changed() {
+                                if let Some(c) = project.clips.iter_mut().find(|c| c.id == sel_cid) {
+                                    if let Some(g) = c.fbf_group_mut() {
+                                        g.loop_anim = loop_a;
+                                        project.revision = project.revision.wrapping_add(1);
+                                    }
+                                }
                             }
                         }
                     }
@@ -626,7 +750,11 @@ pub fn render_unified_timeline_dock(
                     ui.separator();
                 }
 
-                ui.checkbox(&mut project.snap_enabled, "Snap");
+                ui.checkbox(&mut project.snap_enabled, "Snap")
+                    .on_hover_text("Magnetic snapping (hold Alt while dragging/trimming to bypass!)");
+                if ctx.input(|i| i.modifiers.alt) && project.snap_enabled {
+                    ui.label(RichText::new("No-Snap (Alt)").strong().size(9.5).color(Color32::from_rgb(255, 200, 70)));
+                }
                 ui.spacing_mut().slider_width = 64.0;
                 ui.add(egui::Slider::new(&mut project.zoom_px_per_sec, 15.0..=360.0).show_value(false));
                 if ui.small_button("Fit").on_hover_text("Zoom & scroll to fit entire timeline").clicked() {
@@ -1037,6 +1165,7 @@ pub fn render_unified_timeline_dock(
                                     let badge = match tr.kind {
                                         VideoTrackKind::Video => ("V", Color32::from_rgb(95, 175, 255)),
                                         VideoTrackKind::Drawing2D => ("2D", TPX_EMERALD),
+                                        VideoTrackKind::FrameByFrame2D => ("FBF", Color32::from_rgb(48, 228, 210)),
                                         VideoTrackKind::Object3D => ("3D", Color32::from_rgb(205, 130, 255)),
                                         VideoTrackKind::Text => ("T", Color32::from_rgb(255, 190, 65)),
                                         VideoTrackKind::Audio => ("A", TPX_MINT),
@@ -1069,6 +1198,7 @@ pub fn render_unified_timeline_dock(
                             let lane_bg = match tr_kind {
                                 VideoTrackKind::Object3D => Color32::from_rgb(16, 14, 23),
                                 VideoTrackKind::Drawing2D => Color32::from_rgb(12, 18, 16),
+                                VideoTrackKind::FrameByFrame2D => Color32::from_rgb(11, 21, 23),
                                 VideoTrackKind::Audio => Color32::from_rgb(12, 18, 20),
                                 _ => Color32::from_rgb(13, 16, 19),
                             };
@@ -1087,6 +1217,67 @@ pub fn render_unified_timeline_dock(
                                 let col = Color32::from_rgb(clip.color_rgb[0], clip.color_rgb[1], clip.color_rgb[2]);
                                 let bg = Color32::from_rgba_unmultiplied(clip.color_rgb[0] / 3, clip.color_rgb[1] / 3, clip.color_rgb[2] / 3, 225);
                                 lp.rect_filled(crect, CornerRadius::same(4), bg);
+
+                                // Clustered 2D Frame-by-Frame Animation Group Block (shows individual cels inside!)
+                                if let VideoClipSource::FrameByFrameGroup(fbf) = &clip.source {
+                                    let hdr_h = 13.0f32.min(crect.height() * 0.42);
+                                    let hdr_r = Rect::from_min_max(crect.min, pos2(crect.max.x, crect.min.y + hdr_h));
+                                    lp.rect_filled(hdr_r, CornerRadius::same(3), Color32::from_rgba_unmultiplied(24, 90, 88, 235));
+                                    let cells_top = crect.min.y + hdr_h + 1.0;
+                                    let cells_bot = (crect.max.y - 2.0).max(cells_top + 4.0);
+                                    let fd = fbf.frame_dur_secs();
+                                    let active_ci = if project.playhead_secs >= clip.start_secs - 1e-4 && project.playhead_secs <= clip.end_secs() + 1e-4 {
+                                        fbf.cell_index_at((project.playhead_secs - clip.start_secs).max(0.0))
+                                    } else {
+                                        None
+                                    };
+                                    let mut acc = 0.0f64;
+                                    for (ci, cell) in fbf.cells.iter().enumerate() {
+                                        let cdur = cell.hold_frames.max(1) as f64 * fd;
+                                        let bx0 = lane_rect.min.x + ((clip.start_secs + acc - scroll) * pps) as f32;
+                                        let bx1 = lane_rect.min.x + ((clip.start_secs + acc + cdur - scroll) * pps) as f32;
+                                        acc += cdur;
+                                        if bx1 < crect.min.x || bx0 > crect.max.x {
+                                            continue;
+                                        }
+                                        let cell_r = Rect::from_min_max(
+                                            pos2(bx0 + 1.0, cells_top),
+                                            pos2((bx1 - 1.0).max(bx0 + 4.0), cells_bot),
+                                        );
+                                        let is_multi_sel = state.selected_fbf_clip_id == Some(clip.id)
+                                            && state.selected_fbf_cells.contains(&ci);
+                                        let is_play_cell = active_ci == Some(ci);
+                                        let cell_bg = if is_multi_sel {
+                                            Color32::from_rgba_unmultiplied(48, 228, 210, 125)
+                                        } else if is_play_cell {
+                                            Color32::from_rgba_unmultiplied(30, 238, 118, 85)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(16, 40, 44, 215)
+                                        };
+                                        lp.rect_filled(cell_r, CornerRadius::same(2), cell_bg);
+                                        let border_col = if is_multi_sel {
+                                            Color32::WHITE
+                                        } else if is_play_cell {
+                                            TPX_EMERALD
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(48, 228, 210, 120)
+                                        };
+                                        lp.rect_stroke(cell_r, CornerRadius::same(2), Stroke::new(if is_multi_sel { 1.4 } else { 0.8 }, border_col), egui::StrokeKind::Inside);
+                                        if cell_r.width() >= 13.0 {
+                                            lp.text(
+                                                cell_r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                format!("{}", ci + 1),
+                                                egui::FontId::proportional(9.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                    }
+                                    if state.absorb_target_fbf == Some(clip.id) {
+                                        lp.rect_stroke(crect, CornerRadius::same(4), Stroke::new(2.5, Color32::from_rgb(255, 225, 80)), egui::StrokeKind::Inside);
+                                        lp.text(crect.center(), egui::Align2::CENTER_CENTER, "+ Drop to Add Cel", egui::FontId::proportional(10.5), Color32::from_rgb(255, 230, 100));
+                                    }
+                                }
 
                                 // Live GPU Thumbnail inside `AnimFrame` clips on `2D / Image` track!
                                 if let Some((did, fi)) = clip.is_anim_frame() {
@@ -1167,7 +1358,17 @@ pub fn render_unified_timeline_dock(
                                     crect.min.x + 8.0
                                 };
                                 if text_x < crect.max.x - 6.0 {
-                                    lp.text(pos2(text_x, crect.min.y + 11.0), egui::Align2::LEFT_CENTER, &clip.name, egui::FontId::proportional(10.2), Color32::WHITE);
+                                    let label_txt = if let Some(fbf) = clip.fbf_group() {
+                                        format!("{} ({:.0}fps · {}f)", clip.name, fbf.fps, fbf.cells.len())
+                                    } else {
+                                        clip.name.clone()
+                                    };
+                                    let label_y = if clip.is_fbf_group() {
+                                        crect.min.y + 6.8
+                                    } else {
+                                        crect.min.y + 11.0
+                                    };
+                                    lp.text(pos2(text_x, label_y), egui::Align2::LEFT_CENTER, label_txt, egui::FontId::proportional(if clip.is_fbf_group() { 9.2 } else { 10.2 }), Color32::WHITE);
                                 }
                                 lp.rect_stroke(
                                     crect,
@@ -1188,6 +1389,12 @@ pub fn render_unified_timeline_dock(
                                 .find(|(_, r)| y >= r.min.y && y <= r.max.y)
                                 .map(|(ti, _)| *ti)
                         };
+                        let alt_no_snap = ctx.input(|i| i.modifiers.alt);
+                        let ctrl_mod = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                        let shift_mod = ctx.input(|i| i.modifiers.shift);
+                        state.hovered_track_kind = ctx.input(|i| i.pointer.latest_pos())
+                            .and_then(|p| track_at_y(p.y))
+                            .and_then(|ti| project.tracks.get(ti).map(|t| t.kind));
 
                         // Double-click Audio clip -> open in Audacity Pop-Out; otherwise open Inspector!
                         if lanes_resp.double_clicked() {
@@ -1227,7 +1434,9 @@ pub fn render_unified_timeline_dock(
                                         let cd = c.duration_secs;
                                         let csi = c.source_in_secs;
                                         let obj3d_id = c.is_3d_object_ref();
-                                        let is_2d = c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
+                                        let is_2d = c.is_drawing_overlay()
+                                            || c.is_fbf_group()
+                                            || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
                                         let anim_fi = c.is_anim_frame().map(|(_, fi)| fi);
                                         // Adaptive edge trim tolerance: middle 50% of even 1-frame cels stays draggable!
                                         let clip_edge_tol = (8.0 / pps).min(cd * 0.25);
@@ -1311,6 +1520,10 @@ pub fn render_unified_timeline_dock(
                                 let t_now = ((pos.x - x0_lane) as f64 / pps + scroll).max(0.0);
                                 state.snap_guide_secs = None;
                                 state.drop_preview = None;
+                                state.absorb_target_fbf = None;
+                                let snap_or_raw = |proj: &VideoProject, raw_t: f64, ignore_id: u64| -> f64 {
+                                    if alt_no_snap { raw_t } else { proj.snap_time(raw_t, ignore_id) }
+                                };
 
                                 if let Some((oid, ki)) = state.dragging_3d_kf {
                                     // Clip-local 3D keyframe drag (strictly stays attached to the 3D clip!)
@@ -1318,8 +1531,8 @@ pub fn render_unified_timeline_dock(
                                         project.clip_start_for_3d_object(oid),
                                         project.clip_duration_for_3d_object(oid),
                                     );
-                                    let snapped_abs = project.snap_time(t_now, 0);
-                                    if (snapped_abs - t_now).abs() > 1e-4 {
+                                    let snapped_abs = snap_or_raw(project, t_now, 0);
+                                    if !alt_no_snap && (snapped_abs - t_now).abs() > 1e-4 {
                                         state.snap_guide_secs = Some(snapped_abs);
                                     }
                                     if let Some(o) = scene_3d.objects.iter_mut().find(|o| o.id == oid) {
@@ -1329,8 +1542,8 @@ pub fn render_unified_timeline_dock(
                                         }
                                     }
                                 } else if let Some((cid, ki)) = state.dragging_keyframe {
-                                    let snapped_abs = project.snap_time(t_now, cid);
-                                    if (snapped_abs - t_now).abs() > 1e-4 {
+                                    let snapped_abs = snap_or_raw(project, t_now, cid);
+                                    if !alt_no_snap && (snapped_abs - t_now).abs() > 1e-4 {
                                         state.snap_guide_secs = Some(snapped_abs);
                                     }
                                     if let Some(c) = project.clips.iter_mut().find(|c| c.id == cid) {
@@ -1345,16 +1558,30 @@ pub fn render_unified_timeline_dock(
                                             !c.is_audio_only() && c.is_3d_object_ref().is_none(),
                                             c.duration_secs,
                                             c.preferred_track_kind(),
+                                            matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::DrawingOverlay(_)),
                                         )
                                     });
-                                    if let Some((is_visual, dur, pref_kind)) = clip_meta {
+                                    if let Some((is_visual, dur, pref_kind, is_absorbable_img)) = clip_meta {
                                         if show_3d && is_visual && pos.y < ruler_rect.min.y - 12.0 {
                                             state.dragging_clip_outside_to_3d = Some(cid);
                                         } else {
                                             state.dragging_clip_outside_to_3d = None;
+                                            // Check if dragging an Image/Drawing clip directly over an FBF Group -> offer Absorb drop!
+                                            if is_absorbable_img {
+                                                if let Some(hti) = track_at_y(pos.y) {
+                                                    if let Some(fbf_c) = project.clips.iter().find(|c| {
+                                                        c.track_idx == hti
+                                                            && c.is_fbf_group()
+                                                            && t_now >= c.start_secs
+                                                            && t_now <= c.end_secs()
+                                                    }) {
+                                                        state.absorb_target_fbf = Some(fbf_c.id);
+                                                    }
+                                                }
+                                            }
                                             let raw_start = (t_now - grab_off).max(0.0);
-                                            let snapped = project.snap_time(raw_start, cid);
-                                            if (snapped - raw_start).abs() > 1e-4 {
+                                            let snapped = snap_or_raw(project, raw_start, cid);
+                                            if !alt_no_snap && (snapped - raw_start).abs() > 1e-4 {
                                                 state.snap_guide_secs = Some(snapped);
                                             }
                                             // Compute exact CapCut vertical drop target (same track / other track / gap between tracks / empty space)!
@@ -1411,8 +1638,8 @@ pub fn render_unified_timeline_dock(
                                     }
                                 } else if let Some((cid, orig_s, orig_d, orig_in)) = state.trimming_left {
                                     let cur_ti = project.clips.iter().find(|c| c.id == cid).map(|c| c.track_idx).unwrap_or(0);
-                                    let snapped = project.snap_time(t_now, cid);
-                                    if (snapped - t_now).abs() > 1e-4 {
+                                    let snapped = snap_or_raw(project, t_now, cid);
+                                    if !alt_no_snap && (snapped - t_now).abs() > 1e-4 {
                                         state.snap_guide_secs = Some(snapped);
                                     }
                                     let new_s = snapped.clamp(0.0, orig_s + orig_d - 0.03);
@@ -1450,8 +1677,8 @@ pub fn render_unified_timeline_dock(
                                     }
                                 } else if let Some((cid, _)) = state.trimming_right {
                                     let (cur_ti, cs) = project.clips.iter().find(|c| c.id == cid).map(|c| (c.track_idx, c.start_secs)).unwrap_or((0, 0.0));
-                                    let snapped = project.snap_time(t_now, cid);
-                                    if (snapped - t_now).abs() > 1e-4 {
+                                    let snapped = snap_or_raw(project, t_now, cid);
+                                    if !alt_no_snap && (snapped - t_now).abs() > 1e-4 {
                                         state.snap_guide_secs = Some(snapped);
                                     }
                                     let new_d = (snapped - cs).max(0.03);
@@ -1472,7 +1699,12 @@ pub fn render_unified_timeline_dock(
                                     drop_screen_pos: drop_pos,
                                 });
                             } else if let Some((cid, _, _)) = state.dragging_clip {
-                                if let Some((insert_at, tgt_track, snapped, _, _)) = state.drop_preview.take() {
+                                if let Some(fbf_cid) = state.absorb_target_fbf.take() {
+                                    signals.push(VideoStudioSignal::FbfAbsorbImageClip {
+                                        fbf_clip_id: fbf_cid,
+                                        img_clip_id: cid,
+                                    });
+                                } else if let Some((insert_at, tgt_track, snapped, _, _)) = state.drop_preview.take() {
                                     project.move_clip_to_track_or_insert(cid, insert_at, tgt_track, snapped);
                                 }
                             }
@@ -1519,6 +1751,7 @@ pub fn render_unified_timeline_dock(
                             }
                             state.dragging_clip = None;
                             state.drop_preview = None;
+                            state.absorb_target_fbf = None;
                             state.snap_guide_secs = None;
                             state.trimming_left = None;
                             state.trimming_right = None;
@@ -1535,9 +1768,36 @@ pub fn render_unified_timeline_dock(
                                         let cid = c.id;
                                         let cs = c.start_secs;
                                         let obj3d_id = c.is_3d_object_ref();
-                                        let is_2d = c.is_drawing_overlay() || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
+                                        let fbf_cell_hit = c.fbf_group().and_then(|g| g.cell_index_at((t_click - cs).max(0.0)));
+                                        let is_2d = c.is_drawing_overlay()
+                                            || c.is_fbf_group()
+                                            || matches!(c.source, VideoClipSource::Image(_) | VideoClipSource::AnimFrame { .. });
                                         let anim_fi = c.is_anim_frame().map(|(_, fi)| fi);
                                         project.selected_clip_id = Some(cid);
+
+                                        if let Some(ci) = fbf_cell_hit {
+                                            if ctrl_mod && state.selected_fbf_clip_id == Some(cid) {
+                                                if let Some(pos_i) = state.selected_fbf_cells.iter().position(|&x| x == ci) {
+                                                    state.selected_fbf_cells.remove(pos_i);
+                                                } else {
+                                                    state.selected_fbf_cells.push(ci);
+                                                }
+                                                state.fbf_select_anchor = Some(ci);
+                                            } else if shift_mod && state.selected_fbf_clip_id == Some(cid) {
+                                                let anchor = state.fbf_select_anchor.unwrap_or(ci);
+                                                let (lo, hi) = if anchor <= ci { (anchor, ci) } else { (ci, anchor) };
+                                                state.selected_fbf_cells = (lo..=hi).collect();
+                                            } else {
+                                                state.selected_fbf_clip_id = Some(cid);
+                                                state.selected_fbf_cells = vec![ci];
+                                                state.fbf_select_anchor = Some(ci);
+                                            }
+                                            signals.push(VideoStudioSignal::FbfSelectCell { clip_id: cid, cell_idx: ci });
+                                        } else {
+                                            state.selected_fbf_clip_id = None;
+                                            state.selected_fbf_cells.clear();
+                                            state.fbf_select_anchor = None;
+                                        }
 
                                         if let Some(fi) = anim_fi {
                                             signals.push(VideoStudioSignal::SwitchToAnimFrame(fi));
@@ -1619,6 +1879,7 @@ pub fn render_unified_timeline_dock(
                                 let kind_lbl = match kind {
                                     VideoTrackKind::Video => "Video",
                                     VideoTrackKind::Drawing2D => "2D / Image",
+                                    VideoTrackKind::FrameByFrame2D => "2D Anim (FBF)",
                                     VideoTrackKind::Object3D => "3D",
                                     VideoTrackKind::Text => "Text",
                                     VideoTrackKind::Audio => "Audio",

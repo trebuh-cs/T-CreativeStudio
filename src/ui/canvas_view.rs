@@ -1369,9 +1369,12 @@ fn handle_tool_input(
         return;
     }
 
-    // Global temporary Eyedropper (`Alt + Click` / drag) on paint/draw tools!
+    // Global temporary Eyedropper (`Alt + Click` / drag) on paint/draw tools — ONLY when not actively dragging a handle/stroke
+    // (so holding `Alt` mid-drag cleanly disables magnetic snapping instead of triggering the eyedropper!).
     if alt
         && !ctrl
+        && app.active_handle.is_none()
+        && !app.stroke_active
         && matches!(
             app.active_tool,
             ToolId::Paintbrush
@@ -2686,7 +2689,10 @@ fn handle_move_selected_pixels(
                     DragHandle::Move => {
                         fp.center[0] += c[0] - start[0];
                         fp.center[1] += c[1] - start[1];
-                        if let Some((true, _, _)) = doc_snap {
+                        let alt_no_snap = ctx.input(|i| i.modifiers.alt);
+                        if alt_no_snap {
+                            app.active_snap_lines = (None, None);
+                        } else if let Some((true, _, _)) = doc_snap {
                             if let Some(doc) = app.documents.get(app.active_doc_idx) {
                                 let (snapped, sx, sy) = doc.snap_point(fp.center, snap_thresh);
                                 fp.center = snapped;
@@ -3002,7 +3008,10 @@ fn handle_shapes_tool(
                             sh.rect[2] += dx;
                             sh.rect[3] += dy;
                             let center = sh.center();
-                            if let Some(doc) = app.documents.get(app.active_doc_idx) {
+                            let alt_no_snap = ctx.input(|i| i.modifiers.alt);
+                            if alt_no_snap {
+                                app.active_snap_lines = (None, None);
+                            } else if let Some(doc) = app.documents.get(app.active_doc_idx) {
                                 let (sn, sx, sy) = doc.snap_point(center, snap_thresh);
                                 let sdx = sn[0] - center[0];
                                 let sdy = sn[1] - center[1];

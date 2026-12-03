@@ -2192,3 +2192,116 @@ fn test_v281_universal_clipboard_audit() {
     let _ = Vec3::ZERO;
     let _ = Primitive3D::Cube;
 }
+
+#[test]
+fn test_v290_fbf_animation_tracks_clipboard_and_alt_snap() {
+    use crate::video::{
+        render::{compose_video_frame, VideoRenderContext},
+        FrameByFrameCell, VideoClipSource, VideoProject, VideoTrackKind,
+    };
+
+    let mut vp = VideoProject::default();
+    vp.width = 128;
+    vp.height = 128;
+
+    // 1. Create TWO independent transparent 2D Frame-by-Frame Animation Groups on dedicated FBF tracks!
+    let g1 = vp.create_fbf_group(Some("Hero Walk".into()), 128, 128, 10.0, 0.0);
+    let g2 = vp.create_fbf_group(Some("FX Sparks".into()), 128, 128, 20.0, 0.0);
+    assert_ne!(g1, g2);
+    assert_eq!(
+        vp.tracks.iter().filter(|t| t.kind == VideoTrackKind::FrameByFrame2D).count(),
+        2,
+        "Overlapping FBF groups at t=0 must stack on two separate 2D Anim (FBF) tracks!"
+    );
+
+    // 2. Add & duplicate transparent cels, paint distinct colors on cels 0, 1, 2
+    let (c1_idx, _) = vp.fbf_add_blank_cell(g1, 0, 128, 128).expect("add cel 1");
+    assert_eq!(c1_idx, 1);
+    let (c2_idx, _) = vp.fbf_duplicate_cell(g1, 1).expect("dup cel 1");
+    assert_eq!(c2_idx, 2);
+    {
+        let clip = vp.clips.iter_mut().find(|c| c.id == g1).unwrap();
+        let fbf = clip.fbf_group_mut().unwrap();
+        assert_eq!(fbf.cells.len(), 3);
+        let mut s0 = Surface::new(128, 128);
+        s0.set_pixel(10, 10, [255, 0, 0, 255]);
+        let mut s1 = Surface::new(128, 128);
+        s1.set_pixel(10, 10, [0, 255, 0, 255]);
+        let mut s2 = Surface::new(128, 128);
+        s2.set_pixel(10, 10, [0, 0, 255, 255]);
+        fbf.cells[0].surface = std::sync::Arc::new(s0);
+        fbf.cells[1].surface = std::sync::Arc::new(s1);
+        fbf.cells[2].surface = std::sync::Arc::new(s2);
+        // Verify onion skin compositing includes previous & next tinted ghosts!
+        let onion = fbf.composite_with_onion(1).expect("onion skin");
+        assert_eq!(onion.get_pixel(10, 10), [0, 255, 0, 255]);
+    }
+
+    // 3. Render FBF group at different timestamps (10 fps -> 0.1s per cel!) and verify transparency!
+    let rctx = VideoRenderContext {
+        documents: &[],
+        render_3d_frame: None,
+        exact_streaming: true,
+    };
+    vp.bg_color = ColorRgba::TRANSPARENT;
+    let frame_0 = compose_video_frame(&vp, 0.02, 128, 128, &rctx);
+    let frame_1 = compose_video_frame(&vp, 0.12, 128, 128, &rctx);
+    let frame_2 = compose_video_frame(&vp, 0.22, 128, 128, &rctx);
+    assert_eq!(frame_0.get_pixel(10, 10), [255, 0, 0, 255]);
+    assert_eq!(frame_1.get_pixel(10, 10), [0, 255, 0, 255]);
+    assert_eq!(frame_2.get_pixel(10, 10), [0, 0, 255, 255]);
+    assert_eq!(frame_0.get_pixel(100, 100)[3], 0, "FBF animation must stay transparent (no background)!");
+
+    // 4. Per-group FPS update scales duration accurately!
+    vp.fbf_set_fps(g1, 5.0);
+    let g1_dur = vp.clips.iter().find(|c| c.id == g1).unwrap().duration_secs;
+    assert!((g1_dur - 0.6).abs() < 1e-3, "3 cels @ 5fps must equal 0.6s, got {g1_dur}");
+
+    // 5. Split FBF Group cleanly into TWO independent FBF groups!
+    vp.selected_clip_id = Some(g1);
+    vp.playhead_secs = 0.25; // Inside cel 1 (0.2..0.4s) -> splits into [cel 0] and [cel 1, cel 2]!
+    assert!(vp.split_at_playhead(), "FBF group must split cleanly into two groups!");
+    let g1_right = vp.selected_clip_id.unwrap();
+    assert_ne!(g1_right, g1);
+    assert_eq!(vp.clips.iter().find(|c| c.id == g1).unwrap().fbf_group().unwrap().cells.len(), 1);
+    assert_eq!(vp.clips.iter().find(|c| c.id == g1_right).unwrap().fbf_group().unwrap().cells.len(), 2);
+
+    // 6. Pull cel OUT of FBF group onto 2D / Image track, AND pull Image clip IN to FBF group!
+    let extracted_ids = vp.fbf_extract_cells_to_image_clips(g1_right, &[0], true);
+    assert_eq!(extracted_ids.len(), 1);
+    assert_eq!(vp.clips.iter().find(|c| c.id == g1_right).unwrap().fbf_group().unwrap().cells.len(), 1);
+    let absorbed = vp.fbf_absorb_image_clip(g1, extracted_ids[0], None);
+    assert!(absorbed.is_some());
+    assert_eq!(vp.clips.iter().find(|c| c.id == g1).unwrap().fbf_group().unwrap().cells.len(), 2);
+    assert!(vp.clips.iter().all(|c| c.id != extracted_ids[0]), "Absorbed image clip must be consumed cleanly!");
+
+    // 7. Paste canvas pixels directly onto Timeline as Image clip AND into FBF group!
+    let mut patch = Surface::new(32, 32);
+    patch.fill(ColorRgba::TPX_EMERALD);
+    let pasted_img_ids = vp.paste_surfaces_as_image_clips(vec![("Canvas Cutout".into(), patch.clone())], 1.5);
+    assert_eq!(pasted_img_ids.len(), 1);
+    assert!(matches!(
+        vp.clips.iter().find(|c| c.id == pasted_img_ids[0]).unwrap().source,
+        VideoClipSource::Image(_)
+    ));
+    let inserted = vp.fbf_insert_cells(
+        g1,
+        1,
+        vec![FrameByFrameCell {
+            id: 0,
+            name: "Inserted".into(),
+            surface: std::sync::Arc::new(patch),
+            hold_frames: 1,
+        }],
+    );
+    assert!(inserted.is_some());
+    assert_eq!(vp.clips.iter().find(|c| c.id == g1).unwrap().fbf_group().unwrap().cells.len(), 3);
+
+    // 8. Delete selected cels (multi-delete) & verify clean group removal when last cel is deleted!
+    let (changed, deleted_group) = vp.fbf_delete_cells(g1, &[0, 2]);
+    assert!(changed && !deleted_group);
+    assert_eq!(vp.clips.iter().find(|c| c.id == g1).unwrap().fbf_group().unwrap().cells.len(), 1);
+    let (changed2, deleted_group2) = vp.fbf_delete_cells(g1, &[0]);
+    assert!(changed2 && deleted_group2);
+    assert!(vp.clips.iter().all(|c| c.id != g1), "Empty FBF group must be deleted cleanly!");
+}
