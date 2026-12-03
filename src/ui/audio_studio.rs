@@ -498,15 +498,16 @@ pub fn render_audio_studio(
         }
         ui.separator();
         let has_sel = project.selection_secs.is_some();
-        if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+        let can_copy = has_sel || project.selected_clip_id.is_some();
+        if ui.add_enabled(can_copy, egui::Button::new("Cut")).on_hover_text("Cut selection or clip (Ctrl+X)").clicked() {
             project.cut_selection();
         }
-        if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+        if ui.add_enabled(can_copy, egui::Button::new("Copy")).on_hover_text("Copy selection or clip (Ctrl+C)").clicked() {
             if project.copy_selection() {
-                signals.push(AudioStudioSignal::Toast("Copied audio selection".into()));
+                signals.push(AudioStudioSignal::Toast("Copied audio to clipboard".into()));
             }
         }
-        if ui.add_enabled(project.clipboard.is_some(), egui::Button::new("Paste")).clicked() {
+        if ui.add_enabled(project.clipboard.is_some(), egui::Button::new("Paste")).on_hover_text("Paste at playhead (Ctrl+V)").clicked() {
             project.paste_at_playhead();
         }
         if ui.add_enabled(has_sel, egui::Button::new("Trim")).on_hover_text("Keep only selected range").clicked() {

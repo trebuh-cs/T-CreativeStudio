@@ -3761,6 +3761,19 @@ fn handle_text_tool(
                         t.cursor_byte += s.len();
                         changed = true;
                     }
+                    egui::Event::Copy => {
+                        if !t.text.is_empty() {
+                            let _ = crate::io::copy_text_to_clipboard(&t.text);
+                        }
+                    }
+                    egui::Event::Cut => {
+                        if !t.text.is_empty() {
+                            let _ = crate::io::copy_text_to_clipboard(&t.text);
+                            t.text.clear();
+                            t.cursor_byte = 0;
+                            changed = true;
+                        }
+                    }
                     egui::Event::Paste(s) => {
                         let clean = s.replace("\r\n", "\n").replace('\r', "\n");
                         t.text.insert_str(t.cursor_byte, &clean);

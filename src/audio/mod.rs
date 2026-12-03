@@ -455,19 +455,28 @@ impl AudioProject {
     }
 
     pub fn copy_selection(&mut self) -> bool {
-        let Some((a, b)) = self.selection_secs else {
-            return false;
-        };
-        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        if hi - lo < 0.005 {
-            return false;
+        if let Some((a, b)) = self.selection_secs {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            if hi - lo >= 0.005 {
+                let buf = self.render_track_range(self.selected_track, lo, hi);
+                if !buf.is_empty() {
+                    self.clipboard = Some(buf);
+                    return true;
+                }
+            }
         }
-        let buf = self.render_track_range(self.selected_track, lo, hi);
-        if buf.is_empty() {
-            return false;
+        // Fallback: if no time range is highlighted, copy the selected audio clip directly!
+        if let Some(cid) = self.selected_clip_id {
+            for tr in &self.tracks {
+                if let Some(c) = tr.clips.iter().find(|c| c.id == cid) {
+                    if !c.samples.is_empty() {
+                        self.clipboard = Some((*c.samples).clone());
+                        return true;
+                    }
+                }
+            }
         }
-        self.clipboard = Some(buf);
-        true
+        false
     }
 
     pub fn delete_selection(&mut self, ripple: bool) -> bool {
@@ -534,11 +543,23 @@ impl AudioProject {
     }
 
     pub fn cut_selection(&mut self) -> bool {
-        if self.copy_selection() {
-            self.delete_selection(true)
-        } else {
-            false
+        if let Some((a, b)) = self.selection_secs {
+            if (b - a).abs() >= 0.005 && self.copy_selection() {
+                return self.delete_selection(true);
+            }
         }
+        // Fallback: cut the selected audio clip if no range is highlighted!
+        if let Some(cid) = self.selected_clip_id {
+            if self.copy_selection() {
+                self.push_undo();
+                for tr in &mut self.tracks {
+                    tr.clips.retain(|c| c.id != cid);
+                }
+                self.selected_clip_id = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn trim_to_selection(&mut self) -> bool {

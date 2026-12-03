@@ -322,6 +322,50 @@ pub fn paste_surface_from_clipboard() -> Result<Surface, String> {
     ))
 }
 
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| format!("Failed to copy text to clipboard: {e}"))
+}
+
+pub fn paste_text_from_clipboard() -> Result<String, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
+    clipboard
+        .get_text()
+        .map_err(|e| format!("No text on clipboard: {e}"))
+}
+
+/// Monotonic Windows OS clipboard sequence number (increments whenever ANY app modifies the clipboard!).
+/// Lets T-CreativeStudio tell instantly whether the user copied a fresh external image vs an internal item.
+#[cfg(windows)]
+pub fn os_clipboard_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn os_clipboard_seq() -> u32 {
+    0
+}
+
+/// Direct Windows key state poll for VK_V (0x56).
+/// Workaround for `egui-winit 0.31` silently dropping `Ctrl+V` with ZERO events whenever the OS clipboard
+/// holds an image (or non-text data) instead of text!
+#[cfg(windows)]
+pub fn win_v_key_down() -> bool {
+    unsafe {
+        let st = windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x56);
+        (st as u16 & 0x8000) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn win_v_key_down() -> bool {
+    false
+}
+
 pub fn pick_open_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Open Image / Project — T-CreativeStudio")

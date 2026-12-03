@@ -1057,6 +1057,53 @@ impl VideoProject {
         false
     }
 
+    /// Paste a cloned clip onto the Unified Timeline at the current `playhead_secs` without overlapping!
+    /// If the original track is blocked at the playhead, automatically spawns a matching track above it.
+    pub fn paste_clip_at_playhead(&mut self, template: &VideoClip, override_3d_obj_id: Option<u64>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut clip = template.clone();
+        clip.id = id;
+        if let Some(oid) = override_3d_obj_id {
+            clip.source = VideoClipSource::Object3DRef { obj_id: oid };
+        }
+        if !clip.name.ends_with(" Copy") {
+            clip.name = format!("{} Copy", clip.name);
+        }
+        let pref_kind = clip.preferred_track_kind();
+        let desired = self.playhead_secs.max(0.0);
+        let dur = clip.duration_secs.max(0.02);
+
+        let target_track = if clip.track_idx < self.tracks.len()
+            && self.tracks[clip.track_idx].kind == pref_kind
+        {
+            clip.track_idx
+        } else if let Some(idx) = self.tracks.iter().position(|t| t.kind == pref_kind) {
+            idx
+        } else {
+            self.add_track(pref_kind, None)
+        };
+
+        let overlaps_at_playhead = self.clips.iter().any(|c| {
+            c.track_idx == target_track
+                && c.start_secs < desired + dur - 1e-4
+                && c.end_secs() > desired + 1e-4
+        });
+        if overlaps_at_playhead {
+            let new_ti = self.insert_track_at(target_track, pref_kind, None);
+            clip.track_idx = new_ti;
+            clip.start_secs = desired;
+        } else {
+            clip.track_idx = target_track;
+            clip.start_secs = desired;
+        }
+        self.clips.push(clip);
+        self.selected_clip_id = Some(id);
+        self.selected_keyframe_idx = None;
+        self.revision = self.revision.wrapping_add(1);
+        id
+    }
+
     /// Return the clip's `start_secs` for a 3D Object (so 3D keyframes strictly stick to the clip!).
     pub fn clip_start_for_3d_object(&self, obj_id: u64) -> f64 {
         self.clips

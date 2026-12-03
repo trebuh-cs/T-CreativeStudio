@@ -114,6 +114,7 @@ pub struct VideoStudioUiState {
     pub dragging_cam_kf: Option<usize>,             // cam kf_idx
     pub selected_3d_kf: Option<(u64, usize)>,       // (obj_id, kf_idx)
     pub selected_cam_kf: Option<usize>,             // cam kf_idx
+    pub panel_hovered: bool,
 }
 
 impl Default for VideoStudioUiState {
@@ -139,6 +140,7 @@ impl Default for VideoStudioUiState {
             dragging_cam_kf: None,
             selected_3d_kf: None,
             selected_cam_kf: None,
+            panel_hovered: false,
         }
     }
 }
@@ -1792,6 +1794,14 @@ pub fn render_unified_timeline_dock(
                     );
                 }
             });
+        });
+
+    state.panel_hovered = dock_resp.response.hovered()
+        || ctx.input(|i| {
+            i.pointer
+                .latest_pos()
+                .map(|p| dock_resp.response.rect.contains(p))
+                .unwrap_or(false)
         });
 
     // Visual floating drag badge when dragging a video clip from the timeline onto the 3D scene!

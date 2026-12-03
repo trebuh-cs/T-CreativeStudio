@@ -653,6 +653,24 @@ impl Scene3D {
         id
     }
 
+    pub fn paste_object(&mut self, template: &Object3D) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut obj = template.clone();
+        obj.id = id;
+        if !obj.name.ends_with(" Copy") {
+            obj.name = format!("{} Copy", obj.name);
+        }
+        obj.position.x += 0.45;
+        for kf in &mut obj.keyframes {
+            kf.position.x += 0.45;
+        }
+        self.objects.push(obj);
+        self.selected_obj_id = Some(id);
+        self.revision = self.revision.wrapping_add(1);
+        id
+    }
+
     pub fn delete_selected_object(&mut self) -> bool {
         let Some(id) = self.selected_obj_id else {
             return false;

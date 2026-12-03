@@ -177,6 +177,30 @@ pub struct VideoExportJob {
     pub finished: Option<Result<(PathBuf, usize, f64), String>>,
 }
 
+#[derive(Clone)]
+pub enum StudioClipboard {
+    /// Lossless 2D RGBA pixels + exact copied bounding box + non-rectangular selection mask!
+    Pixels {
+        surface: Surface,
+        bounds: IntRect,
+        sel_mask: Option<Vec<u8>>,
+        mask_dims: (u32, u32),
+    },
+    /// 3D Object (mesh, material, painted texture, keyframes, transform)
+    Object3D(crate::studio3d::Object3D),
+    /// Unified Timeline Clip (Video, Image, Drawing, AnimFrame, Text, Audio, or 3D Ref + its Object3D)
+    TimelineClip {
+        clip: crate::video::VideoClip,
+        object_3d: Option<crate::studio3d::Object3D>,
+    },
+    /// Individual keyframes copied from the Unified Timeline
+    Keyframe3D(crate::studio3d::Keyframe3D),
+    KeyframeCam(crate::studio3d::CameraKeyframe3D),
+    KeyframeClip(crate::video::ClipKeyframe),
+    /// SVG Vector Logo shape
+    VectorShape(crate::tools::vector_logo::VectorObject),
+}
+
 pub struct PaintItApp {
     pub config: AppConfig,
     /// Non-destructive independent overlay toggles (combine 2D + Video + 3D + Audio simultaneously on ONE canvas!)
@@ -296,6 +320,9 @@ pub struct PaintItApp {
     pub recolor_sampled_target: Option<ColorRgba>,
     pub last_brush_click_pos: Option<[f32; 2]>,
     pub internal_clipboard: Option<(Surface, Option<IntRect>)>,
+    pub studio_clipboard: Option<StudioClipboard>,
+    pub last_os_clip_seq: u32,
+    pub prev_ctrl_v_down: bool,
     pub paste_expand_dialog: Option<(Surface, bool)>,
     pub dragging_guide: Option<(GuideAxis, Option<usize>)>,
     pub dragging_split_preview: bool,
@@ -450,6 +477,9 @@ impl PaintItApp {
             recolor_sampled_target: None,
             last_brush_click_pos: None,
             internal_clipboard: None,
+            studio_clipboard: None,
+            last_os_clip_seq: io::os_clipboard_seq(),
+            prev_ctrl_v_down: false,
             paste_expand_dialog: None,
             dragging_guide: None,
             dragging_split_preview: false,
@@ -630,7 +660,216 @@ impl PaintItApp {
 
     /// Start a live Paint.NET-style floating paste (`MoveSelectedPixels` with 8 side/corner handles,
     /// RMB rotation, movable pivot, and live transforming marching ants!).
+    /// Universal Context-Aware Copy / Cut dispatcher for Audio Studio, Timeline Keyframes,
+    /// Unified Timeline Clips, 3D Objects, and SVG Vector Logo shapes.
+    /// Returns `true` if handled in a specialized context, or `false` to proceed with Paint.NET 2D pixel Copy/Cut!
+    pub fn try_context_copy_or_cut(&mut self, is_cut: bool) -> bool {
+        let verb = if is_cut { "Cut" } else { "Copied" };
+
+        // 1. Floating Audacity Audio Studio Pop-Out (when hovered)
+        if self.show_audio_popout && self.audio_ui.window_hovered {
+            let ok = if is_cut {
+                self.audio_project.cut_selection()
+            } else {
+                self.audio_project.copy_selection()
+            };
+            if ok {
+                self.set_toast(format!("{verb} audio to clipboard"));
+            } else {
+                self.set_toast("Select an audio range or clip first".into());
+            }
+            return true;
+        }
+
+        let has_2d_sel = self
+            .active_doc()
+            .map(|d| d.selection.is_active())
+            .unwrap_or(false)
+            || self.floating_pixels.is_some();
+
+        // 2. Selected Timeline Keyframe (3D Object KF, 3D Camera KF, or Clip KF)
+        if !has_2d_sel || self.video_ui.panel_hovered {
+            if let Some((oid, ki)) = self.video_ui.selected_3d_kf {
+                if let Some(o) = self.scene_3d.objects.iter_mut().find(|o| o.id == oid) {
+                    if ki < o.keyframes.len() {
+                        let kf = if is_cut {
+                            let removed = o.keyframes.remove(ki);
+                            self.video_ui.selected_3d_kf = None;
+                            self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                            removed
+                        } else {
+                            o.keyframes[ki].clone()
+                        };
+                        self.studio_clipboard = Some(StudioClipboard::Keyframe3D(kf));
+                        self.last_os_clip_seq = io::os_clipboard_seq();
+                        self.set_toast(format!("{verb} 3D keyframe"));
+                        return true;
+                    }
+                }
+            }
+            if let Some(ki) = self.video_ui.selected_cam_kf {
+                if ki < self.scene_3d.camera.keyframes.len() {
+                    let kf = if is_cut {
+                        let removed = self.scene_3d.camera.keyframes.remove(ki);
+                        self.video_ui.selected_cam_kf = None;
+                        self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                        removed
+                    } else {
+                        self.scene_3d.camera.keyframes[ki].clone()
+                    };
+                    self.studio_clipboard = Some(StudioClipboard::KeyframeCam(kf));
+                    self.last_os_clip_seq = io::os_clipboard_seq();
+                    self.set_toast(format!("{verb} 3D camera keyframe"));
+                    return true;
+                }
+            }
+            if let Some(ki) = self.video_project.selected_keyframe_idx {
+                if let Some(clip) = self.video_project.selected_clip_mut() {
+                    if ki < clip.keyframes.len() {
+                        let kf = if is_cut {
+                            let removed = clip.keyframes.remove(ki);
+                            self.video_project.selected_keyframe_idx = None;
+                            self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                            removed
+                        } else {
+                            clip.keyframes[ki].clone()
+                        };
+                        self.studio_clipboard = Some(StudioClipboard::KeyframeClip(kf));
+                        self.last_os_clip_seq = io::os_clipboard_seq();
+                        self.set_toast(format!("{verb} clip keyframe"));
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 3. Unified Timeline Clip (when Timeline dock is hovered!)
+        if self.video_ui.panel_hovered {
+            if let Some(cid) = self.video_project.selected_clip_id {
+                if let Some(clip) = self.video_project.clips.iter().find(|c| c.id == cid).cloned() {
+                    let ref_oid = clip.is_3d_object_ref();
+                    let obj_3d = ref_oid.and_then(|oid| {
+                        self.scene_3d.objects.iter().find(|o| o.id == oid).cloned()
+                    });
+                    let cname = clip.name.clone();
+                    self.studio_clipboard = Some(StudioClipboard::TimelineClip {
+                        clip,
+                        object_3d: obj_3d,
+                    });
+                    self.last_os_clip_seq = io::os_clipboard_seq();
+                    if is_cut {
+                        if self.active_3d_clip_id == Some(cid) {
+                            self.active_3d_clip_id = None;
+                        }
+                        if self.active_drawing_clip_id == Some(cid) {
+                            self.active_drawing_clip_id = None;
+                        }
+                        self.video_project.delete_selected_clip(false);
+                        if let Some(oid) = ref_oid {
+                            if !self.video_project.clips.iter().any(|c| c.is_3d_object_ref() == Some(oid)) {
+                                self.scene_3d.objects.retain(|o| o.id != oid);
+                                if self.scene_3d.selected_obj_id == Some(oid) {
+                                    self.scene_3d.selected_obj_id = self.scene_3d.objects.last().map(|o| o.id);
+                                }
+                                self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                            }
+                        }
+                        self.remove_video_clip_layer(cid);
+                    }
+                    self.set_toast(format!("{verb} timeline clip '{cname}'"));
+                    return true;
+                }
+            }
+        }
+
+        // 4. 3D Gizmo Mode (when NO 2D pixel selection is active)
+        if self.show_3d_overlay && self.edit_focus_3d && !self.flat_edit_2d && !has_2d_sel {
+            if let Some(cid) = self.active_3d_clip_id {
+                if let Some(clip) = self.video_project.clips.iter().find(|c| c.id == cid).cloned() {
+                    let cname = clip.name.clone();
+                    self.studio_clipboard = Some(StudioClipboard::TimelineClip {
+                        clip,
+                        object_3d: None,
+                    });
+                    self.last_os_clip_seq = io::os_clipboard_seq();
+                    if is_cut {
+                        self.active_3d_clip_id = None;
+                        self.video_project.selected_clip_id = Some(cid);
+                        self.video_project.delete_selected_clip(false);
+                        self.remove_video_clip_layer(cid);
+                    }
+                    self.set_toast(format!("{verb} 3D plane clip '{cname}'"));
+                    return true;
+                }
+            } else if let Some(obj) = self.scene_3d.selected_object().cloned() {
+                let oid = obj.id;
+                let oname = obj.name.clone();
+                self.studio_clipboard = Some(StudioClipboard::Object3D(obj));
+                self.last_os_clip_seq = io::os_clipboard_seq();
+                if is_cut && self.scene_3d.delete_selected_object() {
+                    self.video_project.clips.retain(|c| c.is_3d_object_ref() != Some(oid));
+                    self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                }
+                self.set_toast(format!("{verb} 3D object '{oname}'"));
+                return true;
+            }
+        }
+
+        // 5. SVG Vector Logo Tool shape (when NO 2D pixel selection is active)
+        if !has_2d_sel
+            && self.active_tool == ToolId::VectorLogo
+            && self.selected_vector_obj.is_some()
+            && self.active_doc().map(|d| d.active_layer_ref().is_vector()).unwrap_or(false)
+        {
+            if let Some(sel_idx) = self.selected_vector_obj {
+                let mut copied: Option<crate::tools::vector_logo::VectorObject> = None;
+                if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                    if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                        if sel_idx < vdata.objects.len() {
+                            copied = Some(if is_cut {
+                                vdata.objects.remove(sel_idx)
+                            } else {
+                                vdata.objects[sel_idx].clone()
+                            });
+                            if is_cut {
+                                self.selected_vector_obj = vdata.objects.len().checked_sub(1);
+                            }
+                        }
+                    }
+                    if is_cut && copied.is_some() {
+                        doc.active_layer_mut().rerender_smart();
+                        doc.mark_dirty_all();
+                        doc.push_history("Cut Vector Shape");
+                    }
+                }
+                if let Some(vobj) = copied {
+                    let vname = vobj.name.clone();
+                    self.studio_clipboard = Some(StudioClipboard::VectorShape(vobj));
+                    self.last_os_clip_seq = io::os_clipboard_seq();
+                    self.set_toast(format!("{verb} vector shape '{vname}'"));
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
     pub fn start_paste_surface(&mut self, surf: Surface, into_new_layer: bool, expand_canvas: bool) {
+        self.start_paste_surface_at(surf, None, None, (0, 0), into_new_layer, expand_canvas);
+    }
+
+    /// Paint.NET exact floating paste preserving copied selection bounds & non-rectangular selection mask
+    /// (Ellipse / Lasso / Magic Wand), automatically entering Move Selected Pixels ("Move Area") mode!
+    pub fn start_paste_surface_at(
+        &mut self,
+        surf: Surface,
+        copied_bounds: Option<IntRect>,
+        copied_mask: Option<Vec<u8>>,
+        copied_mask_dims: (u32, u32),
+        into_new_layer: bool,
+        expand_canvas: bool,
+    ) {
         let (pw, ph) = (surf.width, surf.height);
         if pw == 0 || ph == 0 {
             return;
@@ -650,35 +889,66 @@ impl PaintItApp {
                 doc.active_layer = insert_at;
                 doc.mark_dirty_all();
             } else {
-                // If active layer isn't paintable (3D/Video/Group/Adjustment), add a clean layer automatically!
+                // If active layer isn't paintable (3D/Video/Group/Adjustment), select the top paintable 2D layer or create one!
                 let non_paintable = doc.active_layer_ref().is_scene3d()
                     || doc.active_layer_ref().is_video()
                     || doc.active_layer_ref().is_group()
                     || doc.active_layer_ref().is_adjustment();
                 if non_paintable {
-                    let l = Layer::new("Pasted Layer", doc.width, doc.height);
-                    let insert_at = (doc.active_layer + 1).min(doc.layers.len());
-                    doc.layers.insert(insert_at, l);
-                    doc.active_layer = insert_at;
-                    doc.mark_dirty_all();
+                    if let Some(idx) = doc.layers.iter().rposition(|l| {
+                        l.visible
+                            && !l.is_scene3d()
+                            && !l.is_video()
+                            && !l.is_group()
+                            && !l.is_adjustment()
+                    }) {
+                        doc.active_layer = idx;
+                    } else {
+                        let l = Layer::new("Pasted Layer", doc.width, doc.height);
+                        let insert_at = (doc.active_layer + 1).min(doc.layers.len());
+                        doc.layers.insert(insert_at, l);
+                        doc.active_layer = insert_at;
+                        doc.mark_dirty_all();
+                    }
                 }
             }
             let layer_idx = doc.active_layer;
             let backup = doc.active_layer_ref().surface.clone();
-            // Place centered in visible canvas (or top-left aligned if canvas was just expanded)
-            let cx = if expand_canvas {
-                pw as f32 * 0.5
+            // Exact Paint.NET placement:
+            // - If pasted from an in-canvas marked area that fits, place it right at those marked bounds!
+            // - Otherwise center it in the canvas (or top-left if canvas was just expanded).
+            let (orig_bounds, cx, cy, orig_sel_mask, orig_mask_dims) = if let Some(b) = copied_bounds {
+                if !expand_canvas
+                    && b.x >= 0
+                    && b.y >= 0
+                    && b.x + b.w <= doc.width as i32
+                    && b.y + b.h <= doc.height as i32
+                    && b.w == pw as i32
+                    && b.h == ph as i32
+                {
+                    let mask_ok = copied_mask.is_some()
+                        && copied_mask_dims.0 > 0
+                        && copied_mask_dims.1 > 0;
+                    (
+                        b,
+                        b.x as f32 + b.w as f32 * 0.5,
+                        b.y as f32 + b.h as f32 * 0.5,
+                        if mask_ok { copied_mask } else { None },
+                        if mask_ok { copied_mask_dims } else { (doc.width, doc.height) },
+                    )
+                } else {
+                    let cx = if expand_canvas { pw as f32 * 0.5 } else { doc.width as f32 * 0.5 };
+                    let cy = if expand_canvas { ph as f32 * 0.5 } else { doc.height as f32 * 0.5 };
+                    (IntRect::new(0, 0, pw as i32, ph as i32), cx, cy, None, (doc.width, doc.height))
+                }
             } else {
-                doc.width as f32 * 0.5
-            };
-            let cy = if expand_canvas {
-                ph as f32 * 0.5
-            } else {
-                doc.height as f32 * 0.5
+                let cx = if expand_canvas { pw as f32 * 0.5 } else { doc.width as f32 * 0.5 };
+                let cy = if expand_canvas { ph as f32 * 0.5 } else { doc.height as f32 * 0.5 };
+                (IntRect::new(0, 0, pw as i32, ph as i32), cx, cy, None, (doc.width, doc.height))
             };
             let fp = FloatingPixels {
                 pixels: surf,
-                orig_bounds: IntRect::new(0, 0, pw as i32, ph as i32),
+                orig_bounds,
                 center: [cx, cy],
                 size: [pw as f32, ph as f32],
                 angle: 0.0,
@@ -686,8 +956,8 @@ impl PaintItApp {
                 flip_h: false,
                 flip_v: false,
                 sampling,
-                orig_sel_mask: None,
-                orig_mask_dims: (doc.width, doc.height),
+                orig_sel_mask,
+                orig_mask_dims,
                 layer_backup: backup,
                 layer_index: layer_idx,
                 is_paste: true,
@@ -699,7 +969,7 @@ impl PaintItApp {
             self.edit_focus_3d = false;
             self.refresh_interactive_overlay();
             self.set_toast(
-                "Pasted — drag 8 side/corner nubs to scale, RMB to rotate, Arrows to nudge, Enter to finish".to_string(),
+                "Pasted (Move Area mode) — drag to move, 8 handles to scale, RMB to rotate, Enter to stamp".to_string(),
             );
         }
     }
@@ -1246,6 +1516,7 @@ impl PaintItApp {
 
     fn handle_shortcuts(&mut self, ctx: &Context, actions: &mut Vec<AppAction>) {
         if self.has_modal_dialog() {
+            self.prev_ctrl_v_down = false;
             return;
         }
         let text_typing = self.interactive_text.is_some();
@@ -1255,6 +1526,12 @@ impl PaintItApp {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
+
+            // Track Windows raw VK_V key-down edge so `Ctrl+V` ALWAYS fires even when `egui-winit 0.31`
+            // silently swallows `Ctrl+V` with ZERO events because the OS clipboard holds an image!
+            let raw_v_down = i.focused && ctrl && io::win_v_key_down();
+            let raw_ctrl_v_edge = raw_v_down && !self.prev_ctrl_v_down;
+            self.prev_ctrl_v_down = raw_v_down;
 
             // Global Overlay Workspace Toggles (Alt+1..4) & Fuzzy Command Palette (Ctrl+K)
             if ctrl && i.key_pressed(Key::K) {
@@ -1370,6 +1647,49 @@ impl PaintItApp {
                 self.show_vector_logo_panel = !self.show_vector_logo_panel;
             }
 
+            // CRITICAL FIX for `egui-winit 0.31`:
+            // `egui-winit` intercepts Ctrl+C/X/V BEFORE emitting `Event::Key`, turning them into
+            // `Event::Copy`, `Event::Cut`, and `Event::Paste(text)` (or ZERO events on `Ctrl+V` when the
+            // clipboard holds an image!). Checking BOTH `i.events` AND `raw_ctrl_v_edge` guarantees
+            // Ctrl+C / Ctrl+Shift+C / Ctrl+X / Ctrl+Shift+X / Ctrl+V / Ctrl+Shift+V / Ctrl+Alt+V work 100% everywhere!
+            let mut ev_copy = false;
+            let mut ev_cut = false;
+            let mut ev_paste = false;
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => ev_copy = true,
+                    egui::Event::Cut => ev_cut = true,
+                    egui::Event::Paste(_) => ev_paste = true,
+                    _ => {}
+                }
+            }
+            if ev_cut || (ctrl && i.key_pressed(Key::X)) {
+                if shift {
+                    actions.push(AppAction::CropToSelection);
+                } else {
+                    actions.push(AppAction::Cut);
+                }
+                return;
+            }
+            if ev_copy || (ctrl && i.key_pressed(Key::C)) {
+                if shift {
+                    actions.push(AppAction::CopyMerged);
+                } else {
+                    actions.push(AppAction::Copy);
+                }
+                return;
+            }
+            if ev_paste || raw_ctrl_v_edge || (ctrl && i.key_pressed(Key::V)) {
+                if alt {
+                    actions.push(AppAction::PasteNewImage);
+                } else if shift {
+                    actions.push(AppAction::PasteNewLayer);
+                } else {
+                    actions.push(AppAction::Paste);
+                }
+                return;
+            }
+
             if ctrl {
                 if i.key_pressed(Key::N) && !shift {
                     actions.push(AppAction::OpenNewDialog);
@@ -1389,20 +1709,6 @@ impl PaintItApp {
                     actions.push(AppAction::Undo);
                 } else if i.key_pressed(Key::Y) {
                     actions.push(AppAction::Redo);
-                } else if i.key_pressed(Key::X) && shift {
-                    actions.push(AppAction::CropToSelection);
-                } else if i.key_pressed(Key::X) {
-                    actions.push(AppAction::Cut);
-                } else if i.key_pressed(Key::C) && shift {
-                    actions.push(AppAction::CopyMerged);
-                } else if i.key_pressed(Key::C) {
-                    actions.push(AppAction::Copy);
-                } else if i.key_pressed(Key::V) && alt {
-                    actions.push(AppAction::PasteNewImage);
-                } else if i.key_pressed(Key::V) && shift {
-                    actions.push(AppAction::PasteNewLayer);
-                } else if i.key_pressed(Key::V) {
-                    actions.push(AppAction::Paste);
                 } else if i.key_pressed(Key::A) {
                     actions.push(AppAction::SelectAll);
                 } else if i.key_pressed(Key::D) && shift {
@@ -1843,10 +2149,26 @@ impl PaintItApp {
                     self.history_graph.open = true;
                 }
                 AppAction::Cut => {
+                    if self.try_context_copy_or_cut(true) {
+                        continue;
+                    }
                     // Paint.NET exact: cutting active floating pixels copies & deletes ONLY the floating pixels!
                     if let Some(fp) = self.floating_pixels.take() {
-                        self.internal_clipboard = Some((fp.pixels.clone(), Some(fp.orig_bounds)));
+                        let cur_bounds = IntRect::new(
+                            (fp.center[0] - fp.size[0] * 0.5).round() as i32,
+                            (fp.center[1] - fp.size[1] * 0.5).round() as i32,
+                            fp.pixels.width as i32,
+                            fp.pixels.height as i32,
+                        );
+                        self.internal_clipboard = Some((fp.pixels.clone(), Some(cur_bounds)));
+                        self.studio_clipboard = Some(StudioClipboard::Pixels {
+                            surface: fp.pixels.clone(),
+                            bounds: cur_bounds,
+                            sel_mask: fp.orig_sel_mask.clone(),
+                            mask_dims: fp.orig_mask_dims,
+                        });
                         let _ = io::copy_surface_to_clipboard(&fp.pixels);
+                        self.last_os_clip_seq = io::os_clipboard_seq();
                         if let Some(doc) = self.active_doc_mut() {
                             if fp.is_new_layer_paste && fp.layer_index < doc.layers.len() && doc.layers.len() > 1 {
                                 doc.layers.remove(fp.layer_index);
@@ -1857,7 +2179,7 @@ impl PaintItApp {
                             doc.mark_dirty_all();
                             doc.push_history("Cut");
                         }
-                        self.set_toast("Cut floating selection to clipboard".to_string());
+                        self.set_toast("Cut floating area to clipboard".to_string());
                     } else {
                         self.commit_interactive_keep_selection();
                         let cut_data = self.active_doc_mut().map(|doc| {
@@ -1865,39 +2187,100 @@ impl PaintItApp {
                                 || doc.active_layer_ref().is_video()
                                 || doc.active_layer_ref().is_group()
                                 || doc.active_layer_ref().is_adjustment();
-                            let (surf, bounds) = doc.extract_selected_surface(false);
+                            // If a non-raster layer (e.g. 3D Scene) was highlighted, switch to topmost visible 2D layer!
+                            if non_raster {
+                                if let Some(idx) = doc.layers.iter().rposition(|l| {
+                                    l.visible
+                                        && !l.is_scene3d()
+                                        && !l.is_video()
+                                        && !l.is_group()
+                                        && !l.is_adjustment()
+                                }) {
+                                    doc.active_layer = idx;
+                                }
+                            }
+                            let still_non_raster = doc.active_layer_ref().is_scene3d()
+                                || doc.active_layer_ref().is_video()
+                                || doc.active_layer_ref().is_group()
+                                || doc.active_layer_ref().is_adjustment();
+                            let (surf, bounds) = doc.extract_selected_surface(still_non_raster);
+                            let sel_mask = doc.selection.mask.clone();
+                            let mask_dims = (doc.selection.width, doc.selection.height);
                             let res = io::copy_surface_to_clipboard(&surf);
-                            if res.is_ok() && !non_raster {
+                            if !still_non_raster {
                                 doc.erase_selection();
                             }
-                            (surf, bounds, res)
+                            (surf, bounds, sel_mask, mask_dims, res)
                         });
-                        if let Some((surf, bounds, res)) = cut_data {
-                            self.internal_clipboard = Some((surf, Some(bounds)));
+                        if let Some((surf, bounds, sel_mask, mask_dims, res)) = cut_data {
+                            self.internal_clipboard = Some((surf.clone(), Some(bounds)));
+                            self.studio_clipboard = Some(StudioClipboard::Pixels {
+                                surface: surf,
+                                bounds,
+                                sel_mask,
+                                mask_dims,
+                            });
+                            self.last_os_clip_seq = io::os_clipboard_seq();
                             match res {
-                                Ok(()) => self.set_toast("Cut to clipboard".to_string()),
-                                Err(e) => self.set_toast(e),
+                                Ok(()) => self.set_toast("Cut area to clipboard (Ctrl+V to paste & move)".to_string()),
+                                Err(_) => self.set_toast("Cut area to internal clipboard (Ctrl+V to paste)".to_string()),
                             }
                         }
                     }
                 }
                 AppAction::Copy => {
+                    if self.try_context_copy_or_cut(false) {
+                        continue;
+                    }
                     // Paint.NET exact: copying active floating pixels copies them directly without losing selection!
                     if let Some(fp) = &self.floating_pixels {
                         let surf = fp.pixels.clone();
-                        self.internal_clipboard = Some((surf.clone(), Some(fp.orig_bounds)));
-                        match io::copy_surface_to_clipboard(&surf) {
-                            Ok(()) => self.set_toast("Copied floating pixels to clipboard".to_string()),
-                            Err(e) => self.set_toast(e),
+                        let cur_bounds = IntRect::new(
+                            (fp.center[0] - fp.size[0] * 0.5).round() as i32,
+                            (fp.center[1] - fp.size[1] * 0.5).round() as i32,
+                            surf.width as i32,
+                            surf.height as i32,
+                        );
+                        self.internal_clipboard = Some((surf.clone(), Some(cur_bounds)));
+                        self.studio_clipboard = Some(StudioClipboard::Pixels {
+                            surface: surf.clone(),
+                            bounds: cur_bounds,
+                            sel_mask: fp.orig_sel_mask.clone(),
+                            mask_dims: fp.orig_mask_dims,
+                        });
+                        let res = io::copy_surface_to_clipboard(&surf);
+                        self.last_os_clip_seq = io::os_clipboard_seq();
+                        match res {
+                            Ok(()) => self.set_toast("Copied floating area (Ctrl+V to paste a second copy)".to_string()),
+                            Err(_) => self.set_toast("Copied floating area (Ctrl+V to paste)".to_string()),
                         }
                     } else {
                         self.commit_interactive_keep_selection();
-                        if let Some(doc) = self.active_doc() {
-                            let (surf, bounds) = doc.extract_selected_surface(false);
+                        let copy_data = self.active_doc().map(|doc| {
+                            let non_raster = doc.active_layer_ref().is_scene3d()
+                                || doc.active_layer_ref().is_video()
+                                || doc.active_layer_ref().is_group()
+                                || doc.active_layer_ref().is_adjustment();
+                            // If a 3D/Group/Adjustment layer happens to be active, copy from the merged visible image
+                            // so marking an area + Ctrl+C NEVER silently copies blank transparent pixels!
+                            let (surf, bounds) = doc.extract_selected_surface(non_raster);
+                            let sel_mask = doc.selection.mask.clone();
+                            let mask_dims = (doc.selection.width, doc.selection.height);
+                            (surf, bounds, sel_mask, mask_dims)
+                        });
+                        if let Some((surf, bounds, sel_mask, mask_dims)) = copy_data {
                             self.internal_clipboard = Some((surf.clone(), Some(bounds)));
-                            match io::copy_surface_to_clipboard(&surf) {
-                                Ok(()) => self.set_toast("Copied to clipboard".to_string()),
-                                Err(e) => self.set_toast(e),
+                            self.studio_clipboard = Some(StudioClipboard::Pixels {
+                                surface: surf.clone(),
+                                bounds,
+                                sel_mask,
+                                mask_dims,
+                            });
+                            let res = io::copy_surface_to_clipboard(&surf);
+                            self.last_os_clip_seq = io::os_clipboard_seq();
+                            match res {
+                                Ok(()) => self.set_toast("Copied selection (Ctrl+V to paste & move)".to_string()),
+                                Err(_) => self.set_toast("Copied selection (Ctrl+V to paste)".to_string()),
                             }
                         }
                     }
@@ -1906,57 +2289,206 @@ impl PaintItApp {
                     self.commit_interactive_keep_selection();
                     if let Some(doc) = self.active_doc() {
                         let (surf, bounds) = doc.extract_selected_surface(true);
+                        let sel_mask = doc.selection.mask.clone();
+                        let mask_dims = (doc.selection.width, doc.selection.height);
                         self.internal_clipboard = Some((surf.clone(), Some(bounds)));
-                        match io::copy_surface_to_clipboard(&surf) {
-                            Ok(()) => self.set_toast("Copied merged image to clipboard".to_string()),
-                            Err(e) => self.set_toast(e),
+                        self.studio_clipboard = Some(StudioClipboard::Pixels {
+                            surface: surf.clone(),
+                            bounds,
+                            sel_mask,
+                            mask_dims,
+                        });
+                        let res = io::copy_surface_to_clipboard(&surf);
+                        self.last_os_clip_seq = io::os_clipboard_seq();
+                        match res {
+                            Ok(()) => self.set_toast("Copied merged selection (Ctrl+V to paste & move)".to_string()),
+                            Err(_) => self.set_toast("Copied merged selection".to_string()),
                         }
                     }
                 }
                 act @ (AppAction::Paste | AppAction::PasteNewLayer) => {
                     let into_new_layer = matches!(act, AppAction::PasteNewLayer);
-                    self.commit_interactive();
-                    let pasted = match io::paste_surface_from_clipboard() {
-                        Ok(os_surf) => {
-                            // Prefer our lossless internal RGBA cache if dimensions match OS clipboard
-                            // (prevents Windows CF_DIB from stripping alpha on internal Ctrl+C -> Ctrl+V!)
-                            if let Some((ref int_s, _)) = self.internal_clipboard {
-                                if int_s.width == os_surf.width && int_s.height == os_surf.height {
-                                    Ok(int_s.clone())
+
+                    // 1. Floating Audacity Audio Studio Pop-Out (when hovered)
+                    if !into_new_layer && self.show_audio_popout && self.audio_ui.window_hovered {
+                        if self.audio_project.paste_at_playhead() {
+                            self.set_toast("Pasted audio at playhead".into());
+                        } else {
+                            self.set_toast("Audio clipboard is empty".into());
+                        }
+                        continue;
+                    }
+
+                    // 2. Detect whether an external app (Snipping Tool, browser, etc.) updated the Windows clipboard!
+                    let os_seq = io::os_clipboard_seq();
+                    let external_os_updated = os_seq != 0 && os_seq != self.last_os_clip_seq;
+
+                    if external_os_updated || self.studio_clipboard.is_none() {
+                        match io::paste_surface_from_clipboard() {
+                            Ok(os_surf) => {
+                                self.last_os_clip_seq = os_seq;
+                                self.commit_interactive();
+                                let oversized = self
+                                    .active_doc()
+                                    .map(|d| os_surf.width > d.width || os_surf.height > d.height)
+                                    .unwrap_or(false);
+                                if oversized {
+                                    self.paste_expand_dialog = Some((os_surf, into_new_layer));
                                 } else {
-                                    Ok(os_surf)
+                                    self.start_paste_surface(os_surf, into_new_layer, false);
                                 }
-                            } else {
-                                Ok(os_surf)
+                                continue;
+                            }
+                            Err(e) => {
+                                if self.studio_clipboard.is_none() {
+                                    self.set_toast(e);
+                                    continue;
+                                }
                             }
                         }
-                        Err(e) => {
-                            if let Some((ref int_s, _)) = self.internal_clipboard {
-                                Ok(int_s.clone())
-                            } else {
-                                Err(e)
-                            }
-                        }
-                    };
-                    match pasted {
-                        Ok(surf) => {
+                    }
+
+                    // 3. Paste from our lossless unified StudioClipboard!
+                    match self.studio_clipboard.clone() {
+                        Some(StudioClipboard::Pixels {
+                            surface,
+                            bounds,
+                            sel_mask,
+                            mask_dims,
+                        }) => {
+                            self.commit_interactive();
                             let oversized = self
                                 .active_doc()
-                                .map(|d| surf.width > d.width || surf.height > d.height)
+                                .map(|d| surface.width > d.width || surface.height > d.height)
                                 .unwrap_or(false);
                             if oversized {
-                                // Paint.NET classic "Image is larger than canvas: Expand / Keep / Cancel" prompt!
-                                self.paste_expand_dialog = Some((surf, into_new_layer));
+                                self.paste_expand_dialog = Some((surface, into_new_layer));
                             } else {
-                                self.start_paste_surface(surf, into_new_layer, false);
+                                self.start_paste_surface_at(
+                                    surface,
+                                    Some(bounds),
+                                    sel_mask,
+                                    mask_dims,
+                                    into_new_layer,
+                                    false,
+                                );
                             }
                         }
-                        Err(e) => self.set_toast(e),
+                        Some(StudioClipboard::Object3D(obj)) => {
+                            let new_oid = self.scene_3d.paste_object(&obj);
+                            let name = self
+                                .scene_3d
+                                .objects
+                                .iter()
+                                .find(|o| o.id == new_oid)
+                                .map(|o| o.name.clone())
+                                .unwrap_or_else(|| "3D Object Copy".into());
+                            let ph = self.video_project.playhead_secs;
+                            let dur = self
+                                .video_project
+                                .clip_duration_for_3d_object(obj.id)
+                                .max(4.0);
+                            let cid = self.video_project.ensure_3d_object_clip(new_oid, name.clone(), ph, dur);
+                            self.video_project.selected_clip_id = Some(cid);
+                            self.show_3d_overlay = true;
+                            self.edit_focus_3d = true;
+                            self.active_3d_clip_id = None;
+                            self.set_toast(format!("Pasted 3D Object '{name}' — Move/Rotate/Scale Gizmo active"));
+                        }
+                        Some(StudioClipboard::TimelineClip { clip, object_3d }) => {
+                            let new_oid = object_3d.as_ref().map(|obj| self.scene_3d.paste_object(obj));
+                            let new_cid = self.video_project.paste_clip_at_playhead(&clip, new_oid);
+                            if let Some(oid) = new_oid {
+                                self.scene_3d.selected_obj_id = Some(oid);
+                                self.active_3d_clip_id = None;
+                            } else if !clip.is_audio_only() {
+                                self.active_3d_clip_id = Some(new_cid);
+                            }
+                            self.set_toast(format!("Pasted clip '{}' at playhead", clip.name));
+                        }
+                        Some(StudioClipboard::Keyframe3D(mut kf)) => {
+                            let ph = self.video_project.playhead_secs;
+                            let clip_start = self
+                                .scene_3d
+                                .selected_obj_id
+                                .map(|oid| self.video_project.clip_start_for_3d_object(oid))
+                                .unwrap_or(0.0);
+                            kf.time_secs = (ph - clip_start).max(0.0);
+                            if let Some(obj) = self.scene_3d.selected_object_mut() {
+                                obj.keyframes.retain(|k| (k.time_secs - kf.time_secs).abs() > 0.015);
+                                obj.keyframes.push(kf);
+                                obj.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                                self.set_toast("Pasted 3D keyframe at playhead".into());
+                            }
+                        }
+                        Some(StudioClipboard::KeyframeCam(mut kf)) => {
+                            kf.time_secs = self.video_project.playhead_secs.max(0.0);
+                            self.scene_3d.camera.keyframes.retain(|k| (k.time_secs - kf.time_secs).abs() > 0.015);
+                            self.scene_3d.camera.keyframes.push(kf);
+                            self.scene_3d.camera.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                            self.scene_3d.revision = self.scene_3d.revision.wrapping_add(1);
+                            self.set_toast("Pasted 3D camera keyframe at playhead".into());
+                        }
+                        Some(StudioClipboard::KeyframeClip(mut kf)) => {
+                            let ph = self.video_project.playhead_secs;
+                            let mut pasted_ok = false;
+                            if let Some(clip) = self.video_project.selected_clip_mut() {
+                                kf.time_secs = (ph - clip.start_secs).max(0.0);
+                                clip.keyframes.retain(|k| (k.time_secs - kf.time_secs).abs() > 0.015);
+                                clip.keyframes.push(kf);
+                                clip.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                pasted_ok = true;
+                            }
+                            if pasted_ok {
+                                self.video_project.revision = self.video_project.revision.wrapping_add(1);
+                                self.set_toast("Pasted clip keyframe at playhead".into());
+                            }
+                        }
+                        Some(StudioClipboard::VectorShape(mut vobj)) => {
+                            let mut pasted_name = None;
+                            if let Some(doc) = self.documents.get_mut(self.active_doc_idx) {
+                                if let LayerKind::Vector(vdata) = &mut doc.active_layer_mut().kind {
+                                    let nid = vdata.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+                                    vobj.id = nid;
+                                    if !vobj.name.ends_with(" Copy") {
+                                        vobj.name = format!("{} Copy", vobj.name);
+                                    }
+                                    vobj.translate(16.0, 16.0);
+                                    pasted_name = Some(vobj.name.clone());
+                                    vdata.objects.push(vobj);
+                                    self.selected_vector_obj = Some(vdata.objects.len() - 1);
+                                    doc.active_layer_mut().rerender_smart();
+                                    doc.mark_dirty_all();
+                                    doc.push_history("Paste Vector Shape");
+                                }
+                            }
+                            if let Some(name) = pasted_name {
+                                self.active_tool = ToolId::VectorLogo;
+                                self.tool_settings.vector_edit_mode = crate::tools::VectorEditMode::Transform;
+                                self.edit_focus_3d = false;
+                                self.set_toast(format!("Pasted vector shape '{name}' — Transform mode active"));
+                            } else {
+                                self.set_toast("Select an SVG Vector layer to paste vector shape".into());
+                            }
+                        }
+                        None => {}
                     }
                 }
                 AppAction::PasteNewImage => {
                     self.commit_interactive();
-                    match io::paste_surface_from_clipboard() {
+                    let os_seq = io::os_clipboard_seq();
+                    let external_os_updated = os_seq != 0 && os_seq != self.last_os_clip_seq;
+                    let pasted = if !external_os_updated {
+                        if let Some(StudioClipboard::Pixels { surface, .. }) = &self.studio_clipboard {
+                            Ok(surface.clone())
+                        } else {
+                            io::paste_surface_from_clipboard()
+                        }
+                    } else {
+                        io::paste_surface_from_clipboard()
+                    };
+                    match pasted {
                         Ok(surf) => {
                             let title = format!("Clipboard {}", self.next_untitled_num);
                             self.next_untitled_num += 1;

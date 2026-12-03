@@ -2086,3 +2086,109 @@ fn test_v280_paintnet_basic_tools_parity() {
     assert!(bounds[3] > bounds[1] + lh * 1.5);
     assert!(t_surf.data.iter().skip(3).step_by(4).any(|&a| a > 0));
 }
+
+#[test]
+fn test_v281_universal_clipboard_audit() {
+    use crate::audio::AudioProject;
+    use crate::studio3d::{Primitive3D, Scene3D, Vec3};
+    use crate::tools::{FloatingPixels, TransformSampling};
+    use crate::video::{VideoClip, VideoClipSource, VideoProject, VideoTrackKind};
+
+    // 1. 2D Selection -> Copy -> Paste creates a SECOND floating area preserving exact bounds & Ellipse mask,
+    //    moving it leaves the ORIGINAL pixels completely untouched!
+    let mut doc = Document::new_blank("ClipAudit", 160, 160, ColorRgba::TRANSPARENT);
+    // Paint a bright emerald 40x40 square at (20..60, 20..60)
+    for y in 20..60 {
+        for x in 20..60 {
+            doc.active_layer_mut().surface.set_pixel(x, y, [30, 238, 118, 255]);
+        }
+    }
+    // Mark an Ellipse selection over (20..60, 20..60)
+    doc.selection.select_ellipse(IntRect::new(20, 20, 40, 40), SelectionCombineMode::Replace);
+    let (copied_surf, copied_bounds) = doc.extract_selected_surface(false);
+    let copied_mask = doc.selection.mask.clone();
+    assert_eq!(copied_bounds, IntRect::new(20, 20, 40, 40));
+    assert_eq!(copied_surf.get_pixel(20, 20), [30, 238, 118, 255], "Center of ellipse must be copied");
+    assert_eq!(copied_surf.get_pixel(0, 0)[3], 0, "Corners outside ellipse must stay transparent");
+
+    // Simulate Paste into FloatingPixels at the exact marked bounds, then drag it to (100, 100)!
+    let mut fp = FloatingPixels {
+        pixels: copied_surf,
+        orig_bounds: copied_bounds,
+        center: [
+            copied_bounds.x as f32 + copied_bounds.w as f32 * 0.5,
+            copied_bounds.y as f32 + copied_bounds.h as f32 * 0.5,
+        ],
+        size: [copied_bounds.w as f32, copied_bounds.h as f32],
+        angle: 0.0,
+        pivot_offset: [0.0, 0.0],
+        flip_h: false,
+        flip_v: false,
+        sampling: TransformSampling::Bilinear,
+        orig_sel_mask: copied_mask,
+        orig_mask_dims: (160, 160),
+        layer_backup: doc.active_layer_ref().surface.clone(),
+        layer_index: 0,
+        is_paste: true,
+        is_new_layer_paste: false,
+    };
+    fp.center = [100.0, 100.0];
+    fp.sync_selection(&mut doc.selection);
+    assert!(doc.selection.contains(100, 100), "Live selection must follow moved paste!");
+    assert!(!doc.selection.contains(81, 81), "Non-rectangular ellipse corners must remain unselected!");
+    fp.render_into(&mut doc.active_layer_mut().surface);
+    // BOTH the original area (40,40) AND the second moved copy (100,100) must be present!
+    assert_eq!(doc.active_layer_ref().surface.get_pixel(40, 40), [30, 238, 118, 255]);
+    assert_eq!(doc.active_layer_ref().surface.get_pixel(100, 100), [30, 238, 118, 255]);
+
+    // 2. 3D Object Copy & Paste clones object with fresh ID + visible X offset
+    let mut s3d = Scene3D::new_starter();
+    let orig_obj = s3d.selected_object().cloned().expect("starter cube");
+    let new_oid = s3d.paste_object(&orig_obj);
+    assert_ne!(new_oid, orig_obj.id);
+    assert_eq!(s3d.objects.len(), 2);
+    let pasted_obj = s3d.selected_object().expect("pasted cube selected");
+    assert!((pasted_obj.position.x - (orig_obj.position.x + 0.45)).abs() < 1e-4);
+
+    // 3. Unified Timeline Clip Copy & Paste at playhead (auto-avoids overlap by spawning track above!)
+    let mut vp = VideoProject::default();
+    let tr = vp.add_track(VideoTrackKind::Drawing2D, None);
+    let c1 = VideoClip::new(
+        10,
+        "Drawing 1",
+        tr,
+        1.0,
+        2.0,
+        VideoClipSource::Image(std::sync::Arc::new(Surface::filled(16, 16, ColorRgba::TPX_EMERALD))),
+    );
+    vp.clips.push(c1.clone());
+    vp.playhead_secs = 1.5; // Overlaps c1!
+    let c2_id = vp.paste_clip_at_playhead(&c1, None);
+    assert_ne!(c2_id, 10);
+    assert_eq!(vp.clips.len(), 2);
+    let c2 = vp.clips.iter().find(|c| c.id == c2_id).unwrap();
+    assert!((c2.start_secs - 1.5).abs() < 1e-4);
+    assert_ne!(
+        c2.track_idx,
+        vp.clips.iter().find(|c| c.id == 10).unwrap().track_idx,
+        "Overlapping paste at playhead must spawn a non-overlapping track!"
+    );
+
+    // 4. Audio Studio clip-level Copy / Cut / Paste without requiring a time-range drag!
+    let mut ap = AudioProject::default();
+    let cid = ap.add_clip_to_track(0, "Voice", 0.5, vec![(0.25, -0.25); 4410]);
+    ap.selected_clip_id = Some(cid);
+    ap.selection_secs = None;
+    assert!(ap.copy_selection(), "Ctrl+C must copy selected audio clip even without range highlight!");
+    ap.playhead_secs = 2.0;
+    assert!(ap.paste_at_playhead());
+    assert_eq!(ap.tracks[0].clips.len(), 2);
+    assert!(ap.cut_selection(), "Ctrl+X must cut selected audio clip cleanly!");
+    assert_eq!(ap.tracks[0].clips.len(), 1);
+
+    // 5. Verify helper functions compile & run cleanly
+    let _seq = crate::io::os_clipboard_seq();
+    let _v = crate::io::win_v_key_down();
+    let _ = Vec3::ZERO;
+    let _ = Primitive3D::Cube;
+}
